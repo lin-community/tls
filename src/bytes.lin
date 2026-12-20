@@ -1,35 +1,21 @@
-//! Pure-Lin byte utilities, endian codecs, constant-time comparison, and `BigUint` arithmetic.
+//! Pure-Lin byte utilities, endian codecs, and `BigUint` arithmetic for RSA/ECDSA P-256.
+//! Common byte/hex and constant-time helpers delegate to `lin-community/crypto` 0.1.3.
+
+import crypto
 
 /// Converts the raw bytes of `s` into a `List[U8]`.
 pub fun StringToBytes(s: String) -> List[U8] {
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < s.Len() {
-		out.Push(s.ByteAt(i))
-		i += 1
-	}
-	out
+	crypto.StringToBytes(s)
 }
 
 /// Converts raw `bytes` into a `String`.
 pub fun BytesToString(bytes: List[U8]) -> String {
-	let sb = StringBuilder.New()
-	for b in bytes {
-		sb.AppendByte(b)
-	}
-	sb.Build()
+	crypto.BytesToString(bytes)
 }
 
 /// Encodes `bytes` as a lowercase hexadecimal string.
 pub fun BytesToHex(bytes: List[U8]) -> String {
-	let hex = "0123456789abcdef"
-	let sb = StringBuilder.New()
-	for b in bytes {
-		let v = b as I64
-		sb.AppendByte(hex.ByteAt(v >> 4 & 15))
-		sb.AppendByte(hex.ByteAt(v & 15))
-	}
-	sb.Build()
+	crypto.BytesToHex(bytes)
 }
 
 fun HexDigitValue(b: U8) -> I64 {
@@ -41,29 +27,12 @@ fun HexDigitValue(b: U8) -> I64 {
 
 /// Decodes an even-length hexadecimal string (upper or lower case) into raw bytes.
 pub fun HexToBytes(hex: String) -> List[U8] ! String {
-	if hex.Len() % 2 != 0 { return .Err("tls: odd-length hex string") }
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < hex.Len() {
-		let hi = HexDigitValue(hex.ByteAt(i))
-		let lo = HexDigitValue(hex.ByteAt(i + 1))
-		if hi < 0 || lo < 0 { return .Err("tls: invalid hex character") }
-		out.Push((hi << 4 | lo) as U8)
-		i += 2
-	}
-	.Ok(out)
+	crypto.HexToBytes(hex)
 }
 
 /// Compares two byte lists in constant time with respect to their contents.
 pub fun ConstantTimeEqual(a: List[U8], b: List[U8]) -> Bool {
-	if a.Len() != b.Len() { return false }
-	var diff: U8 = 0 as U8
-	var i: I64 = 0
-	for i < a.Len() {
-		diff = diff | a[i] ^ b[i]
-		i += 1
-	}
-	diff == 0 as U8
+	crypto.ConstantTimeEqual(a, b)
 }
 
 fun ZeroBytes(n: I64) -> List[U8] {

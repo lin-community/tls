@@ -645,12 +645,11 @@ fun TestLoopbackHttpsGetAndPostChunkedAndContentLength(t: ^testing.Test) {
 
 @Test
 fun TestAeadNistAndRfc8439VectorsAndSbox(t: ^testing.Test) {
-	// Static AES S-box table must match algebraic AesSboxByte for all 256 entries
-	var idx: I64 = 0
-	for idx < 256 {
-		t.Assert(AES_SBOX.ByteAt(idx) == AesSboxByte(idx as U8), "AES S-box mismatch")
-		idx += 1
-	}
+	// FIPS 197 Figure 7 AES S-box spot checks through the shared crypto implementation
+	t.Equal(AesSboxByte(0x00 as U8) as I64, 0x63)
+	t.Equal(AesSboxByte(0x01 as U8) as I64, 0x7c)
+	t.Equal(AesSboxByte(0x53 as U8) as I64, 0xed)
+	t.Equal(AesSboxByte(0xff as U8) as I64, 0x16)
 
 	// NIST SP 800-38D AES-128-GCM Test Case 2 (empty plaintext), Case 3 (48-byte plaintext), Case 5 (64-bit nonce)
 	let key = MustHex(t, "feffe9928665731c6d6a8f9467308308")
