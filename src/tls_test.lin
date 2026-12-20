@@ -434,7 +434,11 @@ fun TestLoopbackTls13HandshakeAllSuitesAndPostQuantum(t: ^testing.Test) {
 
 		var cliCfg = TlsClientConfig.Default()
 		cliCfg.rootCas = [rootCert]
-		cliCfg.alpnProtocols = ["http/1.1"]
+		if caseIdx == 0 {
+			cliCfg.alpnProtocols = ["h2", "http/1.1"]
+		} else {
+			cliCfg.alpnProtocols = ["http/1.1"]
+		}
 		cliCfg.cipherSuites = [suite]
 		cliCfg.enablePostQuantum = usePq
 
@@ -449,7 +453,11 @@ fun TestLoopbackTls13HandshakeAllSuitesAndPostQuantum(t: ^testing.Test) {
 			}
 		}
 
-		t.Equal(cli.NegotiatedAlpn(), "http/1.1")
+		if caseIdx == 0 {
+			t.Equal(cli.NegotiatedAlpn(), "h2")
+		} else {
+			t.Equal(cli.NegotiatedAlpn(), "http/1.1")
+		}
 		t.Assert(cli.CipherSuite().Code() == suite.Code(), "negotiated cipher suite mismatch")
 		if usePq {
 			t.Assert(cli.NegotiatedGroup().Code() == NamedGroup.X25519MlKem768.Code(), "expected X25519MLKEM768 hybrid group")
@@ -645,6 +653,263 @@ fun TestLoopbackHttpsGetAndPostChunkedAndContentLength(t: ^testing.Test) {
 
 	listener.Close()
 	t.Assert(srvTask.Join(), "HTTPS loopback server failed")
+}
+
+// ============================================================================
+// Additional AEAD, X25519/Ed25519, X.509 negative & close_notify tests
+// ============================================================================
+
+@Test
+fun TestAeadNistAndRfc8439VectorsAndSbox(t: ^testing.Test) {
+	// Static AES S-box table must match algebraic AesSboxByte for all 256 entries
+	var idx: I64 = 0
+	for idx < 256 {
+		t.Assert(AES_SBOX.ByteAt(idx) == AesSboxByte(idx as U8), "AES S-box mismatch")
+		idx += 1
+	}
+
+	// NIST SP 800-38D AES-128-GCM Test Case 2 (empty plaintext), Case 3 (48-byte plaintext), Case 5 (64-bit nonce)
+	let key = MustHex(t, "feffe9928665731c6d6a8f9467308308")
+	let nonce = MustHex(t, "cafebabefacedbaddecaf888")
+	let empty: List[U8] = []
+
+	let zeroKey = ZeroBytes(16)
+	let zeroNonce = ZeroBytes(12)
+	let tagOnly = match AesGcmSeal(zeroKey, zeroNonce, empty, empty) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(tagOnly), "58e2fccefa7e3061367f1d57a4e7455a")
+
+	let pt = MustHex(t, "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+	let aad = MustHex(t, "feedfacedeadbeeffeedfacedeadbeefabaddad2")
+	let sealed = match AesGcmSeal(key, nonce, pt, aad) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(sealed), "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47")
+	let opened = match AesGcmOpen(key, nonce, sealed, aad) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(opened), BytesToHex(pt))
+
+	// 64-bit nonce (12-byte input in vector is actually 8-byte nonce; use SP800-38D TC5 8-byte nonce)
+	let nonce8 = MustHex(t, "cafebabefacedbad")
+	let sealed8 = match AesGcmSeal(key, nonce8, pt, aad) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(sealed8), "61353b4c2806934a777ff51fa22a4755699b2a714fcdc6f83766e5f97b6c742373806900e49f24b22b097544d4896b424989b5e1ebac0f07c23f45983612d2e79e3b0785561be14aaca2fccb")
+	match AesGcmOpen(key, nonce8, sealed8, aad) {
+		.Ok(v) => t.Equal(BytesToHex(v), BytesToHex(pt))
+		.Err(e) => t.Fail(e)
+	}
+	// Tampered tag must fail
+	let badSealed = CloneBytes(sealed)
+	badSealed.Set(badSealed.Len() - 1, badSealed[badSealed.Len() - 1] ^ 1 as U8)
+	match AesGcmOpen(key, nonce, badSealed, aad) {
+		.Ok(_) => t.Fail("tampered AES-GCM tag must be rejected")
+		.Err(_) => {}
+	}
+
+	// RFC 8439 §2.8.2 ChaCha20-Poly1305 AEAD vector
+	let ccKey = MustHex(t, "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+	let ccNonce = MustHex(t, "070000004041424344454647")
+	let ccAad = MustHex(t, "50515253c0c1c2c3c4c5c6c7")
+	let ccPt = StringToBytes("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+	let ccSealed = match ChaCha20Poly1305Seal(ccKey, ccNonce, ccPt, ccAad) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(ccSealed), "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691")
+	match ChaCha20Poly1305Open(ccKey, ccNonce, ccSealed, ccAad) {
+		.Ok(v) => t.Equal(BytesToString(v), BytesToString(ccPt))
+		.Err(e) => t.Fail(e)
+	}
+	match ChaCha20Poly1305Open(ccKey, ZeroBytes(11), ccSealed, ccAad) {
+		.Ok(_) => t.Fail("expected error on 11-byte ChaCha20-Poly1305 nonce")
+		.Err(_) => {}
+	}
+}
+
+@Test
+fun TestCurve25519TlsVectorsAndX509NegativeCases(t: ^testing.Test) {
+	// RFC 7748 §5.2 X25519 vector 1
+	let scalar = MustHex(t, "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+	let u = MustHex(t, "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+	match X25519(scalar, u) {
+		.Ok(out) => t.Equal(BytesToHex(out), "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+		.Err(e) => t.Fail(e)
+	}
+	match X25519SharedSecret(scalar, ZeroBytes(32)) {
+		.Ok(_) => t.Fail("expected low-order X25519 rejection")
+		.Err(_) => {}
+	}
+
+	// RFC 8032 §7.1 Ed25519 test vector 1
+	let seed = MustHex(t, "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+	let kp = match Ed25519KeyPairFromSeed(seed) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(kp.publicKey), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+
+	// X.509 negative cases: malformed PEM/DER, bad signature, missing roots, issuer mismatch
+	if let .Ok(_) = ParseX509PemBundle("-----BEGIN CERTIFICATE-----\nnotbase64***\n-----END CERTIFICATE-----\n") {
+		t.Fail("malformed PEM must fail")
+	}
+	if let .Ok(_) = ParseX509Der([0x30 as U8, 0x05 as U8, 0x01 as U8]) {
+		t.Fail("malformed DER must fail")
+	}
+	if let .Ok(_) = VerifyCertificateChain([], [], "", 0) {
+		t.Fail("empty chain must fail")
+	}
+	let der = match BuildSelfSignedEd25519CertDer(kp, "neg.local", ["neg.local"], []) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let cert = match ParseX509Der(der) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	// Flip one signature bit in DER -> ParseX509Der yields a cert with invalid signature
+	let badDer = CloneBytes(der)
+	badDer.Set(badDer.Len() - 1, badDer[badDer.Len() - 1] ^ 1 as U8)
+	let badCert = match ParseX509Der(badDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("tampered DER should still parse as X.509: " + e)
+			return
+		}
+	}
+	t.Assert(!VerifyCertSignature(badCert, cert), "tampered certificate signature must not verify")
+	if let .Ok(_) = VerifyCertificateChain([badCert], [cert], "neg.local", 1750000000) {
+		t.Fail("tampered leaf must not verify against untampered root")
+	}
+	// No trusted roots
+	if let .Ok(_) = VerifyCertificateChain([cert], [], "neg.local", 1750000000) {
+		t.Fail("missing roots must fail")
+	}
+	// Exactly at NotBefore and NotAfter boundaries should pass (inclusive), beyond must fail
+	if let .Err(e) = VerifyCertificateChain([cert], [cert], "neg.local", cert.notBeforeUnix) {
+		t.Fail("NotBefore boundary should be valid: " + e)
+	}
+	if let .Err(e) = VerifyCertificateChain([cert], [cert], "neg.local", cert.notAfterUnix) {
+		t.Fail("NotAfter boundary should be valid: " + e)
+	}
+	if let .Ok(_) = VerifyCertificateChain([cert], [cert], "neg.local", cert.notAfterUnix + 1) {
+		t.Fail("past NotAfter must fail")
+	}
+
+	// TL-1 documented server limitation: Ed25519 signing key validation rejects malformed PKCS#8 PEM
+	if let .Ok(_) = ParseEd25519PrivateKeyPem("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n") {
+		t.Fail("invalid Ed25519 PKCS#8 PEM must fail")
+	}
+	if let .Ok(_) = TlsServerConfig.FromEd25519Pem("invalid", "invalid") {
+		t.Fail("invalid PEM server config must fail")
+	}
+}
+
+@Test
+fun TestLoopbackCloseNotifyCleanEof(t: ^testing.Test) {
+	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	srvCfg.enablePostQuantum = false
+	let rootCert = match ParseX509Der(srvCfg.certChainDer[0]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var s = match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(v) => v
+			.Err(_) => return false
+		}
+		let req = match s.ReadString(64) {
+			.Ok(v) => v
+			.Err(_) => {
+				s.Close()
+				return false
+			}
+		}
+		s.Close()
+		req == "ping"
+	}
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.rootCas = [rootCert]
+	cliCfg.enablePostQuantum = false
+	var cli = match TlsClient.Connect("localhost", port, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail(e)
+			return
+		}
+	}
+	match cli.WriteString("ping") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e)
+	}
+	// Server Close sends close_notify; client ReadString must cleanly return empty string (not an error)
+	let afterClose = match cli.ReadString(64) {
+		.Ok(s) => s
+		.Err(e) => {
+			cli.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("expected clean EOF after close_notify, got error: " + e)
+			return
+		}
+	}
+	t.Equal(afterClose, "")
+	cli.Close()
+	listener.Close()
+	t.Assert(srvTask.Join(), "server close_notify test failed")
 }
 
 // ============================================================================

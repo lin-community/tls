@@ -1,9 +1,9 @@
 //! Pure-Lin FIPS 180-4 SHA-256, SHA-384, SHA-512, RFC 2104 HMAC, RFC 5869 HKDF,
 //! and RFC 8446 §7.1 TLS 1.3 `HKDF-Expand-Label` & `Derive-Secret`.
 
-fun Sha256RoundConstants() -> List[U32] {
-	[0x428a2f98 as U32, 0x71374491 as U32, 0xb5c0fbcf as U32, 0xe9b5dba5 as U32, 0x3956c25b as U32, 0x59f111f1 as U32, 0x923f82a4 as U32, 0xab1c5ed5 as U32, 0xd807aa98 as U32, 0x12835b01 as U32, 0x243185be as U32, 0x550c7dc3 as U32, 0x72be5d74 as U32, 0x80deb1fe as U32, 0x9bdc06a7 as U32, 0xc19bf174 as U32, 0xe49b69c1 as U32, 0xefbe4786 as U32, 0x0fc19dc6 as U32, 0x240ca1cc as U32, 0x2de92c6f as U32, 0x4a7484aa as U32, 0x5cb0a9dc as U32, 0x76f988da as U32, 0x983e5152 as U32, 0xa831c66d as U32, 0xb00327c8 as U32, 0xbf597fc7 as U32, 0xc6e00bf3 as U32, 0xd5a79147 as U32, 0x06ca6351 as U32, 0x14292967 as U32, 0x27b70a85 as U32, 0x2e1b2138 as U32, 0x4d2c6dfc as U32, 0x53380d13 as U32, 0x650a7354 as U32, 0x766a0abb as U32, 0x81c2c92e as U32, 0x92722c85 as U32, 0xa2bfe8a1 as U32, 0xa81a664b as U32, 0xc24b8b70 as U32, 0xc76c51a3 as U32, 0xd192e819 as U32, 0xd6990624 as U32, 0xf40e3585 as U32, 0x106aa070 as U32, 0x19a4c116 as U32, 0x1e376c08 as U32, 0x2748774c as U32, 0x34b0bcb5 as U32, 0x391c0cb3 as U32, 0x4ed8aa4a as U32, 0x5b9cca4f as U32, 0x682e6ff3 as U32, 0x748f82ee as U32, 0x78a5636f as U32, 0x84c87814 as U32, 0x8cc70208 as U32, 0x90befffa as U32, 0xa4506ceb as U32, 0xbef9a3f7 as U32, 0xc67178f2 as U32]
-}
+// RFC 2104 §2: HMAC inner and outer padding bytes
+const HMAC_IPAD_BYTE: U8 = 0x36 as U8
+const HMAC_OPAD_BYTE: U8 = 0x5c as U8
 
 /// Streaming FIPS 180-4 SHA-256 hasher.
 pub struct Sha256Hasher {
@@ -38,7 +38,6 @@ def Sha256Hasher {
 	}
 
 	/// Resets this hasher back to its initial state.
-
 	pub fun Reset(var self) {
 		self.h0 = 0x6a09e667 as U32
 		self.h1 = 0xbb67ae85 as U32
@@ -48,23 +47,23 @@ def Sha256Hasher {
 		self.h5 = 0x9b05688c as U32
 		self.h6 = 0x1f83d9ab as U32
 		self.h7 = 0x5be0cd19 as U32
-		let emptyBuf: List[U8] = []
-		self.buf = emptyBuf
+		self.buf.Clear()
 		self.totalBytes = 0 as U64
 	}
 
 	fun CompressBlock(var self, block: List[U8], off: I64) {
-		let k = Sha256RoundConstants()
-		let w: List[U32] = []
+		// FIPS 180-4 §4.2.2 SHA-256 round constants
+		let k: Array[U32, 64] = [0x428a2f98 as U32, 0x71374491 as U32, 0xb5c0fbcf as U32, 0xe9b5dba5 as U32, 0x3956c25b as U32, 0x59f111f1 as U32, 0x923f82a4 as U32, 0xab1c5ed5 as U32, 0xd807aa98 as U32, 0x12835b01 as U32, 0x243185be as U32, 0x550c7dc3 as U32, 0x72be5d74 as U32, 0x80deb1fe as U32, 0x9bdc06a7 as U32, 0xc19bf174 as U32, 0xe49b69c1 as U32, 0xefbe4786 as U32, 0x0fc19dc6 as U32, 0x240ca1cc as U32, 0x2de92c6f as U32, 0x4a7484aa as U32, 0x5cb0a9dc as U32, 0x76f988da as U32, 0x983e5152 as U32, 0xa831c66d as U32, 0xb00327c8 as U32, 0xbf597fc7 as U32, 0xc6e00bf3 as U32, 0xd5a79147 as U32, 0x06ca6351 as U32, 0x14292967 as U32, 0x27b70a85 as U32, 0x2e1b2138 as U32, 0x4d2c6dfc as U32, 0x53380d13 as U32, 0x650a7354 as U32, 0x766a0abb as U32, 0x81c2c92e as U32, 0x92722c85 as U32, 0xa2bfe8a1 as U32, 0xa81a664b as U32, 0xc24b8b70 as U32, 0xc76c51a3 as U32, 0xd192e819 as U32, 0xd6990624 as U32, 0xf40e3585 as U32, 0x106aa070 as U32, 0x19a4c116 as U32, 0x1e376c08 as U32, 0x2748774c as U32, 0x34b0bcb5 as U32, 0x391c0cb3 as U32, 0x4ed8aa4a as U32, 0x5b9cca4f as U32, 0x682e6ff3 as U32, 0x748f82ee as U32, 0x78a5636f as U32, 0x84c87814 as U32, 0x8cc70208 as U32, 0x90befffa as U32, 0xa4506ceb as U32, 0xbef9a3f7 as U32, 0xc67178f2 as U32]
+		var w: Array[U32, 64] = Array.Zero()
 		var j: I64 = 0
 		for j < 16 {
-			w.Push(ReadBeU32(block, off + j * 4))
+			w.Set(j, ReadBeU32(block, off + j * 4))
 			j += 1
 		}
 		for j < 64 {
 			let s0 = Rotr32(w[j - 15], 7 as U32) ^ Rotr32(w[j - 15], 18 as U32) ^ w[j - 15] >> 3
 			let s1 = Rotr32(w[j - 2], 17 as U32) ^ Rotr32(w[j - 2], 19 as U32) ^ w[j - 2] >> 10
-			w.Push(w[j - 16] + s0 + w[j - 7] + s1)
+			w.Set(j, w[j - 16] + s0 + w[j - 7] + s1)
 			j += 1
 		}
 		var a = self.h0
@@ -105,7 +104,6 @@ def Sha256Hasher {
 	}
 
 	/// Feeds `data` into the SHA-256 hash state.
-
 	pub fun Write(var self, data: List[U8]) {
 		if data.Len() == 0 { return }
 		self.totalBytes = self.totalBytes + data.Len() as U64
@@ -117,8 +115,7 @@ def Sha256Hasher {
 			}
 			if self.buf.Len() == 64 {
 				self.CompressBlock(self.buf, 0)
-				let emptyBuf: List[U8] = []
-				self.buf = emptyBuf
+				self.buf.Clear()
 			}
 		}
 		for off + 64 <= data.Len() {
@@ -132,7 +129,6 @@ def Sha256Hasher {
 	}
 
 	/// Computes the 32-byte SHA-256 digest without mutating this hasher.
-
 	pub fun Finalize(self) -> List[U8] {
 		let pad: List[U8] = []
 		for b in self.buf {
@@ -183,10 +179,6 @@ pub fun Sha256(data: List[U8]) -> List[U8] {
 	h.Finalize()
 }
 
-fun Sha512RoundConstants() -> List[U64] {
-	[0x428a2f98d728ae22 as U64, 0x7137449123ef65cd as U64, 0xb5c0fbcfec4d3b2f as U64, 0xe9b5dba58189dbbc as U64, 0x3956c25bf348b538 as U64, 0x59f111f1b605d019 as U64, 0x923f82a4af194f9b as U64, 0xab1c5ed5da6d8118 as U64, 0xd807aa98a3030242 as U64, 0x12835b0145706fbe as U64, 0x243185be4ee4b28c as U64, 0x550c7dc3d5ffb4e2 as U64, 0x72be5d74f27b896f as U64, 0x80deb1fe3b1696b1 as U64, 0x9bdc06a725c71235 as U64, 0xc19bf174cf692694 as U64, 0xe49b69c19ef14ad2 as U64, 0xefbe4786384f25e3 as U64, 0x0fc19dc68b8cd5b5 as U64, 0x240ca1cc77ac9c65 as U64, 0x2de92c6f592b0275 as U64, 0x4a7484aa6ea6e483 as U64, 0x5cb0a9dcbd41fbd4 as U64, 0x76f988da831153b5 as U64, 0x983e5152ee66dfab as U64, 0xa831c66d2db43210 as U64, 0xb00327c898fb213f as U64, 0xbf597fc7beef0ee4 as U64, 0xc6e00bf33da88fc2 as U64, 0xd5a79147930aa725 as U64, 0x06ca6351e003826f as U64, 0x142929670a0e6e70 as U64, 0x27b70a8546d22ffc as U64, 0x2e1b21385c26c926 as U64, 0x4d2c6dfc5ac42aed as U64, 0x53380d139d95b3df as U64, 0x650a73548baf63de as U64, 0x766a0abb3c77b2a8 as U64, 0x81c2c92e47edaee6 as U64, 0x92722c851482353b as U64, 0xa2bfe8a14cf10364 as U64, 0xa81a664bbc423001 as U64, 0xc24b8b70d0f89791 as U64, 0xc76c51a30654be30 as U64, 0xd192e819d6ef5218 as U64, 0xd69906245565a910 as U64, 0xf40e35855771202a as U64, 0x106aa07032bbd1b8 as U64, 0x19a4c116b8d2d0c8 as U64, 0x1e376c085141ab53 as U64, 0x2748774cdf8eeb99 as U64, 0x34b0bcb5e19b48a8 as U64, 0x391c0cb3c5c95a63 as U64, 0x4ed8aa4ae3418acb as U64, 0x5b9cca4f7763e373 as U64, 0x682e6ff3d6b2b8a3 as U64, 0x748f82ee5defb2fc as U64, 0x78a5636f43172f60 as U64, 0x84c87814a1f0ab72 as U64, 0x8cc702081a6439ec as U64, 0x90befffa23631e28 as U64, 0xa4506cebde82bde9 as U64, 0xbef9a3f7b2c67915 as U64, 0xc67178f2e372532b as U64, 0xca273eceea26619c as U64, 0xd186b8c721c0c207 as U64, 0xeada7dd6cde0eb1e as U64, 0xf57d4f7fee6ed178 as U64, 0x06f067aa72176fba as U64, 0x0a637dc5a2c898a6 as U64, 0x113f9804bef90dae as U64, 0x1b710b35131c471b as U64, 0x28db77f523047d84 as U64, 0x32caab7b40c72493 as U64, 0x3c9ebe0a15c9bebc as U64, 0x431d67c49c100d4c as U64, 0x4cc5d4becb3e42b6 as U64, 0x597f299cfc657e2a as U64, 0x5fcb6fab3ad6faec as U64, 0x6c44198c4a475817 as U64]
-}
-
 /// Streaming FIPS 180-4 SHA-512 / SHA-384 hasher (`is384` selects SHA-384 IV and 48-byte output).
 pub struct Sha512Hasher {
 	h0: U64
@@ -222,7 +214,6 @@ def Sha512Hasher {
 	}
 
 	/// Creates a new SHA-384 streaming hasher.
-
 	pub fun New384() -> Sha512Hasher {
 		let emptyBuf: List[U8] = []
 		Sha512Hasher{
@@ -241,17 +232,18 @@ def Sha512Hasher {
 	}
 
 	fun CompressBlock(var self, block: List[U8], off: I64) {
-		let k = Sha512RoundConstants()
-		let w: List[U64] = []
+		// FIPS 180-4 §4.2.3 SHA-512 round constants
+		let k: Array[U64, 80] = [0x428a2f98d728ae22 as U64, 0x7137449123ef65cd as U64, 0xb5c0fbcfec4d3b2f as U64, 0xe9b5dba58189dbbc as U64, 0x3956c25bf348b538 as U64, 0x59f111f1b605d019 as U64, 0x923f82a4af194f9b as U64, 0xab1c5ed5da6d8118 as U64, 0xd807aa98a3030242 as U64, 0x12835b0145706fbe as U64, 0x243185be4ee4b28c as U64, 0x550c7dc3d5ffb4e2 as U64, 0x72be5d74f27b896f as U64, 0x80deb1fe3b1696b1 as U64, 0x9bdc06a725c71235 as U64, 0xc19bf174cf692694 as U64, 0xe49b69c19ef14ad2 as U64, 0xefbe4786384f25e3 as U64, 0x0fc19dc68b8cd5b5 as U64, 0x240ca1cc77ac9c65 as U64, 0x2de92c6f592b0275 as U64, 0x4a7484aa6ea6e483 as U64, 0x5cb0a9dcbd41fbd4 as U64, 0x76f988da831153b5 as U64, 0x983e5152ee66dfab as U64, 0xa831c66d2db43210 as U64, 0xb00327c898fb213f as U64, 0xbf597fc7beef0ee4 as U64, 0xc6e00bf33da88fc2 as U64, 0xd5a79147930aa725 as U64, 0x06ca6351e003826f as U64, 0x142929670a0e6e70 as U64, 0x27b70a8546d22ffc as U64, 0x2e1b21385c26c926 as U64, 0x4d2c6dfc5ac42aed as U64, 0x53380d139d95b3df as U64, 0x650a73548baf63de as U64, 0x766a0abb3c77b2a8 as U64, 0x81c2c92e47edaee6 as U64, 0x92722c851482353b as U64, 0xa2bfe8a14cf10364 as U64, 0xa81a664bbc423001 as U64, 0xc24b8b70d0f89791 as U64, 0xc76c51a30654be30 as U64, 0xd192e819d6ef5218 as U64, 0xd69906245565a910 as U64, 0xf40e35855771202a as U64, 0x106aa07032bbd1b8 as U64, 0x19a4c116b8d2d0c8 as U64, 0x1e376c085141ab53 as U64, 0x2748774cdf8eeb99 as U64, 0x34b0bcb5e19b48a8 as U64, 0x391c0cb3c5c95a63 as U64, 0x4ed8aa4ae3418acb as U64, 0x5b9cca4f7763e373 as U64, 0x682e6ff3d6b2b8a3 as U64, 0x748f82ee5defb2fc as U64, 0x78a5636f43172f60 as U64, 0x84c87814a1f0ab72 as U64, 0x8cc702081a6439ec as U64, 0x90befffa23631e28 as U64, 0xa4506cebde82bde9 as U64, 0xbef9a3f7b2c67915 as U64, 0xc67178f2e372532b as U64, 0xca273eceea26619c as U64, 0xd186b8c721c0c207 as U64, 0xeada7dd6cde0eb1e as U64, 0xf57d4f7fee6ed178 as U64, 0x06f067aa72176fba as U64, 0x0a637dc5a2c898a6 as U64, 0x113f9804bef90dae as U64, 0x1b710b35131c471b as U64, 0x28db77f523047d84 as U64, 0x32caab7b40c72493 as U64, 0x3c9ebe0a15c9bebc as U64, 0x431d67c49c100d4c as U64, 0x4cc5d4becb3e42b6 as U64, 0x597f299cfc657e2a as U64, 0x5fcb6fab3ad6faec as U64, 0x6c44198c4a475817 as U64]
+		var w: Array[U64, 80] = Array.Zero()
 		var j: I64 = 0
 		for j < 16 {
-			w.Push(ReadBeU64(block, off + j * 8))
+			w.Set(j, ReadBeU64(block, off + j * 8))
 			j += 1
 		}
 		for j < 80 {
 			let s0 = Rotr64(w[j - 15], 1 as U64) ^ Rotr64(w[j - 15], 8 as U64) ^ w[j - 15] >> 7
 			let s1 = Rotr64(w[j - 2], 19 as U64) ^ Rotr64(w[j - 2], 61 as U64) ^ w[j - 2] >> 6
-			w.Push(w[j - 16] + s0 + w[j - 7] + s1)
+			w.Set(j, w[j - 16] + s0 + w[j - 7] + s1)
 			j += 1
 		}
 
@@ -293,7 +285,6 @@ def Sha512Hasher {
 	}
 
 	/// Feeds `data` into the SHA-384/SHA-512 hash state.
-
 	pub fun Write(var self, data: List[U8]) {
 		if data.Len() == 0 { return }
 		self.totalBytes = self.totalBytes + data.Len() as U64
@@ -305,8 +296,7 @@ def Sha512Hasher {
 			}
 			if self.buf.Len() == 128 {
 				self.CompressBlock(self.buf, 0)
-				let emptyBuf: List[U8] = []
-				self.buf = emptyBuf
+				self.buf.Clear()
 			}
 		}
 		for off + 128 <= data.Len() {
@@ -320,7 +310,6 @@ def Sha512Hasher {
 	}
 
 	/// Computes the 48-byte (SHA-384) or 64-byte (SHA-512) digest without mutating this hasher.
-
 	pub fun Finalize(self) -> List[U8] {
 		let pad: List[U8] = []
 		for b in self.buf {
@@ -383,122 +372,6 @@ pub fun Sha512(data: List[U8]) -> List[U8] {
 	h.Finalize()
 }
 
-/// Computes RFC 2104 HMAC-SHA256 (32-byte MAC).
-pub fun HmacSha256(key: List[U8], data: List[U8]) -> List[U8] {
-	let k0 = if key.Len() > 64 { Sha256(key) } else { key }
-	let ipad: List[U8] = []
-	let opad: List[U8] = []
-	var i: I64 = 0
-	for i < 64 {
-		let kb = if i < k0.Len() { k0[i] } else { 0 as U8 }
-		ipad.Push(kb ^ 0x36 as U8)
-		opad.Push(kb ^ 0x5c as U8)
-		i += 1
-	}
-	var inner = Sha256Hasher.New()
-	inner.Write(ipad)
-	inner.Write(data)
-	let innerHash = inner.Finalize()
-
-	var outer = Sha256Hasher.New()
-	outer.Write(opad)
-	outer.Write(innerHash)
-	outer.Finalize()
-}
-
-/// Computes RFC 2104 HMAC-SHA384 (48-byte MAC).
-pub fun HmacSha384(key: List[U8], data: List[U8]) -> List[U8] {
-	let k0 = if key.Len() > 128 { Sha384(key) } else { key }
-	let ipad: List[U8] = []
-	let opad: List[U8] = []
-	var i: I64 = 0
-	for i < 128 {
-		let kb = if i < k0.Len() { k0[i] } else { 0 as U8 }
-		ipad.Push(kb ^ 0x36 as U8)
-		opad.Push(kb ^ 0x5c as U8)
-		i += 1
-	}
-	var inner = Sha512Hasher.New384()
-	inner.Write(ipad)
-	inner.Write(data)
-	let innerHash = inner.Finalize()
-
-	var outer = Sha512Hasher.New384()
-	outer.Write(opad)
-	outer.Write(innerHash)
-	outer.Finalize()
-}
-
-/// RFC 5869 HKDF-Extract using HMAC-SHA256.
-pub fun HkdfSha256Extract(salt: List[U8], ikm: List[U8]) -> List[U8] {
-	let actualSalt = if salt.Len() == 0 { ZeroBytes(32) } else { salt }
-	HmacSha256(actualSalt, ikm)
-}
-
-/// RFC 5869 HKDF-Expand using HMAC-SHA256 (`0 <= length <= 255 * 32`).
-pub fun HkdfSha256Expand(prk: List[U8], info: List[U8], length: I64) -> List[U8] ! String {
-	if length < 0 || length > 255 * 32 {
-		return .Err("tls: hkdf-sha256: invalid output length")
-	}
-	if length == 0 {
-		let empty: List[U8] = []
-		return .Ok(empty)
-	}
-	let n = (length + 31) / 32
-	let okm: List[U8] = []
-	var prev: List[U8] = []
-	var counter: I64 = 1
-	for counter <= n {
-		let input: List[U8] = []
-		AppendBytes(input, prev)
-		AppendBytes(input, info)
-		input.Push(counter as U8)
-		prev = HmacSha256(prk, input)
-		var i: I64 = 0
-		for i < prev.Len() && okm.Len() < length {
-			okm.Push(prev[i])
-			i += 1
-		}
-		counter += 1
-	}
-	.Ok(okm)
-}
-
-/// RFC 5869 HKDF-Extract using HMAC-SHA384.
-pub fun HkdfSha384Extract(salt: List[U8], ikm: List[U8]) -> List[U8] {
-	let actualSalt = if salt.Len() == 0 { ZeroBytes(48) } else { salt }
-	HmacSha384(actualSalt, ikm)
-}
-
-/// RFC 5869 HKDF-Expand using HMAC-SHA384 (`0 <= length <= 255 * 48`).
-pub fun HkdfSha384Expand(prk: List[U8], info: List[U8], length: I64) -> List[U8] ! String {
-	if length < 0 || length > 255 * 48 {
-		return .Err("tls: hkdf-sha384: invalid output length")
-	}
-	if length == 0 {
-		let empty: List[U8] = []
-		return .Ok(empty)
-	}
-	let n = (length + 47) / 48
-	let okm: List[U8] = []
-	var prev: List[U8] = []
-	var counter: I64 = 1
-	for counter <= n {
-		let input: List[U8] = []
-		AppendBytes(input, prev)
-		AppendBytes(input, info)
-		input.Push(counter as U8)
-		prev = HmacSha384(prk, input)
-		var i: I64 = 0
-		for i < prev.Len() && okm.Len() < length {
-			okm.Push(prev[i])
-			i += 1
-		}
-		counter += 1
-	}
-	.Ok(okm)
-}
-
 /// Hash algorithm selected by a TLS 1.3 cipher suite.
 pub enum HashAlg {
 	Sha256
@@ -515,6 +388,13 @@ def HashAlg {
 	}
 }
 
+fun HashBlockLen(alg: HashAlg) -> I64 {
+	match alg {
+		.Sha256 => 64
+		.Sha384 => 128
+	}
+}
+
 /// Computes the hash digest of `data` using `alg`.
 pub fun HashDigest(alg: HashAlg, data: List[U8]) -> List[U8] {
 	match alg {
@@ -523,28 +403,117 @@ pub fun HashDigest(alg: HashAlg, data: List[U8]) -> List[U8] {
 	}
 }
 
+fun HashPair(alg: HashAlg, a: List[U8], b: List[U8]) -> List[U8] {
+	match alg {
+		.Sha256 => {
+			var h = Sha256Hasher.New()
+			h.Write(a)
+			h.Write(b)
+			h.Finalize()
+		}
+		.Sha384 => {
+			var h = Sha512Hasher.New384()
+			h.Write(a)
+			h.Write(b)
+			h.Finalize()
+		}
+	}
+}
+
+/// Computes RFC 2104 HMAC under `alg` (unified implementation for SHA-256/SHA-384).
+fun HmacWithAlg(alg: HashAlg, key: List[U8], data: List[U8]) -> List[U8] {
+	let blockLen = HashBlockLen(alg)
+	let k0 = if key.Len() > blockLen { HashDigest(alg, key) } else { key }
+	let ipad: List[U8] = []
+	let opad: List[U8] = []
+	var i: I64 = 0
+	for i < blockLen {
+		let kb = if i < k0.Len() { k0[i] } else { 0 as U8 }
+		ipad.Push(kb ^ HMAC_IPAD_BYTE)
+		opad.Push(kb ^ HMAC_OPAD_BYTE)
+		i += 1
+	}
+	let innerHash = HashPair(alg, ipad, data)
+	HashPair(alg, opad, innerHash)
+}
+
+/// Computes RFC 2104 HMAC-SHA256 (32-byte MAC).
+pub fun HmacSha256(key: List[U8], data: List[U8]) -> List[U8] {
+	HmacWithAlg(.Sha256, key, data)
+}
+
+/// Computes RFC 2104 HMAC-SHA384 (48-byte MAC).
+pub fun HmacSha384(key: List[U8], data: List[U8]) -> List[U8] {
+	HmacWithAlg(.Sha384, key, data)
+}
+
+fun HkdfExtractWithAlg(alg: HashAlg, salt: List[U8], ikm: List[U8]) -> List[U8] {
+	let actualSalt = if salt.Len() == 0 { ZeroBytes(alg.DigestLen()) } else { salt }
+	HmacWithAlg(alg, actualSalt, ikm)
+}
+
+fun HkdfExpandWithAlg(alg: HashAlg, prk: List[U8], info: List[U8], length: I64) -> List[U8] ! String {
+	let hashLen = alg.DigestLen()
+	if length < 0 || length > 255 * hashLen {
+		return .Err("tls: hkdf: invalid output length")
+	}
+	if length == 0 {
+		let empty: List[U8] = []
+		return .Ok(empty)
+	}
+	let n = (length + hashLen - 1) / hashLen
+	let okm: List[U8] = []
+	var prev: List[U8] = []
+	var counter: I64 = 1
+	for counter <= n {
+		let input: List[U8] = []
+		AppendBytes(input, prev)
+		AppendBytes(input, info)
+		input.Push(counter as U8)
+		prev = HmacWithAlg(alg, prk, input)
+		var i: I64 = 0
+		for i < prev.Len() && okm.Len() < length {
+			okm.Push(prev[i])
+			i += 1
+		}
+		counter += 1
+	}
+	.Ok(okm)
+}
+
+/// RFC 5869 HKDF-Extract using HMAC-SHA256.
+pub fun HkdfSha256Extract(salt: List[U8], ikm: List[U8]) -> List[U8] {
+	HkdfExtractWithAlg(.Sha256, salt, ikm)
+}
+
+/// RFC 5869 HKDF-Expand using HMAC-SHA256 (`0 <= length <= 255 * 32`).
+pub fun HkdfSha256Expand(prk: List[U8], info: List[U8], length: I64) -> List[U8] ! String {
+	HkdfExpandWithAlg(.Sha256, prk, info, length)
+}
+
+/// RFC 5869 HKDF-Extract using HMAC-SHA384.
+pub fun HkdfSha384Extract(salt: List[U8], ikm: List[U8]) -> List[U8] {
+	HkdfExtractWithAlg(.Sha384, salt, ikm)
+}
+
+/// RFC 5869 HKDF-Expand using HMAC-SHA384 (`0 <= length <= 255 * 48`).
+pub fun HkdfSha384Expand(prk: List[U8], info: List[U8], length: I64) -> List[U8] ! String {
+	HkdfExpandWithAlg(.Sha384, prk, info, length)
+}
+
 /// Computes HMAC under `alg`.
 pub fun HmacDigest(alg: HashAlg, key: List[U8], data: List[U8]) -> List[U8] {
-	match alg {
-		.Sha256 => HmacSha256(key, data)
-		.Sha384 => HmacSha384(key, data)
-	}
+	HmacWithAlg(alg, key, data)
 }
 
 /// Computes HKDF-Extract under `alg`.
 pub fun HkdfExtract(alg: HashAlg, salt: List[U8], ikm: List[U8]) -> List[U8] {
-	match alg {
-		.Sha256 => HkdfSha256Extract(salt, ikm)
-		.Sha384 => HkdfSha384Extract(salt, ikm)
-	}
+	HkdfExtractWithAlg(alg, salt, ikm)
 }
 
 /// Computes HKDF-Expand under `alg`.
 pub fun HkdfExpand(alg: HashAlg, prk: List[U8], info: List[U8], length: I64) -> List[U8] ! String {
-	match alg {
-		.Sha256 => HkdfSha256Expand(prk, info, length)
-		.Sha384 => HkdfSha384Expand(prk, info, length)
-	}
+	HkdfExpandWithAlg(alg, prk, info, length)
 }
 
 /// Builds the RFC 8446 §7.1 `HkdfLabel` structure with the `"tls13 "` prefix and expands `secret`.

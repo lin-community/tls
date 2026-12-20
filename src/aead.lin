@@ -1,6 +1,28 @@
 //! Pure-Lin AEAD ciphers for TLS 1.3:
-//! - NIST FIPS 197 AES-128-GCM and AES-256-GCM (SP 800-38D, algebraic S-box over GF(2^8) mod 0x11B + affine 0x63)
+//! - NIST FIPS 197 AES-128-GCM and AES-256-GCM (SP 800-38D, static S-box in .rodata and 4-bit GHASH table)
 //! - RFC 8439 ChaCha20-Poly1305
+
+// FIPS 197 Figure 7: AES S-box lookup table in static .rodata (zero runtime construction).
+const AES_SBOX: String = "c|w{\xF2ko\xC50\x01g+\xFE׫vʂ\xC9}\xFAYG\xF0\xADԢ\xAF\x9C\xA4r\xC0\xB7\xFD\x93&6?\xF7\xCC4\xA5\xE5\xF1q\xD81\x15\x04\xC7#\xC3\x18\x96\x05\x9A\x07\x12\x80\xE2\xEB'\xB2u\t\x83,\x1A\x1BnZ\xA0R;ֳ)\xE3/\x84S\xD1\0\xED \xFC\xB1[j˾9JLX\xCF\xD0\xEF\xAA\xFBCM3\x85E\xF9\x02\x7FP<\x9F\xA8Q\xA3@\x8F\x92\x9D8\xF5\xBC\xB6\xDA!\x10\xFF\xF3\xD2\xCD\x0C\x13\xEC_\x97D\x17ħ~=d]\x19s`\x81O\xDC\"*\x90\x88F\xEE\xB8\x14\xDE^\x0B\xDB\xE02:\nI\x06$\\\xC2Ӭb\x91\x95\xE4y\xE7\xC87m\x8D\xD5N\xA9lV\xF4\xEAez\xAE\x08\xBAx%.\x1C\xA6\xB4\xC6\xE8\xDDt\x1FK\xBD\x8B\x8Ap>\xB5fH\x03\xF6\x0Ea5W\xB9\x86\xC1\x1D\x9E\xE1\xF8\x98\x11iَ\x94\x9B\x1E\x87\xE9\xCEU(ߌ\xA1\x89\r\xBF\xE6BhA\x99-\x0F\xB0T\xBB\x16"
+
+// NIST SP 800-38D §6.3: GF(2^128) reduction polynomial R = 0xE1 || 0^120 (x^128 + x^7 + x^2 + x + 1)
+const GCM_REDUCTION_POLY: U64 = 0xE100000000000000 as U64
+
+// Reduction contributions when shifting a GF(2^128) element right by 4 bits (one nibble),
+// derived from 4 sequential shift-and-reduce steps of GCM_REDUCTION_POLY.
+const GCM_RED4_BIT0: U64 = 0x1c20000000000000 as U64
+const GCM_RED4_BIT1: U64 = 0x3840000000000000 as U64
+const GCM_RED4_BIT2: U64 = 0x7080000000000000 as U64
+const GCM_RED4_BIT3: U64 = 0xE100000000000000 as U64
+
+// RFC 8439 §2.3: ASCII "expand 32-byte k" as four little-endian U32 words
+const CHACHA_CONST_0: U32 = 0x61707865 as U32
+const CHACHA_CONST_1: U32 = 0x3320646e as U32
+const CHACHA_CONST_2: U32 = 0x79622d32 as U32
+const CHACHA_CONST_3: U32 = 0x6b206574 as U32
+
+// RFC 8439 §2.5: Poly1305 tag size (16 bytes)
+const POLY1305_TAG_SIZE: I64 = 16
 
 fun AesXtime(x: U8) -> U8 {
 	let v = x as U32
@@ -53,21 +75,11 @@ pub fun AesSboxByte(x: U8) -> U8 {
 	s as U8
 }
 
-fun AesBuildSbox() -> List[U8] {
-	let sbox: List[U8] = []
-	var i: I64 = 0
-	for i < 256 {
-		sbox.Push(AesSboxByte(i as U8))
-		i += 1
-	}
-	sbox
-}
-
-fun AesSubWord(sbox: List[U8], w: U32) -> U32 {
-	let b0 = sbox[(w >> 24 & 0xFF as U32) as I64] as U32
-	let b1 = sbox[(w >> 16 & 0xFF as U32) as I64] as U32
-	let b2 = sbox[(w >> 8 & 0xFF as U32) as I64] as U32
-	let b3 = sbox[(w & 0xFF as U32) as I64] as U32
+fun AesSubWord(w: U32) -> U32 {
+	let b0 = AES_SBOX.ByteAt((w >> 24 & 0xFF as U32) as I64) as U32
+	let b1 = AES_SBOX.ByteAt((w >> 16 & 0xFF as U32) as I64) as U32
+	let b2 = AES_SBOX.ByteAt((w >> 8 & 0xFF as U32) as I64) as U32
+	let b3 = AES_SBOX.ByteAt((w & 0xFF as U32) as I64) as U32
 	b0 << 24 | b1 << 16 | b2 << 8 | b3
 }
 
@@ -75,64 +87,81 @@ fun AesRotWord(w: U32) -> U32 {
 	w << 8 | w >> 24
 }
 
-fun AesAddRoundKey(st: List[U8], rk: List[U32], round: I64) {
-	var c: I64 = 0
-	for c < 4 {
-		let w = rk[round * 4 + c]
-		st.Set(c * 4 + 0, st[c * 4 + 0] ^ (w >> 24 & 0xFF as U32) as U8)
-		st.Set(c * 4 + 1, st[c * 4 + 1] ^ (w >> 16 & 0xFF as U32) as U8)
-		st.Set(c * 4 + 2, st[c * 4 + 2] ^ (w >> 8 & 0xFF as U32) as U8)
-		st.Set(c * 4 + 3, st[c * 4 + 3] ^ (w & 0xFF as U32) as U8)
-		c += 1
+struct AesBlockState {
+	b: Array[U8, 16]
+}
+
+def AesBlockState {
+	fun FromList(input: List[U8]) -> AesBlockState {
+		var arr: Array[U8, 16] = Array.Zero()
+		var i: I64 = 0
+		for i < 16 {
+			arr.Set(i, input[i])
+			i += 1
+		}
+		AesBlockState{ b: arr }
 	}
-}
 
-fun AesSubBytes(st: List[U8], table: List[U8]) {
-	var i: I64 = 0
-	for i < 16 {
-		st.Set(i, table[st[i] as I64])
-		i += 1
+	fun AddRoundKey(var self, rk: List[U32], round: I64) {
+		var c: I64 = 0
+		for c < 4 {
+			let w = rk[round * 4 + c]
+			let off = c * 4
+			self.b.Set(off, self.b[off] ^ (w >> 24 & 0xFF as U32) as U8)
+			self.b.Set(off + 1, self.b[off + 1] ^ (w >> 16 & 0xFF as U32) as U8)
+			self.b.Set(off + 2, self.b[off + 2] ^ (w >> 8 & 0xFF as U32) as U8)
+			self.b.Set(off + 3, self.b[off + 3] ^ (w & 0xFF as U32) as U8)
+			c += 1
+		}
 	}
-}
 
-fun AesShiftRows(st: List[U8]) {
-	let t1 = st[1]
-	st.Set(1, st[5])
-	st.Set(5, st[9])
-	st.Set(9, st[13])
-	st.Set(13, t1)
+	fun SubBytes(var self) {
+		var i: I64 = 0
+		for i < 16 {
+			self.b.Set(i, AES_SBOX.ByteAt(self.b[i] as I64))
+			i += 1
+		}
+	}
 
-	let t2 = st[2]
-	let t6 = st[6]
-	st.Set(2, st[10])
-	st.Set(6, st[14])
-	st.Set(10, t2)
-	st.Set(14, t6)
+	fun ShiftRows(var self) {
+		let t1 = self.b[1]
+		self.b.Set(1, self.b[5])
+		self.b.Set(5, self.b[9])
+		self.b.Set(9, self.b[13])
+		self.b.Set(13, t1)
 
-	let t15 = st[15]
-	st.Set(15, st[11])
-	st.Set(11, st[7])
-	st.Set(7, st[3])
-	st.Set(3, t15)
-}
+		let t2 = self.b[2]
+		let t6 = self.b[6]
+		self.b.Set(2, self.b[10])
+		self.b.Set(6, self.b[14])
+		self.b.Set(10, t2)
+		self.b.Set(14, t6)
 
-fun AesMixColumns(st: List[U8]) {
-	var c: I64 = 0
-	for c < 4 {
-		let off = c * 4
-		let a0 = st[off]
-		let a1 = st[off + 1]
-		let a2 = st[off + 2]
-		let a3 = st[off + 3]
-		let x0 = AesXtime(a0)
-		let x1 = AesXtime(a1)
-		let x2 = AesXtime(a2)
-		let x3 = AesXtime(a3)
-		st.Set(off, x0 ^ x1 ^ a1 ^ a2 ^ a3)
-		st.Set(off + 1, a0 ^ x1 ^ x2 ^ a2 ^ a3)
-		st.Set(off + 2, a0 ^ a1 ^ x2 ^ x3 ^ a3)
-		st.Set(off + 3, x0 ^ a0 ^ a1 ^ a2 ^ x3)
-		c += 1
+		let t15 = self.b[15]
+		self.b.Set(15, self.b[11])
+		self.b.Set(11, self.b[7])
+		self.b.Set(7, self.b[3])
+		self.b.Set(3, t15)
+	}
+
+	fun MixColumns(var self) {
+		var c: I64 = 0
+		for c < 4 {
+			let off = c * 4
+			let a0 = self.b[off]
+			let a1 = self.b[off + 1]
+			let a2 = self.b[off + 2]
+			let a3 = self.b[off + 3]
+			let x0 = AesXtime(a0)
+			let x1 = AesXtime(a1)
+			let x2 = AesXtime(a2)
+			let x3 = AesXtime(a3)
+			self.b.Set(off, x0 ^ x1 ^ a1 ^ a2 ^ a3)
+			self.b.Set(off + 1, a0 ^ x1 ^ x2 ^ a2 ^ a3)
+			self.b.Set(off + 2, a0 ^ a1 ^ x2 ^ x3 ^ a3)
+			self.b.Set(off + 3, x0 ^ a0 ^ a1 ^ a2 ^ x3)
+			c += 1
+		}
 	}
 }
 
@@ -145,6 +174,12 @@ fun Gf128FromBytes(buf: List[U8], off: I64) -> Gf128 {
 	Gf128{ hi: ReadBeU64(buf, off); lo: ReadBeU64(buf, off + 8) }
 }
 
+fun Gf128FromArr(arr: Array[U8, 16]) -> Gf128 {
+	let hi = arr[0] as U64 << 56 | arr[1] as U64 << 48 | arr[2] as U64 << 40 | arr[3] as U64 << 32 | arr[4] as U64 << 24 | arr[5] as U64 << 16 | arr[6] as U64 << 8 | arr[7] as U64
+	let lo = arr[8] as U64 << 56 | arr[9] as U64 << 48 | arr[10] as U64 << 40 | arr[11] as U64 << 32 | arr[12] as U64 << 24 | arr[13] as U64 << 16 | arr[14] as U64 << 8 | arr[15] as U64
+	Gf128{ hi: hi; lo: lo }
+}
+
 fun Gf128ToBytes(v: Gf128) -> List[U8] {
 	let out: List[U8] = []
 	PushBeU64(out, v.hi)
@@ -152,12 +187,12 @@ fun Gf128ToBytes(v: Gf128) -> List[U8] {
 	out
 }
 
+/// Reference bitwise multiplication in GF(2^128) with NIST SP 800-38D polynomial x^128+x^7+x^2+x+1.
 fun Gf128Mul(x: Gf128, y: Gf128) -> Gf128 {
 	var zHi: U64 = 0 as U64
 	var zLo: U64 = 0 as U64
 	var vHi = y.hi
 	var vLo = y.lo
-	let redPoly: U64 = 0xE100000000000000 as U64
 
 	var i: I64 = 0
 	for i < 128 {
@@ -169,54 +204,136 @@ fun Gf128Mul(x: Gf128, y: Gf128) -> Gf128 {
 		let lsb = vLo & 1 as U64
 		let rMask = 0 as U64 - lsb
 		vLo = vLo >> 1 | vHi << 63
-		vHi = vHi >> 1 ^ redPoly & rMask
+		vHi = vHi >> 1 ^ GCM_REDUCTION_POLY & rMask
 		i += 1
 	}
 	Gf128{ hi: zHi; lo: zLo }
 }
 
-fun GhashUpdateBytes(yIn: Gf128, h: Gf128, data: List[U8]) -> Gf128 {
+/// 4-bit table for multiplying by the fixed GHASH subkey `H` (16 precomputed `Shift^0..3(H)` combinations).
+struct GfTable {
+	hi: Array[U64, 16]
+	lo: Array[U64, 16]
+}
+
+fun Gf128Shift1(v: Gf128) -> Gf128 {
+	let lsb = v.lo & 1 as U64
+	let mask = 0 as U64 - lsb
+	Gf128{
+		hi: v.hi >> 1 ^ GCM_REDUCTION_POLY & mask
+		lo: v.lo >> 1 | v.hi << 63
+	}
+}
+
+fun Gf128Shift4(v: Gf128) -> Gf128 {
+	let lo = v.lo
+	let m0 = 0 as U64 - (lo & 1 as U64)
+	let m1 = 0 as U64 - (lo >> 1 & 1 as U64)
+	let m2 = 0 as U64 - (lo >> 2 & 1 as U64)
+	let m3 = 0 as U64 - (lo >> 3 & 1 as U64)
+	let redHi = GCM_RED4_BIT0 & m0 ^ GCM_RED4_BIT1 & m1 ^ GCM_RED4_BIT2 & m2 ^ GCM_RED4_BIT3 & m3
+	Gf128{ hi: v.hi >> 4 ^ redHi; lo: v.lo >> 4 | v.hi << 60 }
+}
+
+/// Builds the 16-entry Shoup 4-bit table for fixed multiplier `h`.
+fun GfTableFromH(h: Gf128) -> GfTable {
+	let s1 = Gf128Shift1(h)
+	let s2 = Gf128Shift1(s1)
+	let s3 = Gf128Shift1(s2)
+	var th: Array[U64, 16] = Array.Zero()
+	var tl: Array[U64, 16] = Array.Zero()
+	var n: I64 = 0
+	for n < 16 {
+		var hi: U64 = 0 as U64
+		var lo: U64 = 0 as U64
+		if n & 8 != 0 {
+			hi = hi ^ h.hi
+			lo = lo ^ h.lo
+		}
+		if n & 4 != 0 {
+			hi = hi ^ s1.hi
+			lo = lo ^ s1.lo
+		}
+		if n & 2 != 0 {
+			hi = hi ^ s2.hi
+			lo = lo ^ s2.lo
+		}
+		if n & 1 != 0 {
+			hi = hi ^ s3.hi
+			lo = lo ^ s3.lo
+		}
+		th.Set(n, hi)
+		tl.Set(n, lo)
+		n += 1
+	}
+	GfTable{ hi: th; lo: tl }
+}
+
+/// Nibble-driven GHASH multiplication using a precomputed 4-bit table (32 nibble steps vs 128 bit steps).
+fun Gf128MulTable(x: Gf128, t: GfTable) -> Gf128 {
+	var z = Gf128{ hi: 0 as U64; lo: 0 as U64 }
+	var k: I64 = 31
+	for k >= 0 {
+		z = Gf128Shift4(z)
+		let nib = if k < 16 { x.hi >> (60 - 4 * k) as U64 & 0xF as U64 } else { x.lo >> (124 - 4 * k) as U64 & 0xF as U64 }
+		let idx = nib as I64
+		z.hi = z.hi ^ t.hi[idx]
+		z.lo = z.lo ^ t.lo[idx]
+		k -= 1
+	}
+	z
+}
+
+fun GhashUpdateTable(yIn: Gf128, t: GfTable, data: List[U8]) -> Gf128 {
 	var y = yIn
 	var off: I64 = 0
 	for off + 16 <= data.Len() {
 		let blk = Gf128FromBytes(data, off)
-		y = Gf128Mul(Gf128{ hi: y.hi ^ blk.hi; lo: y.lo ^ blk.lo }, h)
+		y = Gf128MulTable(Gf128{ hi: y.hi ^ blk.hi; lo: y.lo ^ blk.lo }, t)
 		off += 16
 	}
 	if off < data.Len() {
-		let tail: List[U8] = []
-		var i = off
-		for i < data.Len() {
-			tail.Push(data[i])
+		var hi: U64 = 0 as U64
+		var lo: U64 = 0 as U64
+		var i: I64 = 0
+		for off + i < data.Len() {
+			let b = data[off + i] as U64
+			if i < 8 {
+				hi = hi | b << (56 - i * 8) as U64
+			} else {
+				lo = lo | b << (120 - i * 8) as U64
+			}
 			i += 1
 		}
-		for tail.Len() < 16 {
-			tail.Push(0 as U8)
-		}
-		let blk = Gf128FromBytes(tail, 0)
-		y = Gf128Mul(Gf128{ hi: y.hi ^ blk.hi; lo: y.lo ^ blk.lo }, h)
+		y = Gf128MulTable(Gf128{ hi: y.hi ^ hi; lo: y.lo ^ lo }, t)
 	}
 	y
 }
 
-fun Ghash(h: Gf128, aad: List[U8], ct: List[U8]) -> Gf128 {
+fun GhashTable(t: GfTable, aad: List[U8], ct: List[U8]) -> Gf128 {
 	var y = Gf128{ hi: 0 as U64; lo: 0 as U64 }
-	y = GhashUpdateBytes(y, h, aad)
-	y = GhashUpdateBytes(y, h, ct)
+	y = GhashUpdateTable(y, t, aad)
+	y = GhashUpdateTable(y, t, ct)
 	let aadBits = aad.Len() as U64 * 8 as U64
 	let ctBits = ct.Len() as U64 * 8 as U64
-	Gf128Mul(Gf128{ hi: y.hi ^ aadBits; lo: y.lo ^ ctBits }, h)
+	Gf128MulTable(Gf128{ hi: y.hi ^ aadBits; lo: y.lo ^ ctBits }, t)
 }
 
-fun GcmInc32(ctr: List[U8]) -> List[U8] {
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < 12 {
-		out.Push(ctr[i])
-		i += 1
-	}
+fun Ghash(h: Gf128, aad: List[U8], ct: List[U8]) -> Gf128 {
+	GhashTable(GfTableFromH(h), aad, ct)
+}
+
+fun GcmInc32InPlace(ctr: List[U8]) {
 	let c = ReadBeU32(ctr, 12) + 1 as U32
-	PushBeU32(out, c)
+	ctr.Set(12, (c >> 24 & 0xFF as U32) as U8)
+	ctr.Set(13, (c >> 16 & 0xFF as U32) as U8)
+	ctr.Set(14, (c >> 8 & 0xFF as U32) as U8)
+	ctr.Set(15, (c & 0xFF as U32) as U8)
+}
+
+fun GcmInc32Copy(ctr: List[U8]) -> List[U8] {
+	let out = SliceBytes(ctr, 0, 16)
+	GcmInc32InPlace(out)
 	out
 }
 
@@ -233,12 +350,12 @@ fun GcmComputeJ0(h: Gf128, nonce: List[U8]) -> List[U8] {
 	Gf128ToBytes(Ghash(h, emptyAad, nonce))
 }
 
-/// Pre-expanded AES-GCM AEAD state (caches S-box, round keys, and GHASH subkey `H`).
+/// Pre-expanded AES-GCM AEAD state (static S-box, round keys, and 4-bit GHASH subkey table).
 pub struct AesGcmCipher {
 	rk: List[U32]
 	rounds: I64
-	sbox: List[U8]
 	h: Gf128
+	table: GfTable
 }
 
 def AesGcmCipher {
@@ -251,7 +368,6 @@ def AesGcmCipher {
 		let nk = kLen / 4
 		let nr = nk + 6
 		let totalWords = 4 * (nr + 1)
-		let sbox = AesBuildSbox()
 
 		let w: List[U32] = []
 		var i: I64 = 0
@@ -264,10 +380,10 @@ def AesGcmCipher {
 		for i < totalWords {
 			var temp = w[i - 1]
 			if i % nk == 0 {
-				temp = AesSubWord(sbox, AesRotWord(temp)) ^ rcon as U32 << 24
+				temp = AesSubWord(AesRotWord(temp)) ^ rcon as U32 << 24
 				rcon = AesXtime(rcon)
 			} else if nk > 6 && i % nk == 4 {
-				temp = AesSubWord(sbox, temp)
+				temp = AesSubWord(temp)
 			}
 			w.Push(w[i - nk] ^ temp)
 			i += 1
@@ -276,50 +392,45 @@ def AesGcmCipher {
 		let tmp = AesGcmCipher{
 			rk: w
 			rounds: nr
-			sbox: sbox
 			h: Gf128{ hi: 0 as U64; lo: 0 as U64 }
+			table: GfTable{ hi: Array.Zero(); lo: Array.Zero() }
 		}
-		let hBytes = tmp.EncryptBlock(ZeroBytes(16))
+		let h = Gf128FromArr(tmp.EncryptState(ZeroBytes(16)).b)
 		.Ok(AesGcmCipher{
 			rk: w
 			rounds: nr
-			sbox: sbox
-			h: Gf128FromBytes(hBytes, 0)
+			h: h
+			table: GfTableFromH(h)
 		})
 	}
 
-	fun EncryptBlock(self, input: List[U8]) -> List[U8] {
-		let st: List[U8] = []
-		var i: I64 = 0
-		for i < 16 {
-			st.Push(input[i])
-			i += 1
-		}
-		AesAddRoundKey(st, self.rk, 0)
+	fun EncryptState(self, input: List[U8]) -> AesBlockState {
+		var st = AesBlockState.FromList(input)
+		st.AddRoundKey(self.rk, 0)
 		var r: I64 = 1
 		for r < self.rounds {
-			AesSubBytes(st, self.sbox)
-			AesShiftRows(st)
-			AesMixColumns(st)
-			AesAddRoundKey(st, self.rk, r)
+			st.SubBytes()
+			st.ShiftRows()
+			st.MixColumns()
+			st.AddRoundKey(self.rk, r)
 			r += 1
 		}
-		AesSubBytes(st, self.sbox)
-		AesShiftRows(st)
-		AesAddRoundKey(st, self.rk, self.rounds)
+		st.SubBytes()
+		st.ShiftRows()
+		st.AddRoundKey(self.rk, self.rounds)
 		st
 	}
 
 	fun Gctr(self, icb: List[U8], data: List[U8]) -> List[U8] {
-		let out: List[U8] = []
-		var ctr = CloneBytes(icb)
+		let out = ZeroBytes(data.Len())
+		let ctr = CloneBytes(icb)
 		var off: I64 = 0
 		for off < data.Len() {
-			let ks = self.EncryptBlock(ctr)
-			ctr = GcmInc32(ctr)
+			let st = self.EncryptState(ctr)
+			GcmInc32InPlace(ctr)
 			var i: I64 = 0
 			for i < 16 && off + i < data.Len() {
-				out.Push(data[off + i] ^ ks[i])
+				out.Set(off + i, data[off + i] ^ st.b[i])
 				i += 1
 			}
 			off += 16
@@ -328,24 +439,27 @@ def AesGcmCipher {
 	}
 
 	/// Encrypts and authenticates `plaintext`, returning `ciphertext || tag` (16-byte tag).
-
 	pub fun Seal(self, nonce: List[U8], plaintext: List[U8], aad: List[U8]) -> List[U8] ! String {
 		if nonce.Len() == 0 { return .Err("tls: aes-gcm: empty nonce") }
 		let j0 = GcmComputeJ0(self.h, nonce)
-		let ct = self.Gctr(GcmInc32(j0), plaintext)
-		let s = Gf128ToBytes(Ghash(self.h, aad, ct))
-		let ej0 = self.EncryptBlock(j0)
-		let out = CloneBytes(ct)
+		let ct = self.Gctr(GcmInc32Copy(j0), plaintext)
+		let s = Gf128ToBytes(GhashTable(self.table, aad, ct))
+		let ej0 = self.EncryptState(j0)
+		let out = ZeroBytes(ct.Len() + 16)
 		var i: I64 = 0
+		for i < ct.Len() {
+			out.Set(i, ct[i])
+			i += 1
+		}
+		i = 0
 		for i < 16 {
-			out.Push(s[i] ^ ej0[i])
+			out.Set(ct.Len() + i, s[i] ^ ej0.b[i])
 			i += 1
 		}
 		.Ok(out)
 	}
 
 	/// Verifies the 16-byte authentication tag in constant time and decrypts `ciphertextWithTag`.
-
 	pub fun Open(self, nonce: List[U8], ciphertextWithTag: List[U8], aad: List[U8]) -> List[U8] ! String {
 		if nonce.Len() == 0 { return .Err("tls: aes-gcm: empty nonce") }
 		if ciphertextWithTag.Len() < 16 {
@@ -355,18 +469,18 @@ def AesGcmCipher {
 		let ctLen = ciphertextWithTag.Len() - 16
 		let ct = SliceBytes(ciphertextWithTag, 0, ctLen)
 		let tag = SliceBytes(ciphertextWithTag, ctLen, ciphertextWithTag.Len())
-		let s = Gf128ToBytes(Ghash(self.h, aad, ct))
-		let ej0 = self.EncryptBlock(j0)
+		let s = Gf128ToBytes(GhashTable(self.table, aad, ct))
+		let ej0 = self.EncryptState(j0)
 		let expectedTag: List[U8] = []
 		var i: I64 = 0
 		for i < 16 {
-			expectedTag.Push(s[i] ^ ej0[i])
+			expectedTag.Push(s[i] ^ ej0.b[i])
 			i += 1
 		}
 		if !ConstantTimeEqual(tag, expectedTag) {
 			return .Err("tls: aes-gcm: bad record mac")
 		}
-		.Ok(self.Gctr(GcmInc32(j0), ct))
+		.Ok(self.Gctr(GcmInc32Copy(j0), ct))
 	}
 }
 
@@ -386,69 +500,87 @@ pub fun AesGcmOpen(key: List[U8], nonce: List[U8], ciphertextWithTag: List[U8], 
 // RFC 8439 ChaCha20-Poly1305 AEAD
 // ============================================================================
 
-fun ChaChaQuarterRound(st: List[U32], a: I64, b: I64, c: I64, d: I64) {
-	var va = st[a]
-	var vb = st[b]
-	var vc = st[c]
-	var vd = st[d]
-
-	va = va + vb
-	vd = Rotl32(vd ^ va, 16 as U32)
-	vc = vc + vd
-	vb = Rotl32(vb ^ vc, 12 as U32)
-	va = va + vb
-	vd = Rotl32(vd ^ va, 8 as U32)
-	vc = vc + vd
-	vb = Rotl32(vb ^ vc, 7 as U32)
-
-	st.Set(a, va)
-	st.Set(b, vb)
-	st.Set(c, vc)
-	st.Set(d, vd)
+struct ChaChaState {
+	w: Array[U32, 16]
 }
 
-fun ChaChaCore20(st: List[U32]) {
+def ChaChaState {
+	fun QuarterRound(var self, a: I64, b: I64, c: I64, d: I64) {
+		var va = self.w[a]
+		var vb = self.w[b]
+		var vc = self.w[c]
+		var vd = self.w[d]
+
+		va = va + vb
+		vd = Rotl32(vd ^ va, 16 as U32)
+		vc = vc + vd
+		vb = Rotl32(vb ^ vc, 12 as U32)
+		va = va + vb
+		vd = Rotl32(vd ^ va, 8 as U32)
+		vc = vc + vd
+		vb = Rotl32(vb ^ vc, 7 as U32)
+
+		self.w.Set(a, va)
+		self.w.Set(b, vb)
+		self.w.Set(c, vc)
+		self.w.Set(d, vd)
+	}
+
+	fun Core20(var self) {
+		var i: I64 = 0
+		for i < 10 {
+			self.QuarterRound(0, 4, 8, 12)
+			self.QuarterRound(1, 5, 9, 13)
+			self.QuarterRound(2, 6, 10, 14)
+			self.QuarterRound(3, 7, 11, 15)
+			self.QuarterRound(0, 5, 10, 15)
+			self.QuarterRound(1, 6, 11, 12)
+			self.QuarterRound(2, 7, 8, 13)
+			self.QuarterRound(3, 4, 9, 14)
+			i += 1
+		}
+	}
+}
+
+fun ChaChaBlockBytes(key: List[U8], counter: U32, nonce: List[U8]) -> Array[U8, 64] {
+	let initArr: Array[U32, 16] = [CHACHA_CONST_0, CHACHA_CONST_1, CHACHA_CONST_2, CHACHA_CONST_3, ReadLeU32(key, 0), ReadLeU32(key, 4), ReadLeU32(key, 8), ReadLeU32(key, 12), ReadLeU32(key, 16), ReadLeU32(key, 20), ReadLeU32(key, 24), ReadLeU32(key, 28), counter, ReadLeU32(nonce, 0), ReadLeU32(nonce, 4), ReadLeU32(nonce, 8)]
+	var working = ChaChaState{ w: initArr }
+	working.Core20()
+	var out: Array[U8, 64] = Array.Zero()
 	var i: I64 = 0
-	for i < 10 {
-		ChaChaQuarterRound(st, 0, 4, 8, 12)
-		ChaChaQuarterRound(st, 1, 5, 9, 13)
-		ChaChaQuarterRound(st, 2, 6, 10, 14)
-		ChaChaQuarterRound(st, 3, 7, 11, 15)
-		ChaChaQuarterRound(st, 0, 5, 10, 15)
-		ChaChaQuarterRound(st, 1, 6, 11, 12)
-		ChaChaQuarterRound(st, 2, 7, 8, 13)
-		ChaChaQuarterRound(st, 3, 4, 9, 14)
+	for i < 16 {
+		let v = working.w[i] + initArr[i]
+		let off = i * 4
+		out.Set(off, (v & 0xFF as U32) as U8)
+		out.Set(off + 1, (v >> 8 & 0xFF as U32) as U8)
+		out.Set(off + 2, (v >> 16 & 0xFF as U32) as U8)
+		out.Set(off + 3, (v >> 24 & 0xFF as U32) as U8)
 		i += 1
 	}
+	out
 }
 
 fun ChaCha20Block(key: List[U8], counter: U32, nonce: List[U8]) -> List[U8] {
-	let initial: List[U32] = [0x61707865 as U32, 0x3320646e as U32, 0x79622d32 as U32, 0x6b206574 as U32, ReadLeU32(key, 0), ReadLeU32(key, 4), ReadLeU32(key, 8), ReadLeU32(key, 12), ReadLeU32(key, 16), ReadLeU32(key, 20), ReadLeU32(key, 24), ReadLeU32(key, 28), counter, ReadLeU32(nonce, 0), ReadLeU32(nonce, 4), ReadLeU32(nonce, 8)]
-	let working: List[U32] = []
-	for w in initial {
-		working.Push(w)
-	}
-	ChaChaCore20(working)
-
+	let ks = ChaChaBlockBytes(key, counter, nonce)
 	let out: List[U8] = []
 	var i: I64 = 0
-	for i < 16 {
-		PushLeU32(out, working[i] + initial[i])
+	for i < 64 {
+		out.Push(ks[i])
 		i += 1
 	}
 	out
 }
 
 fun ChaCha20Xor(key: List[U8], counter: U32, nonce: List[U8], data: List[U8]) -> List[U8] {
-	let out: List[U8] = []
+	let out = ZeroBytes(data.Len())
 	var ctr = counter
 	var off: I64 = 0
 	for off < data.Len() {
-		let ks = ChaCha20Block(key, ctr, nonce)
+		let ks = ChaChaBlockBytes(key, ctr, nonce)
 		ctr = ctr + 1 as U32
 		var i: I64 = 0
 		for i < 64 && off + i < data.Len() {
-			out.Push(data[off + i] ^ ks[i])
+			out.Set(off + i, data[off + i] ^ ks[i])
 			i += 1
 		}
 		off += 64
@@ -457,10 +589,10 @@ fun ChaCha20Xor(key: List[U8], counter: U32, nonce: List[U8], data: List[U8]) ->
 }
 
 fun Poly1305Mac(key32: List[U8], msg: List[U8]) -> List[U8] {
-	let rc: List[U8] = []
+	var rc: Array[U8, 16] = Array.Zero()
 	var i: I64 = 0
 	for i < 16 {
-		rc.Push(key32[i])
+		rc.Set(i, key32[i])
 		i += 1
 	}
 	rc.Set(3, rc[3] & 15 as U8)
@@ -472,11 +604,11 @@ fun Poly1305Mac(key32: List[U8], msg: List[U8]) -> List[U8] {
 	rc.Set(12, rc[12] & 252 as U8)
 
 	let mask26: U64 = 0x3ffffff as U64
-	let r0 = ReadLeU32(rc, 0) as U64 & mask26
-	let r1 = ReadLeU32(rc, 3) as U64 >> 2 & mask26
-	let r2 = ReadLeU32(rc, 6) as U64 >> 4 & mask26
-	let r3 = ReadLeU32(rc, 9) as U64 >> 6 & mask26
-	let r4 = ReadLeU32(rc, 12) as U64 >> 8 & mask26
+	let r0 = (rc[0] as U64 | rc[1] as U64 << 8 | rc[2] as U64 << 16 | rc[3] as U64 << 24) & mask26
+	let r1 = (rc[3] as U64 | rc[4] as U64 << 8 | rc[5] as U64 << 16 | rc[6] as U64 << 24) >> 2 & mask26
+	let r2 = (rc[6] as U64 | rc[7] as U64 << 8 | rc[8] as U64 << 16 | rc[9] as U64 << 24) >> 4 & mask26
+	let r3 = (rc[9] as U64 | rc[10] as U64 << 8 | rc[11] as U64 << 16 | rc[12] as U64 << 24) >> 6 & mask26
+	let r4 = (rc[12] as U64 | rc[13] as U64 << 8 | rc[14] as U64 << 16 | rc[15] as U64 << 24) >> 8 & mask26
 
 	let s1 = r1 * 5 as U64
 	let s2 = r2 * 5 as U64
@@ -489,23 +621,34 @@ fun Poly1305Mac(key32: List[U8], msg: List[U8]) -> List[U8] {
 	var h3: U64 = 0 as U64
 	var h4: U64 = 0 as U64
 
+	var blk: Array[U8, 17] = Array.Zero()
 	var off: I64 = 0
 	for off < msg.Len() {
 		let rem = msg.Len() - off
 		let take = if rem < 16 { rem } else { 16 }
-		let blk = ZeroBytes(17)
 		var j: I64 = 0
+		for j < 17 {
+			blk.Set(j, 0 as U8)
+			j += 1
+		}
+		j = 0
 		for j < take {
 			blk.Set(j, msg[off + j])
 			j += 1
 		}
 		blk.Set(take, 1 as U8)
 
-		h0 = h0 + (ReadLeU32(blk, 0) as U64 & mask26)
-		h1 = h1 + (ReadLeU32(blk, 3) as U64 >> 2 & mask26)
-		h2 = h2 + (ReadLeU32(blk, 6) as U64 >> 4 & mask26)
-		h3 = h3 + (ReadLeU32(blk, 9) as U64 >> 6 & mask26)
-		h4 = h4 + (ReadLeU32(blk, 12) as U64 >> 8 | blk[16] as U64 << 24)
+		let b0 = blk[0] as U64 | blk[1] as U64 << 8 | blk[2] as U64 << 16 | blk[3] as U64 << 24
+		let b1 = blk[3] as U64 | blk[4] as U64 << 8 | blk[5] as U64 << 16 | blk[6] as U64 << 24
+		let b2 = blk[6] as U64 | blk[7] as U64 << 8 | blk[8] as U64 << 16 | blk[9] as U64 << 24
+		let b3 = blk[9] as U64 | blk[10] as U64 << 8 | blk[11] as U64 << 16 | blk[12] as U64 << 24
+		let b4 = blk[12] as U64 | blk[13] as U64 << 8 | blk[14] as U64 << 16 | blk[15] as U64 << 24
+
+		h0 = h0 + (b0 & mask26)
+		h1 = h1 + (b1 >> 2 & mask26)
+		h2 = h2 + (b2 >> 4 & mask26)
+		h3 = h3 + (b3 >> 6 & mask26)
+		h4 = h4 + (b4 >> 8 | blk[16] as U64 << 24)
 
 		let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
 		var d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
@@ -637,12 +780,12 @@ pub fun ChaCha20Poly1305Open(key: List[U8], nonce: List[U8], ciphertextWithTag: 
 	if nonce.Len() != 12 {
 		return .Err("tls: chacha20-poly1305: nonce must be 12 bytes")
 	}
-	if ciphertextWithTag.Len() < 16 {
+	if ciphertextWithTag.Len() < POLY1305_TAG_SIZE {
 		return .Err("tls: chacha20-poly1305: ciphertext shorter than 16-byte tag")
 	}
 	let block0 = ChaCha20Block(key, 0 as U32, nonce)
 	let otk = SliceBytes(block0, 0, 32)
-	let ctLen = ciphertextWithTag.Len() - 16
+	let ctLen = ciphertextWithTag.Len() - POLY1305_TAG_SIZE
 	let ct = SliceBytes(ciphertextWithTag, 0, ctLen)
 	let tag = SliceBytes(ciphertextWithTag, ctLen, ciphertextWithTag.Len())
 	let macData = BuildChaChaPolyMacData(aad, ct)
