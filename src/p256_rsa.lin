@@ -336,7 +336,6 @@ pub fun RsaPkcs1v15Verify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U
 	if BigUintCmp(s, n) >= 0 { return false }
 
 	let prefixHex = match alg {
-
 		.Sha256 => "3031300d060960864801650304020105000420"
 		.Sha384 => "3041300d060960864801650304020205000430"
 		.Sha512 => "3051300d060960864801650304020305000440"

@@ -68,3 +68,44 @@ fun BenchEd25519Sign(b: ^testing.Bench) {
 	let msg = TlsBenchPayload(64)
 	b.Iter(() => { b.Keep(Ed25519Sign(seed, msg)) })
 }
+
+fun TlsBenchHex(s: String) -> List[U8] {
+	match HexToBytes(s) {
+		.Ok(bytes) => bytes
+		.Err(_) => {
+			let empty: List[U8] = []
+			empty
+		}
+	}
+}
+
+// OpenSSL 3.5 generated ECDSA P-256 / RSA-1024 vectors (same as TestEcdsaP256AndRsaVerifyVectors).
+@Bench
+fun BenchEcdsaP256VerifySha256(b: ^testing.Bench) {
+	let pubKey = TlsBenchHex("04ec42986ba1b239aad4f6287a803a74e4ae2a7db2500999e995a3d21a2c147797dd9b0d2138f5baca2d3394d38ab132d698f35314c88f751a61eeb30a33d0e282")
+	let sigDer = TlsBenchHex("30450221009dc8e7e1e518dace07e0b80db40127300723c11a6cb5c19822776194a4ff7d2002200dfbea5654e7fc2e4541dadb495703b0aa1aad7af57e44c6956087ce0e4d932a")
+	let msg = StringToBytes("lin-tls-verify")
+	b.Iter(() => { b.Keep(EcdsaP256VerifySha256(pubKey, msg, sigDer)) })
+}
+
+@Bench
+fun BenchRsaPssVerifySha256(b: ^testing.Bench) {
+	let key = RsaPublicKey{
+		modulus: TlsBenchHex("c6802b9a70c57b2461bbe56936fa6e7fbbb6a6700ccfb516baeae779a8f1211748dc371adcec38ab6edc485c653b9b2f8174c06e0d9c681f0c706a6268f3bac8436fa7f8fb7215ca2b0955a44c2e55cbf53843d2448bd452852eec4a111fa0e0ed2dd12fd7c2c0ee113f693aded23738745372a4642041f0081645192d5f3203")
+		exponent: TlsBenchHex("010001")
+	}
+	let sig = TlsBenchHex("10f5090ba879deae2662bc5b87112fa10c187e21feea03e4e73766fe88c054c6629490cffba9bca542864461881a0cd057547b9a44b3b5d1b9b07822be4199eef22f9e3a3b9c399329bd86ce4a257b990a3c71dd390447473cb17f64c9a2fb53e2709992455c15888f80c5c8c058eacecd919da36a6701c6f2ca01e14a69cdb1")
+	let msg = StringToBytes("lin-tls-verify")
+	b.Iter(() => { b.Keep(RsaPssVerify(key, .Sha256, msg, sig)) })
+}
+
+@Bench
+fun BenchRsaPkcs1v15VerifySha256(b: ^testing.Bench) {
+	let key = RsaPublicKey{
+		modulus: TlsBenchHex("c6802b9a70c57b2461bbe56936fa6e7fbbb6a6700ccfb516baeae779a8f1211748dc371adcec38ab6edc485c653b9b2f8174c06e0d9c681f0c706a6268f3bac8436fa7f8fb7215ca2b0955a44c2e55cbf53843d2448bd452852eec4a111fa0e0ed2dd12fd7c2c0ee113f693aded23738745372a4642041f0081645192d5f3203")
+		exponent: TlsBenchHex("010001")
+	}
+	let sig = TlsBenchHex("56a290ed16b6be56a0bc33e2dc649c1f57a4823640021b7645835eaa8aa96d48c405df3b556c841626aa66630d1005b8f030565dde4922cc465173e8dbd30473c44b1a64073990d66f80b9b08e993cfb572f9e081d437427cbf1087b2539ccfaec80ec86868e91e8dca16feb5e6bfb38427bfae69e0ac493516e9479387e155e")
+	let msg = StringToBytes("lin-tls-verify")
+	b.Iter(() => { b.Keep(RsaPkcs1v15Verify(key, .Sha256, msg, sig)) })
+}

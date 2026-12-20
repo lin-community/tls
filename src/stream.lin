@@ -457,7 +457,6 @@ def TlsClient {
 			transcript.Update(shMsg1.raw)
 
 			let reqGroup = match NamedGroup.FromCode(sh.selectedGroup) {
-
 				.Some(g) => g
 				.None => return .Err("tls: HelloRetryRequest asked for unsupported group")
 			}
@@ -736,7 +735,6 @@ def TlsServer {
 		}
 
 		let group = match chosenGroupOpt {
-
 			.Some(g) => g
 			.None => return .Err("tls: internal_error: group not selected")
 		}

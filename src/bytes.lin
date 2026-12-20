@@ -364,7 +364,7 @@ fun BigUintSubInPlace(a: List[U32], b: List[U32]) {
 	var i: I64 = 0
 	for i < na {
 		let av = a[i] as U64
-		let bv = if i < nb { b[i] as U64 } else { 0 as U64 } + borrow
+		let bv = (if i < nb { b[i] as U64 } else { 0 as U64 }) + borrow
 		if av >= bv {
 			a.Set(i, (av - bv) as U32)
 			borrow = 0 as U64

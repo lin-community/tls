@@ -1045,13 +1045,11 @@ pub fun Ed25519Verify(publicKey: List[U8], message: List[U8], signature: List[U8
 	if !ScIsCanonical(sBytes) { return false }
 
 	let pubPoint = match GeFromBytes(publicKey) {
-
 		.Ok(pt) => pt
 		.Err(_) => return false
 	}
 
 	let rPoint = match GeFromBytes(rBytes) {
-
 		.Ok(pt) => pt
 		.Err(_) => return false
 	}

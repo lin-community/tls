@@ -698,7 +698,6 @@ pub fun VerifyCertificateVerifyMessage(body: List[U8], leafCert: X509Cert, isSer
 	let content = BuildCertificateVerifyContent(isServer, transcriptHash)
 
 	let ok = match leafCert.publicKey {
-
 		.Ed25519(pk) => {
 			if scheme != SIG_ED25519 {
 				false
