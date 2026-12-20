@@ -1,0 +1,530 @@
+//! Pure-Lin byte utilities, endian codecs, constant-time comparison, and `BigUint` arithmetic.
+
+/// Converts the raw bytes of `s` into a `List[U8]`.
+pub fun StringToBytes(s: String) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < s.Len() {
+		out.Push(s.ByteAt(i))
+		i += 1
+	}
+	out
+}
+
+/// Converts raw `bytes` into a `String`.
+pub fun BytesToString(bytes: List[U8]) -> String {
+	let sb = StringBuilder.New()
+	for b in bytes {
+		sb.AppendByte(b)
+	}
+	sb.Build()
+}
+
+/// Encodes `bytes` as a lowercase hexadecimal string.
+pub fun BytesToHex(bytes: List[U8]) -> String {
+	let hex = "0123456789abcdef"
+	let sb = StringBuilder.New()
+	for b in bytes {
+		let v = b as I64
+		sb.AppendByte(hex.ByteAt(v >> 4 & 15))
+		sb.AppendByte(hex.ByteAt(v & 15))
+	}
+	sb.Build()
+}
+
+fun HexDigitValue(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return (b - b'a') as I64 + 10 }
+	if b >= b'A' && b <= b'F' { return (b - b'A') as I64 + 10 }
+	-1
+}
+
+/// Decodes an even-length hexadecimal string (upper or lower case) into raw bytes.
+pub fun HexToBytes(hex: String) -> List[U8] ! String {
+	if hex.Len() % 2 != 0 { return .Err("tls: odd-length hex string") }
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < hex.Len() {
+		let hi = HexDigitValue(hex.ByteAt(i))
+		let lo = HexDigitValue(hex.ByteAt(i + 1))
+		if hi < 0 || lo < 0 { return .Err("tls: invalid hex character") }
+		out.Push((hi << 4 | lo) as U8)
+		i += 2
+	}
+	.Ok(out)
+}
+
+/// Compares two byte lists in constant time with respect to their contents.
+pub fun ConstantTimeEqual(a: List[U8], b: List[U8]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var diff: U8 = 0 as U8
+	var i: I64 = 0
+	for i < a.Len() {
+		diff = diff | a[i] ^ b[i]
+		i += 1
+	}
+	diff == 0 as U8
+}
+
+fun ZeroBytes(n: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < n {
+		out.Push(0 as U8)
+		i += 1
+	}
+	out
+}
+
+fun SliceBytes(src: List[U8], start: I64, end: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i = if start < 0 { 0 } else { start }
+	let limit = if end > src.Len() { src.Len() } else { end }
+	for i < limit {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun CloneBytes(src: List[U8]) -> List[U8] {
+	SliceBytes(src, 0, src.Len())
+}
+
+fun AppendBytes(dst: List[U8], src: List[U8]) {
+	for b in src {
+		dst.Push(b)
+	}
+}
+
+fun ConcatBytes(a: List[U8], b: List[U8]) -> List[U8] {
+	let out: List[U8] = []
+	for x in a {
+		out.Push(x)
+	}
+	for y in b {
+		out.Push(y)
+	}
+	out
+}
+
+fun ReadBeU16(buf: List[U8], off: I64) -> I64 {
+	buf[off] as I64 << 8 | buf[off + 1] as I64
+}
+
+fun PushBeU16(out: List[U8], v: I64) {
+	out.Push((v >> 8 & 0xFF) as U8)
+	out.Push((v & 0xFF) as U8)
+}
+
+fun ReadBeU24(buf: List[U8], off: I64) -> I64 {
+	buf[off] as I64 << 16 | buf[off + 1] as I64 << 8 | buf[off + 2] as I64
+}
+
+fun PushBeU24(out: List[U8], v: I64) {
+	out.Push((v >> 16 & 0xFF) as U8)
+	out.Push((v >> 8 & 0xFF) as U8)
+	out.Push((v & 0xFF) as U8)
+}
+
+fun ReadBeU32(buf: List[U8], off: I64) -> U32 {
+	let b0 = buf[off] as U32
+	let b1 = buf[off + 1] as U32
+	let b2 = buf[off + 2] as U32
+	let b3 = buf[off + 3] as U32
+	b0 << 24 | b1 << 16 | b2 << 8 | b3
+}
+
+fun PushBeU32(out: List[U8], v: U32) {
+	out.Push((v >> 24 & 0xFF as U32) as U8)
+	out.Push((v >> 16 & 0xFF as U32) as U8)
+	out.Push((v >> 8 & 0xFF as U32) as U8)
+	out.Push((v & 0xFF as U32) as U8)
+}
+
+fun ReadLeU32(buf: List[U8], off: I64) -> U32 {
+	let b0 = buf[off] as U32
+	let b1 = buf[off + 1] as U32
+	let b2 = buf[off + 2] as U32
+	let b3 = buf[off + 3] as U32
+	b0 | b1 << 8 | b2 << 16 | b3 << 24
+}
+
+fun PushLeU32(out: List[U8], v: U32) {
+	out.Push((v & 0xFF as U32) as U8)
+	out.Push((v >> 8 & 0xFF as U32) as U8)
+	out.Push((v >> 16 & 0xFF as U32) as U8)
+	out.Push((v >> 24 & 0xFF as U32) as U8)
+}
+
+fun ReadBeU64(buf: List[U8], off: I64) -> U64 {
+	let hi = ReadBeU32(buf, off) as U64
+	let lo = ReadBeU32(buf, off + 4) as U64
+	hi << 32 | lo
+}
+
+fun PushBeU64(out: List[U8], v: U64) {
+	PushBeU32(out, (v >> 32 & 0xFFFFFFFF as U64) as U32)
+	PushBeU32(out, (v & 0xFFFFFFFF as U64) as U32)
+}
+
+fun ReadLeU64(buf: List[U8], off: I64) -> U64 {
+	let lo = ReadLeU32(buf, off) as U64
+	let hi = ReadLeU32(buf, off + 4) as U64
+	lo | hi << 32
+}
+
+fun PushLeU64(out: List[U8], v: U64) {
+	PushLeU32(out, (v & 0xFFFFFFFF as U64) as U32)
+	PushLeU32(out, (v >> 32 & 0xFFFFFFFF as U64) as U32)
+}
+
+fun Rotr32(x: U32, n: U32) -> U32 {
+	x >> n | x << 32 as U32 - n
+}
+
+fun Rotl32(x: U32, n: U32) -> U32 {
+	x << n | x >> 32 as U32 - n
+}
+
+fun Rotr64(x: U64, n: U64) -> U64 {
+	x >> n | x << 64 as U64 - n
+}
+
+fun Rotl64(x: U64, n: U64) -> U64 {
+	x << n | x >> 64 as U64 - n
+}
+
+// ============================================================================
+// Pure-Lin BigUint (base 2^32, little-endian limbs) for RSA & ECDSA P-256
+// ============================================================================
+
+/// Arbitrary-precision unsigned integer represented in little-endian base `2^32` limbs.
+pub struct BigUint {
+	limbs: List[U32]
+}
+
+fun TrimLimbs(limbs: List[U32]) {
+	for limbs.Len() > 0 && limbs[limbs.Len() - 1] == 0 as U32 {
+		_ = limbs.Pop()
+	}
+}
+
+def BigUint {
+	/// Returns `0`.
+	pub fun Zero() -> BigUint {
+		let limbs: List[U32] = []
+		BigUint{ limbs: limbs }
+	}
+
+	/// Returns `1`.
+
+	pub fun One() -> BigUint {
+		let limbs: List[U32] = [1 as U32]
+		BigUint{ limbs: limbs }
+	}
+
+	/// Constructs a `BigUint` from a `U64`.
+
+	pub fun FromU64(v: U64) -> BigUint {
+		let limbs: List[U32] = []
+		if v != 0 as U64 {
+			limbs.Push((v & 0xFFFFFFFF as U64) as U32)
+			let hi = (v >> 32) as U32
+			if hi != 0 as U32 {
+				limbs.Push(hi)
+			}
+		}
+		BigUint{ limbs: limbs }
+	}
+
+	/// Decodes an unsigned big-endian byte sequence (`OS2IP`) into a `BigUint`.
+
+	pub fun FromBeBytes(bytes: List[U8]) -> BigUint {
+		let n = bytes.Len()
+		let limbs: List[U32] = []
+		var pos = n
+		for pos > 0 {
+			var word: U32 = 0 as U32
+			var shift: U32 = 0 as U32
+			var count: I64 = 0
+			for count < 4 && pos > 0 {
+				pos -= 1
+				word = word | bytes[pos] as U32 << shift
+				shift = shift + 8 as U32
+				count += 1
+			}
+			limbs.Push(word)
+		}
+		TrimLimbs(limbs)
+		BigUint{ limbs: limbs }
+	}
+
+	/// Encodes this `BigUint` as a big-endian byte sequence zero-padded to exact `width` bytes (`I2OSP`).
+
+	pub fun ToBeBytes(self, width: I64) -> List[U8] {
+		let out = ZeroBytes(width)
+		var limbIdx: I64 = 0
+		var outPos = width - 1
+		for limbIdx < self.limbs.Len() && outPos >= 0 {
+			let w = self.limbs[limbIdx]
+			var bIdx: I64 = 0
+			for bIdx < 4 && outPos >= 0 {
+				let b = (w >> (bIdx * 8) as U32 & 0xFF as U32) as U8
+				out.Set(outPos, b)
+				outPos -= 1
+				bIdx += 1
+			}
+			limbIdx += 1
+		}
+		out
+	}
+
+	/// Returns `true` if this integer equals zero.
+
+	pub fun IsZero(self) -> Bool {
+		self.limbs.Len() == 0
+	}
+
+	/// Returns a deep copy of this `BigUint`.
+
+	pub fun Clone(self) -> BigUint {
+		let out: List[U32] = []
+		for w in self.limbs {
+			out.Push(w)
+		}
+		BigUint{ limbs: out }
+	}
+
+	/// Returns the number of significant bits (`0` for zero).
+
+	pub fun BitLen(self) -> I64 {
+		let n = self.limbs.Len()
+		if n == 0 { return 0 }
+		var top = self.limbs[n - 1]
+		var bits: I64 = (n - 1) * 32
+		for top != 0 as U32 {
+			top = top >> 1 as U32
+			bits += 1
+		}
+		bits
+	}
+
+	/// Returns `true` if bit `bit` (0-indexed LSB) is set.
+
+	pub fun GetBit(self, bit: I64) -> Bool {
+		let limbIdx = bit / 32
+		if limbIdx < 0 || limbIdx >= self.limbs.Len() { return false }
+		self.limbs[limbIdx] >> (bit % 32) as U32 & 1 as U32 != 0 as U32
+	}
+}
+
+/// Compares two `BigUint` values, returning `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+pub fun BigUintCmp(a: BigUint, b: BigUint) -> I64 {
+	let na = a.limbs.Len()
+	let nb = b.limbs.Len()
+	if na < nb { return -1 }
+	if na > nb { return 1 }
+	var i = na - 1
+	for i >= 0 {
+		if a.limbs[i] < b.limbs[i] { return -1 }
+		if a.limbs[i] > b.limbs[i] { return 1 }
+		i -= 1
+	}
+	0
+}
+
+/// Computes `a + b`.
+pub fun BigUintAdd(a: BigUint, b: BigUint) -> BigUint {
+	let na = a.limbs.Len()
+	let nb = b.limbs.Len()
+	let n = if na > nb { na } else { nb }
+	let out: List[U32] = []
+	var carry: U64 = 0 as U64
+	var i: I64 = 0
+	for i < n {
+		let av = if i < na { a.limbs[i] as U64 } else { 0 as U64 }
+		let bv = if i < nb { b.limbs[i] as U64 } else { 0 as U64 }
+		let sum = av + bv + carry
+		out.Push((sum & 0xFFFFFFFF as U64) as U32)
+		carry = sum >> 32
+		i += 1
+	}
+	if carry != 0 as U64 {
+		out.Push(carry as U32)
+	}
+	TrimLimbs(out)
+	BigUint{ limbs: out }
+}
+
+fun BigUintSubInPlace(a: List[U32], b: List[U32]) {
+	var borrow: U64 = 0 as U64
+	let na = a.Len()
+	let nb = b.Len()
+	var i: I64 = 0
+	for i < na {
+		let av = a[i] as U64
+		let bv = if i < nb { b[i] as U64 } else { 0 as U64 } + borrow
+		if av >= bv {
+			a.Set(i, (av - bv) as U32)
+			borrow = 0 as U64
+		} else {
+			a.Set(i, (av + 0x100000000 as U64 - bv) as U32)
+			borrow = 1 as U64
+		}
+		i += 1
+	}
+	TrimLimbs(a)
+}
+
+/// Computes `a - b` (assuming `a >= b`; returns `0` if `a <= b`).
+pub fun BigUintSub(a: BigUint, b: BigUint) -> BigUint {
+	if BigUintCmp(a, b) <= 0 { return BigUint.Zero() }
+	let res = a.Clone()
+	BigUintSubInPlace(res.limbs, b.limbs)
+	res
+}
+
+fun BigUintShr1InPlace(limbs: List[U32]) {
+	var carry: U32 = 0 as U32
+	var i = limbs.Len() - 1
+	for i >= 0 {
+		let v = limbs[i]
+		let nextCarry = (v & 1 as U32) << 31 as U32
+		limbs.Set(i, v >> 1 as U32 | carry)
+		carry = nextCarry
+		i -= 1
+	}
+	TrimLimbs(limbs)
+}
+
+fun BigUintShl(a: BigUint, bits: I64) -> BigUint {
+	if a.IsZero() || bits <= 0 { return a.Clone() }
+	let wordShift = bits / 32
+	let bitShift = bits % 32
+	let out: List[U32] = []
+	var i: I64 = 0
+	for i < wordShift {
+		out.Push(0 as U32)
+		i += 1
+	}
+	if bitShift == 0 {
+		i = 0
+		for i < a.limbs.Len() {
+			out.Push(a.limbs[i])
+			i += 1
+		}
+	} else {
+		let lshift = bitShift as U32
+		let rshift = (32 - bitShift) as U32
+		var carry: U32 = 0 as U32
+		i = 0
+		for i < a.limbs.Len() {
+			let v = a.limbs[i]
+			out.Push(v << lshift | carry)
+			carry = v >> rshift
+			i += 1
+		}
+		if carry != 0 as U32 {
+			out.Push(carry)
+		}
+	}
+	TrimLimbs(out)
+	BigUint{ limbs: out }
+}
+
+/// Computes `a * b`.
+pub fun BigUintMul(a: BigUint, b: BigUint) -> BigUint {
+	if a.IsZero() || b.IsZero() { return BigUint.Zero() }
+	let na = a.limbs.Len()
+	let nb = b.limbs.Len()
+	let out: List[U32] = []
+	var i: I64 = 0
+	for i < na + nb {
+		out.Push(0 as U32)
+		i += 1
+	}
+	let mask32 = 0xFFFFFFFF as U64
+	i = 0
+	for i < na {
+		let ai = a.limbs[i] as U64
+		var carry: U64 = 0 as U64
+		var j: I64 = 0
+		for j < nb {
+			let prod = ai * b.limbs[j] as U64 + out[i + j] as U64 + carry
+			out.Set(i + j, (prod & mask32) as U32)
+			carry = prod >> 32
+			j += 1
+		}
+		out.Set(i + nb, (out[i + nb] as U64 + carry) as U32)
+		i += 1
+	}
+	TrimLimbs(out)
+	BigUint{ limbs: out }
+}
+
+/// Computes `a mod m`. Returns `0` if `m == 0`.
+pub fun BigUintMod(a: BigUint, m: BigUint) -> BigUint {
+	if m.IsZero() { return BigUint.Zero() }
+	if BigUintCmp(a, m) < 0 { return a.Clone() }
+	let shift = a.BitLen() - m.BitLen()
+	let rem = a.Clone()
+	let div = BigUintShl(m, shift)
+	var step: I64 = 0
+	for step <= shift {
+		if BigUintCmp(rem, div) >= 0 {
+			BigUintSubInPlace(rem.limbs, div.limbs)
+		}
+		if step < shift {
+			BigUintShr1InPlace(div.limbs)
+		}
+		step += 1
+	}
+	rem
+}
+
+/// Computes `(base ^ exp) mod modulus`.
+pub fun BigUintModPow(base: BigUint, exp: BigUint, modulus: BigUint) -> BigUint {
+	if modulus.IsZero() { return BigUint.Zero() }
+	if modulus.limbs.Len() == 1 && modulus.limbs[0] == 1 as U32 {
+		return BigUint.Zero()
+	}
+	var result = BigUint.One()
+	var b = BigUintMod(base, modulus)
+	let eBits = exp.BitLen()
+	var bit: I64 = 0
+	for bit < eBits {
+		if exp.GetBit(bit) {
+			result = BigUintMod(BigUintMul(result, b), modulus)
+		}
+		if bit + 1 < eBits {
+			b = BigUintMod(BigUintMul(b, b), modulus)
+		}
+		bit += 1
+	}
+	result
+}
+
+/// Computes `(a + b) mod m` assuming `a < m` and `b < m`.
+pub fun BigUintModAdd(a: BigUint, b: BigUint, m: BigUint) -> BigUint {
+	let s = BigUintAdd(a, b)
+	if BigUintCmp(s, m) >= 0 { return BigUintSub(s, m) }
+	s
+}
+
+/// Computes `(a - b) mod m` assuming `a < m` and `b < m`.
+pub fun BigUintModSub(a: BigUint, b: BigUint, m: BigUint) -> BigUint {
+	if BigUintCmp(a, b) >= 0 { return BigUintSub(a, b) }
+	BigUintSub(BigUintAdd(a, m), b)
+}
+
+/// Computes `(a * b) mod m`.
+pub fun BigUintModMul(a: BigUint, b: BigUint, m: BigUint) -> BigUint {
+	BigUintMod(BigUintMul(a, b), m)
+}
+
+/// Computes `a^-1 mod p` for prime `p > 2` via Fermat's Little Theorem (`a^(p-2) mod p`).
+pub fun BigUintModInvPrime(a: BigUint, p: BigUint) -> BigUint {
+	let exp = BigUintSub(p, BigUint.FromU64(2 as U64))
+	BigUintModPow(a, exp, p)
+}

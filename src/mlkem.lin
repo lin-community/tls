@@ -1,0 +1,740 @@
+//! NIST FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism (ML-KEM-512, ML-KEM-768, ML-KEM-1024).
+
+import std.rand
+
+/// Parameter set for NIST FIPS 203 ML-KEM.
+pub struct MlKemParams {
+	pub name: String
+	pub k: I64
+	pub eta1: I64
+	pub eta2: I64
+	pub du: I64
+	pub dv: I64
+	pub ekSize: I64
+	pub dkSize: I64
+	pub ctSize: I64
+	pub sharedSecretSize: I64
+}
+
+def MlKemParams {
+	/// ML-KEM-512 (NIST security category 1): ek=800, dk=1632, ct=768, ss=32.
+	pub fun MlKem512() -> MlKemParams {
+		MlKemParams{
+			name: "ML-KEM-512"
+			k: 2
+			eta1: 3
+			eta2: 2
+			du: 10
+			dv: 4
+			ekSize: 800
+			dkSize: 1632
+			ctSize: 768
+			sharedSecretSize: 32
+		}
+	}
+
+	/// ML-KEM-768 (NIST security category 3): ek=1184, dk=2400, ct=1088, ss=32.
+
+	pub fun MlKem768() -> MlKemParams {
+		MlKemParams{
+			name: "ML-KEM-768"
+			k: 3
+			eta1: 2
+			eta2: 2
+			du: 10
+			dv: 4
+			ekSize: 1184
+			dkSize: 2400
+			ctSize: 1088
+			sharedSecretSize: 32
+		}
+	}
+
+	/// ML-KEM-1024 (NIST security category 5): ek=1568, dk=3168, ct=1568, ss=32.
+
+	pub fun MlKem1024() -> MlKemParams {
+		MlKemParams{
+			name: "ML-KEM-1024"
+			k: 4
+			eta1: 2
+			eta2: 2
+			du: 11
+			dv: 5
+			ekSize: 1568
+			dkSize: 3168
+			ctSize: 1568
+			sharedSecretSize: 32
+		}
+	}
+}
+
+/// An ML-KEM key pair consisting of an encapsulation key `ek` and decapsulation key `dk`.
+pub struct MlKemKeyPair {
+	pub ek: List[U8]
+	pub dk: List[U8]
+}
+
+/// The output of ML-KEM encapsulation: 32-byte `sharedSecret` and `ciphertext`.
+pub struct MlKemEncapsResult {
+	pub sharedSecret: List[U8]
+	pub ciphertext: List[U8]
+}
+
+fun MlKemBarrettReduce(x: I64) -> I64 {
+	// Exact Barrett reduction mod 3329 for all 0 <= x <= 2 * 3329^2:
+	// V = floor(2^26 / 3329) = 20158.
+	let t = x * 20158 >> 26
+	var r = x - t * 3329
+	if r >= 3329 {
+		r -= 3329
+	}
+	r
+}
+
+fun MlKemAddMod(a: I64, b: I64) -> I64 {
+	let s = a + b
+	if s >= 3329 {
+		s - 3329
+	} else {
+		s
+	}
+}
+
+fun MlKemSubMod(a: I64, b: I64) -> I64 {
+	let d = a - b
+	if d < 0 {
+		d + 3329
+	} else {
+		d
+	}
+}
+
+fun MlKemMulMod(a: I64, b: I64) -> I64 {
+	MlKemBarrettReduce(a * b)
+}
+
+fun MlKemZeroPoly() -> List[I64] {
+	let p: List[I64] = []
+	var i: I64 = 0
+	for i < 256 {
+		p.Push(0)
+		i += 1
+	}
+	p
+}
+
+fun MlKemPolyAdd(a: List[I64], b: List[I64]) -> List[I64] {
+	let out: List[I64] = []
+	var i: I64 = 0
+	for i < 256 {
+		out.Push(MlKemAddMod(a[i], b[i]))
+		i += 1
+	}
+	out
+}
+
+fun MlKemPolySub(a: List[I64], b: List[I64]) -> List[I64] {
+	let out: List[I64] = []
+	var i: I64 = 0
+	for i < 256 {
+		out.Push(MlKemSubMod(a[i], b[i]))
+		i += 1
+	}
+	out
+}
+
+fun MlKemZetas() -> Array[I64, 128] {
+	[1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746, 296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821, 289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915, 2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910, 17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050, 1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641, 1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594, 2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154]
+}
+
+fun MlKemGammas() -> Array[I64, 128] {
+	[17, 3312, 2761, 568, 583, 2746, 2649, 680, 1637, 1692, 723, 2606, 2288, 1041, 1100, 2229, 1409, 1920, 2662, 667, 3281, 48, 233, 3096, 756, 2573, 2156, 1173, 3015, 314, 3050, 279, 1703, 1626, 1651, 1678, 2789, 540, 1789, 1540, 1847, 1482, 952, 2377, 1461, 1868, 2687, 642, 939, 2390, 2308, 1021, 2437, 892, 2388, 941, 733, 2596, 2337, 992, 268, 3061, 641, 2688, 1584, 1745, 2298, 1031, 2037, 1292, 3220, 109, 375, 2954, 2549, 780, 2090, 1239, 1645, 1684, 1063, 2266, 319, 3010, 2773, 556, 757, 2572, 2099, 1230, 561, 2768, 2466, 863, 2594, 735, 2804, 525, 1092, 2237, 403, 2926, 1026, 2303, 1143, 2186, 2150, 1179, 2775, 554, 886, 2443, 1722, 1607, 1212, 2117, 1874, 1455, 1029, 2300, 2110, 1219, 2935, 394, 885, 2444, 2154, 1175]
+}
+
+/// FIPS 203 Algorithm 9: Forward Number-Theoretic Transform (NTT).
+fun MlKemNtt(src: List[I64]) -> List[I64] {
+	let f: List[I64] = []
+	for x in src {
+		f.Push(x)
+	}
+	let zetas = MlKemZetas()
+	var k: I64 = 1
+	var length: I64 = 128
+	for length >= 2 {
+		var start: I64 = 0
+		for start < 256 {
+			let zeta = zetas[k]
+			k += 1
+			var j = start
+			let end = start + length
+			for j < end {
+				let t = MlKemMulMod(zeta, f[j + length])
+				f.Set(j + length, MlKemSubMod(f[j], t))
+				f.Set(j, MlKemAddMod(f[j], t))
+				j += 1
+			}
+			start += 2 * length
+		}
+		length = length >> 1
+	}
+	f
+}
+
+/// FIPS 203 Algorithm 10: Inverse Number-Theoretic Transform (NTT^{-1}).
+fun MlKemInvNtt(src: List[I64]) -> List[I64] {
+	let f: List[I64] = []
+	for x in src {
+		f.Push(x)
+	}
+	let zetas = MlKemZetas()
+	var k: I64 = 127
+	var length: I64 = 2
+	for length <= 128 {
+		var start: I64 = 0
+		for start < 256 {
+			let zeta = zetas[k]
+			k -= 1
+			var j = start
+			let end = start + length
+			for j < end {
+				let t = f[j]
+				f.Set(j, MlKemAddMod(t, f[j + length]))
+				f.Set(j + length, MlKemMulMod(zeta, MlKemSubMod(f[j + length], t)))
+				j += 1
+			}
+			start += 2 * length
+		}
+		length = length << 1
+	}
+	// Multiply by 128^{-1} mod 3329 = 3303
+	var i: I64 = 0
+	for i < 256 {
+		f.Set(i, MlKemMulMod(f[i], 3303))
+		i += 1
+	}
+	f
+}
+
+/// FIPS 203 Algorithms 11 & 12: MultiplyNTTs / BaseCaseMultiply.
+fun MlKemMultiplyNtts(a: List[I64], b: List[I64]) -> List[I64] {
+	let gammas = MlKemGammas()
+	let c = MlKemZeroPoly()
+	var i: I64 = 0
+	for i < 128 {
+		let idx = i << 1
+		let a0 = a[idx]
+		let a1 = a[idx + 1]
+		let b0 = b[idx]
+		let b1 = b[idx + 1]
+		let a1b1 = MlKemMulMod(a1, b1)
+		let c0 = MlKemAddMod(MlKemMulMod(a0, b0), MlKemMulMod(a1b1, gammas[i]))
+		let c1 = MlKemAddMod(MlKemMulMod(a0, b1), MlKemMulMod(a1, b0))
+		c.Set(idx, c0)
+		c.Set(idx + 1, c1)
+		i += 1
+	}
+	c
+}
+
+/// FIPS 203 Section 4.2.1: Exact integer Compress_d(x) without floating point.
+fun MlKemCompress(d: I64, x: I64) -> I64 {
+	// round(2^d * x / q) mod 2^d = floor((2^d * x + 1664) / 3329) & ((1 << d) - 1)
+	((x << d) + 1664) / 3329 & (1 << d) - 1
+}
+
+/// FIPS 203 Section 4.2.1: Exact integer Decompress_d(y) without floating point.
+fun MlKemDecompress(d: I64, y: I64) -> I64 {
+	// round(q * y / 2^d) = floor((3329 * y + 2^(d-1)) / 2^d)
+	3329 * y + (1 << d - 1) >> d
+}
+
+/// FIPS 203 Algorithm 5: ByteEncode_d (little-endian bit packing of 256 d-bit integers).
+fun MlKemByteEncode(d: I64, f: List[I64]) -> List[U8] {
+	let outLen = 32 * d
+	let out: List[U8] = []
+	var k: I64 = 0
+	for k < outLen {
+		out.Push(0 as U8)
+		k += 1
+	}
+	var bitPos: I64 = 0
+	var i: I64 = 0
+	for i < 256 {
+		var val = f[i]
+		var j: I64 = 0
+		for j < d {
+			let bit = val & 1
+			val = val >> 1
+			if bit != 0 {
+				let byteIdx = bitPos >> 3
+				let bitOff = bitPos & 7
+				out.Set(byteIdx, out[byteIdx] | (1 << bitOff) as U8)
+			}
+			bitPos += 1
+			j += 1
+		}
+		i += 1
+	}
+	out
+}
+
+/// FIPS 203 Algorithm 6: ByteDecode_d (unpacks 32*d bytes starting at `off` into 256 integers).
+fun MlKemByteDecode(d: I64, data: List[U8], off: I64) -> List[I64] {
+	let out: List[I64] = []
+	var bitPos: I64 = 0
+	var i: I64 = 0
+	for i < 256 {
+		var val: I64 = 0
+		var j: I64 = 0
+		for j < d {
+			let byteIdx = off + (bitPos >> 3)
+			let bitOff = bitPos & 7
+			let bit = data[byteIdx] as I64 >> bitOff & 1
+			val = val | bit << j
+			bitPos += 1
+			j += 1
+		}
+		if d == 12 {
+			val = MlKemBarrettReduce(val)
+		}
+		out.Push(val)
+		i += 1
+	}
+	out
+}
+
+/// FIPS 203 Section 7.2: Encapsulation key modulus check (all 12-bit values in `t_hat` must be < 3329).
+fun MlKemValidateEkModulus(k: I64, ek: List[U8]) -> Bool {
+	let totalBytes = 384 * k
+	var off: I64 = 0
+	for off < totalBytes {
+		let b0 = ek[off] as I64
+		let b1 = ek[off + 1] as I64
+		let b2 = ek[off + 2] as I64
+		let c0 = b0 | (b1 & 0x0F) << 8
+		let c1 = b1 >> 4 | b2 << 4
+		if c0 >= 3329 || c1 >= 3329 { return false }
+		off += 3
+	}
+	true
+}
+
+/// FIPS 203 Algorithm 7: SampleNTT(rho || b1 || b2) via incremental SHAKE128.
+fun MlKemSampleNtt(rho: List[U8], b1: U8, b2: U8) -> List[I64] {
+	var sp = KeccakSponge.NewShake128()
+	sp.Absorb(rho)
+	sp.AbsorbByte(b1)
+	sp.AbsorbByte(b2)
+	sp.Finalize()
+
+	let a: List[I64] = []
+	for a.Len() < 256 {
+		let c0 = sp.SqueezeByte() as I64
+		let c1 = sp.SqueezeByte() as I64
+		let c2 = sp.SqueezeByte() as I64
+		let d1 = c0 + ((c1 & 0x0F) << 8)
+		let d2 = (c1 >> 4) + (c2 << 4)
+		if d1 < 3329 {
+			a.Push(d1)
+		}
+		if d2 < 3329 && a.Len() < 256 {
+			a.Push(d2)
+		}
+	}
+	a
+}
+
+/// FIPS 203 Algorithm 8: SamplePolyCBD_eta.
+fun MlKemSamplePolyCbd(eta: I64, b: List[U8]) -> List[I64] {
+	let f: List[I64] = []
+	var i: I64 = 0
+	for i < 256 {
+		var x: I64 = 0
+		var y: I64 = 0
+		var j: I64 = 0
+		for j < eta {
+			let bi1 = 2 * i * eta + j
+			x += b[bi1 >> 3] as I64 >> (bi1 & 7) & 1
+			let bi2 = 2 * i * eta + eta + j
+			y += b[bi2 >> 3] as I64 >> (bi2 & 7) & 1
+			j += 1
+		}
+		f.Push(MlKemSubMod(x, y))
+		i += 1
+	}
+	f
+}
+
+/// FIPS 203 Section 4.1: PRF_eta(sigma, N) = SHAKE256(sigma || N, 64 * eta).
+fun MlKemPrf(eta: I64, sigma: List[U8], n: U8) -> List[U8] {
+	var sp = KeccakSponge.NewShake256()
+	sp.Absorb(sigma)
+	sp.AbsorbByte(n)
+	sp.Squeeze(64 * eta)
+}
+
+/// FIPS 203 Algorithm 13: K-PKE.KeyGen(d).
+fun KPkeKeyGen(params: MlKemParams, d: List[U8]) -> MlKemKeyPair {
+	// (rho, sigma) = G(d || k) where G = SHA3-512
+	var gSp = KeccakSponge.NewSha3_512()
+	gSp.Absorb(d)
+	gSp.AbsorbByte(params.k as U8)
+	let gOut = gSp.Squeeze(64)
+	let rho = SliceBytes(gOut, 0, 32)
+	let sigma = SliceBytes(gOut, 32, 64)
+
+	var nonce: I64 = 0
+	let sHat: List[List[I64]] = []
+	var i: I64 = 0
+	for i < params.k {
+		sHat.Push(MlKemNtt(MlKemSamplePolyCbd(params.eta1, MlKemPrf(params.eta1, sigma, nonce as U8))))
+		nonce += 1
+		i += 1
+	}
+
+	let eHat: List[List[I64]] = []
+	i = 0
+	for i < params.k {
+		eHat.Push(MlKemNtt(MlKemSamplePolyCbd(params.eta1, MlKemPrf(params.eta1, sigma, nonce as U8))))
+		nonce += 1
+		i += 1
+	}
+
+	// tHat[i] = sum_j A_hat[i, j] * sHat[j] + eHat[i], where A_hat[i, j] = SampleNTT(rho || j || i)
+	let ekPke: List[U8] = []
+	i = 0
+	for i < params.k {
+		var acc = MlKemZeroPoly()
+		var j: I64 = 0
+		for j < params.k {
+			let aij = MlKemSampleNtt(rho, j as U8, i as U8)
+			acc = MlKemPolyAdd(acc, MlKemMultiplyNtts(aij, sHat[j]))
+			j += 1
+		}
+		let ti = MlKemPolyAdd(acc, eHat[i])
+		for b in MlKemByteEncode(12, ti) {
+			ekPke.Push(b)
+		}
+		i += 1
+	}
+	for b in rho {
+		ekPke.Push(b)
+	}
+
+	let dkPke: List[U8] = []
+	i = 0
+	for i < params.k {
+		for b in MlKemByteEncode(12, sHat[i]) {
+			dkPke.Push(b)
+		}
+		i += 1
+	}
+
+	MlKemKeyPair{ ek: ekPke; dk: dkPke }
+}
+
+/// FIPS 203 Algorithm 14: K-PKE.Encrypt(ek_PKE, m, r).
+fun KPkeEncrypt(params: MlKemParams, ekPke: List[U8], m: List[U8], r: List[U8]) -> List[U8] {
+	let tHat: List[List[I64]] = []
+	var i: I64 = 0
+	for i < params.k {
+		tHat.Push(MlKemByteDecode(12, ekPke, 384 * i))
+		i += 1
+	}
+	let rho = SliceBytes(ekPke, 384 * params.k, 384 * params.k + 32)
+
+	var nonce: I64 = 0
+	let yHat: List[List[I64]] = []
+	i = 0
+	for i < params.k {
+		yHat.Push(MlKemNtt(MlKemSamplePolyCbd(params.eta1, MlKemPrf(params.eta1, r, nonce as U8))))
+		nonce += 1
+		i += 1
+	}
+
+	let e1: List[List[I64]] = []
+	i = 0
+	for i < params.k {
+		e1.Push(MlKemSamplePolyCbd(params.eta2, MlKemPrf(params.eta2, r, nonce as U8)))
+		nonce += 1
+		i += 1
+	}
+	let e2 = MlKemSamplePolyCbd(params.eta2, MlKemPrf(params.eta2, r, nonce as U8))
+
+	// u[i] = InvNTT(sum_j A_hat^T[i, j] * yHat[j]) + e1[i]
+	// Note A_hat^T[i, j] = A_hat[j, i] = SampleNTT(rho || i || j).
+	let ct: List[U8] = []
+	i = 0
+	for i < params.k {
+		var acc = MlKemZeroPoly()
+		var j: I64 = 0
+		for j < params.k {
+			let aji = MlKemSampleNtt(rho, i as U8, j as U8)
+			acc = MlKemPolyAdd(acc, MlKemMultiplyNtts(aji, yHat[j]))
+			j += 1
+		}
+		let ui = MlKemPolyAdd(MlKemInvNtt(acc), e1[i])
+		let compU: List[I64] = []
+		for x in ui {
+			compU.Push(MlKemCompress(params.du, x))
+		}
+		for b in MlKemByteEncode(params.du, compU) {
+			ct.Push(b)
+		}
+		i += 1
+	}
+
+	// mu = Decompress_1(ByteDecode_1(m))
+	let mBits = MlKemByteDecode(1, m, 0)
+	let mu: List[I64] = []
+	for bit in mBits {
+		mu.Push(MlKemDecompress(1, bit))
+	}
+
+	// v = InvNTT(tHat^T * yHat) + e2 + mu
+	var vAcc = MlKemZeroPoly()
+	i = 0
+	for i < params.k {
+		vAcc = MlKemPolyAdd(vAcc, MlKemMultiplyNtts(tHat[i], yHat[i]))
+		i += 1
+	}
+	let v = MlKemPolyAdd(MlKemPolyAdd(MlKemInvNtt(vAcc), e2), mu)
+	let compV: List[I64] = []
+	for x in v {
+		compV.Push(MlKemCompress(params.dv, x))
+	}
+	for b in MlKemByteEncode(params.dv, compV) {
+		ct.Push(b)
+	}
+	ct
+}
+
+/// FIPS 203 Algorithm 15: K-PKE.Decrypt(dk_PKE, c).
+fun KPkeDecrypt(params: MlKemParams, dkPke: List[U8], ct: List[U8]) -> List[U8] {
+	let c1PolyBytes = 32 * params.du
+	let u: List[List[I64]] = []
+	var i: I64 = 0
+	for i < params.k {
+		let dec = MlKemByteDecode(params.du, ct, i * c1PolyBytes)
+		let poly: List[I64] = []
+		for y in dec {
+			poly.Push(MlKemDecompress(params.du, y))
+		}
+		u.Push(poly)
+		i += 1
+	}
+
+	let vDec = MlKemByteDecode(params.dv, ct, params.k * c1PolyBytes)
+	let v: List[I64] = []
+	for y in vDec {
+		v.Push(MlKemDecompress(params.dv, y))
+	}
+
+	var acc = MlKemZeroPoly()
+	i = 0
+	for i < params.k {
+		let sHatI = MlKemByteDecode(12, dkPke, 384 * i)
+		acc = MlKemPolyAdd(acc, MlKemMultiplyNtts(sHatI, MlKemNtt(u[i])))
+		i += 1
+	}
+	let w = MlKemPolySub(v, MlKemInvNtt(acc))
+	let mBits: List[I64] = []
+	for x in w {
+		mBits.Push(MlKemCompress(1, x))
+	}
+	MlKemByteEncode(1, mBits)
+}
+
+/// FIPS 203 Algorithm 16: Deterministic ML-KEM.KeyGen_internal(d, z).
+/// Requires 32-byte seeds `d` and `z`.
+pub fun MlKemKeyGenInternal(params: MlKemParams, d: List[U8], z: List[U8]) -> MlKemKeyPair ! String {
+	if d.Len() != 32 { return .Err("mlkem: seed d must be 32 bytes") }
+	if z.Len() != 32 { return .Err("mlkem: seed z must be 32 bytes") }
+
+	let pke = KPkeKeyGen(params, d)
+	let hEk = Sha3_256(pke.ek)
+
+	// dk = dk_PKE || ek || H(ek) || z
+	let dk: List[U8] = []
+	for b in pke.dk {
+		dk.Push(b)
+	}
+	for b in pke.ek {
+		dk.Push(b)
+	}
+	for b in hEk {
+		dk.Push(b)
+	}
+	for b in z {
+		dk.Push(b)
+	}
+	.Ok(MlKemKeyPair{ ek: pke.ek; dk: dk })
+}
+
+/// FIPS 203 Algorithm 17: Deterministic ML-KEM.Encaps_internal(ek, m).
+/// Performs FIPS 203 Section 7.2 input validation (length and modulus check) on `ek`.
+pub fun MlKemEncapsInternal(params: MlKemParams, ek: List[U8], m: List[U8]) -> MlKemEncapsResult ! String {
+	if m.Len() != 32 { return .Err("mlkem: randomness m must be 32 bytes") }
+	if ek.Len() != params.ekSize {
+		return .Err("mlkem: invalid encapsulation key length")
+	}
+	if !MlKemValidateEkModulus(params.k, ek) {
+		return .Err("mlkem: encapsulation key failed FIPS 203 modulus check")
+	}
+
+	let hEk = Sha3_256(ek)
+	let gOut = Sha3_512(ConcatBytes(m, hEk))
+	let sharedSecret = SliceBytes(gOut, 0, 32)
+	let r = SliceBytes(gOut, 32, 64)
+	let ct = KPkeEncrypt(params, ek, m, r)
+	.Ok(MlKemEncapsResult{ sharedSecret: sharedSecret; ciphertext: ct })
+}
+
+/// FIPS 203 Algorithm 18: ML-KEM.Decaps_internal(dk, c) with implicit rejection.
+/// Performs FIPS 203 Section 7.3 validation (lengths and `H(ek) == h`) and constant-time selection.
+pub fun MlKemDecapsInternal(params: MlKemParams, dk: List[U8], ct: List[U8]) -> List[U8] ! String {
+	if dk.Len() != params.dkSize {
+		return .Err("mlkem: invalid decapsulation key length")
+	}
+	if ct.Len() != params.ctSize { return .Err("mlkem: invalid ciphertext length") }
+
+	let pkeDkEnd = 384 * params.k
+	let ekEnd = pkeDkEnd + params.ekSize
+	let hEnd = ekEnd + 32
+
+	let dkPke = SliceBytes(dk, 0, pkeDkEnd)
+	let ekPke = SliceBytes(dk, pkeDkEnd, ekEnd)
+	let h = SliceBytes(dk, ekEnd, hEnd)
+	let z = SliceBytes(dk, hEnd, hEnd + 32)
+
+	// FIPS 203 Section 7.3 hash check: H(ek_PKE) must equal stored h
+	if !EqualBytes(Sha3_256(ekPke), h) {
+		return .Err("mlkem: decapsulation key failed FIPS 203 hash check")
+	}
+
+	let mPrime = KPkeDecrypt(params, dkPke, ct)
+	let gOut = Sha3_512(ConcatBytes(mPrime, h))
+	let kPrime = SliceBytes(gOut, 0, 32)
+	let rPrime = SliceBytes(gOut, 32, 64)
+
+	// Implicit rejection key: K_bar = J(z || c) = SHAKE256(z || c, 32)
+	let kBar = Shake256(ConcatBytes(z, ct), 32)
+	let ctPrime = KPkeEncrypt(params, ekPke, mPrime, rPrime)
+
+	// Constant-time conditional select without branching on decryption validity
+	.Ok(ConstantTimeEqSelect(ct, ctPrime, kPrime, kBar))
+}
+
+/// FIPS 203 Algorithm 19: Randomized ML-KEM.KeyGen using the OS CSPRNG (`std.rand`).
+pub fun MlKemKeyGen(params: MlKemParams) -> MlKemKeyPair ! String {
+	let d = match rand.RandomBytes(32) {
+		.Ok(b) => b
+		.Err(_) => return .Err("mlkem: CSPRNG failure generating d")
+	}
+	let z = match rand.RandomBytes(32) {
+		.Ok(b) => b
+		.Err(_) => return .Err("mlkem: CSPRNG failure generating z")
+	}
+	MlKemKeyGenInternal(params, d, z)
+}
+
+/// FIPS 203 Algorithm 20: Randomized ML-KEM.Encaps using the OS CSPRNG (`std.rand`).
+pub fun MlKemEncaps(params: MlKemParams, ek: List[U8]) -> MlKemEncapsResult ! String {
+	let m = match rand.RandomBytes(32) {
+		.Ok(b) => b
+		.Err(_) => return .Err("mlkem: CSPRNG failure generating m")
+	}
+	MlKemEncapsInternal(params, ek, m)
+}
+
+/// FIPS 203 Algorithm 21: ML-KEM.Decaps (with full Section 7.3 validation and implicit rejection).
+pub fun MlKemDecaps(params: MlKemParams, dk: List[U8], ct: List[U8]) -> List[U8] ! String {
+	MlKemDecapsInternal(params, dk, ct)
+}
+
+fun EqualBytes(a: List[U8], b: List[U8]) -> Bool {
+	ConstantTimeEqual(a, b)
+}
+
+fun ConstantTimeEqSelect(a: List[U8], b: List[U8], onEqual: List[U8], onDiff: List[U8]) -> List[U8] {
+	var diff: U32 = 0 as U32
+	if a.Len() != b.Len() {
+		diff = 1 as U32
+	} else {
+		var i: I64 = 0
+		for i < a.Len() {
+			diff = diff | (a[i] ^ b[i]) as U32
+			i += 1
+		}
+	}
+	let nonZeroBit = (diff | 0 as U32 - diff) >> 31 as U32 & 1 as U32
+	let maskDiff = (0 as U32 - nonZeroBit) as U8
+	let maskEq = maskDiff ^ 0xFF as U8
+	let n = onEqual.Len()
+	let out: List[U8] = []
+	var j: I64 = 0
+	for j < n {
+		out.Push(onEqual[j] & maskEq | onDiff[j] & maskDiff)
+		j += 1
+	}
+	out
+}
+
+// ============================================================================
+// IETF draft-ietf-tls-ecdhe-mlkem: X25519MLKEM768 (NamedGroup 0x11ec)
+// ============================================================================
+
+/// Ephemeral client key pair for hybrid post-quantum `X25519MLKEM768` (`0x11ec`).
+/// Wire `clientShare` is `ML-KEM-768 ek (1184B) || X25519 pub (32B)` (1216 bytes).
+pub struct X25519MlKem768KeyPair {
+	pub mlkemDk: List[U8]
+	pub x25519Priv: List[U8]
+	pub clientShare: List[U8]
+}
+
+/// Server encapsulation output for `X25519MLKEM768` (`0x11ec`).
+/// Wire `serverShare` is `ML-KEM-768 ct (1088B) || X25519 pub (32B)` (1120 bytes).
+/// `sharedSecret` is `ML-KEM-768 ss (32B) || X25519 ss (32B)` (64 bytes).
+pub struct X25519MlKem768ServerResult {
+	pub serverShare: List[U8]
+	pub sharedSecret: List[U8]
+}
+
+/// Generates a fresh client `X25519MLKEM768` ephemeral key pair.
+pub fun X25519MlKem768GenerateKeyPair() -> X25519MlKem768KeyPair ! String {
+	let mlkemKp = try MlKemKeyGen(MlKemParams.MlKem768())
+	let xKp = try X25519GenerateKey()
+	let clientShare = ConcatBytes(mlkemKp.ek, xKp.publicKey)
+	.Ok(X25519MlKem768KeyPair{
+		mlkemDk: mlkemKp.dk
+		x25519Priv: xKp.privateKey
+		clientShare: clientShare
+	})
+}
+
+/// Server-side `X25519MLKEM768` encapsulation from a 1216-byte client share.
+pub fun X25519MlKem768ServerEncaps(clientShare: List[U8]) -> X25519MlKem768ServerResult ! String {
+	if clientShare.Len() != 1216 {
+		return .Err("tls: X25519MLKEM768 client key_share must be 1216 bytes")
+	}
+	let ek = SliceBytes(clientShare, 0, 1184)
+	let clientXPub = SliceBytes(clientShare, 1184, 1216)
+	let enc = try MlKemEncaps(MlKemParams.MlKem768(), ek)
+	let srvXKp = try X25519GenerateKey()
+	let xSs = try X25519SharedSecret(srvXKp.privateKey, clientXPub)
+	let serverShare = ConcatBytes(enc.ciphertext, srvXKp.publicKey)
+	let sharedSecret = ConcatBytes(enc.sharedSecret, xSs)
+	.Ok(X25519MlKem768ServerResult{ serverShare: serverShare; sharedSecret: sharedSecret })
+}
+
+/// Client-side `X25519MLKEM768` decapsulation from a 1120-byte server share.
+pub fun X25519MlKem768ClientDecaps(kp: X25519MlKem768KeyPair, serverShare: List[U8]) -> List[U8] ! String {
+	if serverShare.Len() != 1120 {
+		return .Err("tls: X25519MLKEM768 server key_share must be 1120 bytes")
+	}
+	let ct = SliceBytes(serverShare, 0, 1088)
+	let srvXPub = SliceBytes(serverShare, 1088, 1120)
+	let mlkemSs = try MlKemDecaps(MlKemParams.MlKem768(), kp.mlkemDk, ct)
+	let xSs = try X25519SharedSecret(kp.x25519Priv, srvXPub)
+	.Ok(ConcatBytes(mlkemSs, xSs))
+}

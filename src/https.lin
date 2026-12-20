@@ -1,0 +1,406 @@
+//! Pure-Lin HTTP/1.1-over-TLS-1.3 HTTPS client (`HttpsGet`, `HttpsPost`, `HttpsRequest`).
+//! Supports `Content-Length`, `Transfer-Encoding: chunked`, and custom headers with zero subprocesses.
+
+@file:When(BuildTarget.HAS_NET)
+
+pub struct HttpsUrl {
+	pub host: String
+	pub port: I64
+	pub path: String
+	pub hostHeader: String
+}
+
+/// Parsed `https://` URL components.
+
+/// Parses an `https://host[:port][/path[?query]]` URL.
+pub fun ParseHttpsUrl(url: String) -> HttpsUrl ! String {
+	if !url.StartsWith("https://") {
+		return .Err("tls: https: URL must start with https://")
+	}
+	let rest = url.Slice(8, url.Len())
+	if rest.Len() == 0 { return .Err("tls: https: empty host in URL") }
+	var slashIdx = rest.Len()
+	var i: I64 = 0
+	for i < rest.Len() {
+		let b = rest.ByteAt(i)
+		if b == b'/' || b == b'?' {
+			slashIdx = i
+			break
+		}
+		i += 1
+	}
+	let authority = rest.Slice(0, slashIdx)
+	let rawPath = rest.Slice(slashIdx, rest.Len())
+	let path = if rawPath.Len() == 0 {
+		"/"
+	} else if rawPath.ByteAt(0) == b'?' {
+		"/" + rawPath
+	} else {
+		rawPath
+	}
+
+	var host = authority
+	var port: I64 = 443
+	var colonIdx: I64 = -1
+	i = 0
+	for i < authority.Len() {
+		if authority.ByteAt(i) == b':' {
+			colonIdx = i
+		}
+		i += 1
+	}
+	if colonIdx >= 0 {
+		host = authority.Slice(0, colonIdx)
+		let portStr = authority.Slice(colonIdx + 1, authority.Len())
+		if portStr.Len() == 0 { return .Err("tls: https: empty port in URL") }
+		var p: I64 = 0
+		var j: I64 = 0
+		for j < portStr.Len() {
+			let b = portStr.ByteAt(j)
+			if b < b'0' || b > b'9' { return .Err("tls: https: invalid port in URL") }
+			p = p * 10 + (b - b'0') as I64
+			j += 1
+		}
+		if p <= 0 || p > 65535 { return .Err("tls: https: port out of range") }
+		port = p
+	}
+	if host.Len() == 0 { return .Err("tls: https: empty host in URL") }
+	let hostHeader = if port == 443 { host } else { host + ":" + I64ToString(port) }
+	.Ok(HttpsUrl{
+		host: host
+		port: port
+		path: path
+		hostHeader: hostHeader
+	})
+}
+
+pub struct HttpsResponse {
+	pub statusCode: I64
+	pub statusText: String
+	pub headers: Map[String, String]
+	pub body: List[U8]
+	pub cipherSuite: CipherSuite
+	pub negotiatedGroup: NamedGroup
+	pub alpn: String
+}
+
+def HttpsResponse {
+	/// An HTTP/1.1 response received over TLS 1.3.
+
+	/// Returns the response body interpreted as a `String`.
+	pub fun BodyString(self) -> String {
+		BytesToString(self.body)
+	}
+
+	/// Looks up a response header case-insensitively.
+
+	pub fun Header(self, name: String) -> ?String {
+		self.headers.Get(ToAsciiLower(name))
+	}
+}
+
+fun SanitizeHeaderValue(v: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < v.Len() {
+		let b = v.ByteAt(i)
+		if b != b'\r' && b != b'\n' {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun TrimAsciiWs(s: String) -> String {
+	var start: I64 = 0
+	for start < s.Len() {
+		let b = s.ByteAt(start)
+		if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' { break }
+		start += 1
+	}
+	var end = s.Len()
+	for end > start {
+		let b = s.ByteAt(end - 1)
+		if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' { break }
+		end -= 1
+	}
+	s.Slice(start, end)
+}
+
+fun ParseDecimalI64(s: String) -> ?I64 {
+	let trimmed = TrimAsciiWs(s)
+	if trimmed.Len() == 0 { return .None }
+	var v: I64 = 0
+	var i: I64 = 0
+	for i < trimmed.Len() {
+		let b = trimmed.ByteAt(i)
+		if b < b'0' || b > b'9' { return .None }
+		v = v * 10 + (b - b'0') as I64
+		i += 1
+	}
+	.Some(v)
+}
+
+fun ParseHexI64(s: String) -> ?I64 {
+	let trimmed = TrimAsciiWs(s)
+	if trimmed.Len() == 0 { return .None }
+	var v: I64 = 0
+	var i: I64 = 0
+	for i < trimmed.Len() {
+		let b = trimmed.ByteAt(i)
+		if b == b';' { break }
+		let d = HexDigitValue(b)
+		if d < 0 { return .None }
+		v = v << 4 | d
+		i += 1
+	}
+	.Some(v)
+}
+
+fun FindBytesSeq(buf: List[U8], start: I64, pat: List[U8]) -> I64 {
+	if pat.Len() == 0 { return start }
+	if buf.Len() < pat.Len() { return -1 }
+	var i = start
+	let limit = buf.Len() - pat.Len()
+	for i <= limit {
+		var ok = true
+		var j: I64 = 0
+		for j < pat.Len() {
+			if buf[i + j] != pat[j] {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok { return i }
+		i += 1
+	}
+	-1
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body from `raw`.
+pub fun DecodeChunkedBody(raw: List[U8]) -> List[U8] ! String {
+	let crlf: List[U8] = [b'\r', b'\n']
+	let out: List[U8] = []
+	var pos: I64 = 0
+	for true {
+		let lineEnd = FindBytesSeq(raw, pos, crlf)
+		if lineEnd < 0 { return .Err("tls: https: truncated chunked size line") }
+		let sizeLine = BytesToString(SliceBytes(raw, pos, lineEnd))
+		let chunkSize = match ParseHexI64(sizeLine) {
+			.Some(n) => n
+			.None => return .Err("tls: https: invalid chunk size: " + sizeLine)
+		}
+		pos = lineEnd + 2
+		if chunkSize == 0 { break }
+		if pos + chunkSize + 2 > raw.Len() {
+			return .Err("tls: https: truncated chunk payload")
+		}
+		AppendBytes(out, SliceBytes(raw, pos, pos + chunkSize))
+		pos += chunkSize + 2
+	}
+	.Ok(out)
+}
+
+fun ReadAllRemaining(var stream: TlsStream, buf: List[U8]) -> Unit ! String {
+	for true {
+		let chunk = try stream.Read(16384)
+		if chunk.Len() == 0 { break }
+		AppendBytes(buf, chunk)
+	}
+	.Ok(.())
+}
+
+/// Performs an HTTP/1.1 request over TLS 1.3 (`method`, `url`, optional `headers`, `body`, `config`).
+pub fun HttpsRequest(method: String, url: String, headers: Map[String, String], body: List[U8], config: TlsClientConfig) -> HttpsResponse ! String {
+	let parsed = try ParseHttpsUrl(url)
+	var cfg = config
+	if cfg.alpnProtocols.Len() == 0 {
+		cfg.alpnProtocols = ["http/1.1"]
+	}
+	var stream = try TlsClient.Connect(parsed.host, parsed.port, cfg)
+	defer {
+		stream.Close()
+	}
+
+	// Build HTTP/1.1 request
+	let sb = StringBuilder.New()
+	sb.Append(SanitizeHeaderValue(method))
+	sb.Append(" ")
+	sb.Append(SanitizeHeaderValue(parsed.path))
+	sb.Append(" HTTP/1.1\r\n")
+
+	var hasHost = false
+	var hasUserAgent = false
+	var hasConnection = false
+	var hasContentLength = false
+	for k, v in headers {
+		let lk = ToAsciiLower(k)
+		if lk == "host" {
+			hasHost = true
+		}
+		if lk == "user-agent" {
+			hasUserAgent = true
+		}
+		if lk == "connection" {
+			hasConnection = true
+		}
+		if lk == "content-length" {
+			hasContentLength = true
+		}
+		sb.Append(SanitizeHeaderValue(k))
+		sb.Append(": ")
+		sb.Append(SanitizeHeaderValue(v))
+		sb.Append("\r\n")
+	}
+	if !hasHost {
+		sb.Append("Host: ")
+		sb.Append(parsed.hostHeader)
+		sb.Append("\r\n")
+	}
+	if !hasUserAgent {
+		sb.Append("User-Agent: lin-tls/0.1.0\r\n")
+	}
+	if !hasConnection {
+		sb.Append("Connection: close\r\n")
+	}
+	if !hasContentLength && (body.Len() > 0 || method == "POST" || method == "PUT" || method == "PATCH") {
+		sb.Append("Content-Length: ")
+		sb.Append(I64ToString(body.Len()))
+		sb.Append("\r\n")
+	}
+	sb.Append("\r\n")
+
+	let reqBytes = StringToBytes(sb.Build())
+	if body.Len() > 0 {
+		AppendBytes(reqBytes, body)
+	}
+	try stream.WriteAll(reqBytes)
+
+	// Read until end of HTTP header block ("\r\n\r\n")
+	let hdrDelim: List[U8] = [b'\r', b'\n', b'\r', b'\n']
+	let raw: List[U8] = []
+	var hdrEnd: I64 = -1
+	for hdrEnd < 0 {
+		let chunk = try stream.Read(16384)
+		if chunk.Len() == 0 {
+			return .Err("tls: https: unexpected EOF before HTTP response headers")
+		}
+		AppendBytes(raw, chunk)
+		hdrEnd = FindBytesSeq(raw, 0, hdrDelim)
+		if raw.Len() > 131072 && hdrEnd < 0 {
+			return .Err("tls: https: HTTP response headers exceed 128 KiB")
+		}
+	}
+
+	let headerBlock = BytesToString(SliceBytes(raw, 0, hdrEnd))
+	let initialBody = SliceBytes(raw, hdrEnd + 4, raw.Len())
+
+	// Parse status line & headers
+	let respHeaders: Map[String, String] = [:]
+	var statusCode: I64 = 0
+	var statusText = ""
+	var lineStart: I64 = 0
+	var isFirst = true
+	for lineStart <= headerBlock.Len() {
+		var lineEnd = FindSubstrFrom(headerBlock, "\r\n", lineStart)
+		if lineEnd < 0 {
+			lineEnd = headerBlock.Len()
+		}
+		let line = headerBlock.Slice(lineStart, lineEnd)
+		lineStart = lineEnd + 2
+		if isFirst {
+			isFirst = false
+			let sp1 = FindSubstrFrom(line, " ", 0)
+			if sp1 < 0 { return .Err("tls: https: malformed HTTP status line") }
+			let restLine = TrimAsciiWs(line.Slice(sp1 + 1, line.Len()))
+			let sp2 = FindSubstrFrom(restLine, " ", 0)
+			let codeStr = if sp2 < 0 { restLine } else { restLine.Slice(0, sp2) }
+			statusText = if sp2 < 0 { "" } else { TrimAsciiWs(restLine.Slice(sp2 + 1, restLine.Len())) }
+			statusCode = match ParseDecimalI64(codeStr) {
+				.Some(c) => c
+				.None => return .Err("tls: https: invalid HTTP status code: " + codeStr)
+			}
+		} else if line.Len() > 0 {
+			let colon = FindSubstrFrom(line, ":", 0)
+			if colon > 0 {
+				let k = ToAsciiLower(TrimAsciiWs(line.Slice(0, colon)))
+				let v = TrimAsciiWs(line.Slice(colon + 1, line.Len()))
+				respHeaders.Set(k, v)
+			}
+		}
+	}
+
+	// Read body according to Transfer-Encoding / Content-Length / close-delimited
+	let bodyBuf = CloneBytes(initialBody)
+	let te = ToAsciiLower(respHeaders.Get("transfer-encoding") ?? "")
+	var finalBody: List[U8] = []
+	if te.Contains("chunked") {
+		let endChunk: List[U8] = [b'0', b'\r', b'\n', b'\r', b'\n']
+		for FindBytesSeq(bodyBuf, 0, endChunk) < 0 {
+			let chunk = try stream.Read(16384)
+			if chunk.Len() == 0 { break }
+			AppendBytes(bodyBuf, chunk)
+		}
+		finalBody = try DecodeChunkedBody(bodyBuf)
+	} else {
+		if let .Some(clStr) = respHeaders.Get("content-length") {
+			let wantLen = match ParseDecimalI64(clStr) {
+				.Some(n) => n
+				.None => return .Err("tls: https: invalid Content-Length header")
+			}
+			for bodyBuf.Len() < wantLen {
+				let chunk = try stream.Read(16384)
+				if chunk.Len() == 0 { break }
+				AppendBytes(bodyBuf, chunk)
+			}
+			finalBody = if bodyBuf.Len() > wantLen { SliceBytes(bodyBuf, 0, wantLen) } else { bodyBuf }
+		} else {
+			try ReadAllRemaining(var stream, bodyBuf)
+			finalBody = bodyBuf
+		}
+	}
+
+	.Ok(HttpsResponse{
+		statusCode: statusCode
+		statusText: statusText
+		headers: respHeaders
+		body: finalBody
+		cipherSuite: stream.CipherSuite()
+		negotiatedGroup: stream.NegotiatedGroup()
+		alpn: stream.NegotiatedAlpn()
+	})
+}
+
+/// Performs an HTTPS GET request using default TLS 1.3 verification settings.
+pub fun HttpsGet(url: String) -> HttpsResponse ! String {
+	let headers: Map[String, String] = [:]
+	let empty: List[U8] = []
+	HttpsRequest("GET", url, headers, empty, TlsClientConfig.Default())
+}
+
+/// Performs an HTTPS GET request with a custom `TlsClientConfig`.
+pub fun HttpsGetWithConfig(url: String, config: TlsClientConfig) -> HttpsResponse ! String {
+	let headers: Map[String, String] = [:]
+	let empty: List[U8] = []
+	HttpsRequest("GET", url, headers, empty, config)
+}
+
+/// Performs an HTTPS POST request with `contentType` and `body` using default TLS 1.3 verification.
+pub fun HttpsPost(url: String, contentType: String, body: List[U8]) -> HttpsResponse ! String {
+	let headers: Map[String, String] = [:]
+	if contentType.Len() > 0 {
+		headers.Set("Content-Type", contentType)
+	}
+	HttpsRequest("POST", url, headers, body, TlsClientConfig.Default())
+}
+
+/// Performs an HTTPS POST request with `contentType`, `body`, and custom `TlsClientConfig`.
+pub fun HttpsPostWithConfig(url: String, contentType: String, body: List[U8], config: TlsClientConfig) -> HttpsResponse ! String {
+	let headers: Map[String, String] = [:]
+	if contentType.Len() > 0 {
+		headers.Set("Content-Type", contentType)
+	}
+	HttpsRequest("POST", url, headers, body, config)
+}

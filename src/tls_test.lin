@@ -1,0 +1,784 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.net
+import std.os
+import std.testing
+
+fun MustHex(t: ^testing.Test, s: String) -> List[U8] {
+	match HexToBytes(s) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("invalid test hex: " + e)
+			let empty: List[U8] = []
+			empty
+		}
+	}
+}
+
+@Test
+fun TestSha384AndTlsKeyScheduleRfc8448(t: ^testing.Test) {
+	// FIPS 180-4 SHA-384 standard vectors
+	t.Equal(BytesToHex(Sha384([])), "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b")
+	t.Equal(BytesToHex(Sha384(StringToBytes("abc"))), "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+
+	// Official RFC 8448 Section 3 (Simple 1-RTT Handshake) key schedule vectors
+	let shared = MustHex(t, "8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d")
+	let chToShHash = MustHex(t, "860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
+	let chToSfHash = MustHex(t, "9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13")
+
+	var ks = KeySchedule.New(.TlsAes128GcmSha256)
+	t.Equal(BytesToHex(ks.earlySecret), "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a")
+
+	if let .Err(e) = ks.DeriveHandshakeSecrets(shared, chToShHash) {
+		t.Fail(e)
+		return
+	}
+	t.Equal(BytesToHex(ks.handshakeSecret), "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac")
+	t.Equal(BytesToHex(ks.clientHandshakeTrafficSecret), "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")
+	t.Equal(BytesToHex(ks.serverHandshakeTrafficSecret), "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38")
+
+	let sHsKeys = match DeriveTrafficKeys(.TlsAes128GcmSha256, ks.serverHandshakeTrafficSecret) {
+
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	t.Equal(BytesToHex(sHsKeys.key), "3fce516009c21727d0f2e4e86ee403bc")
+	t.Equal(BytesToHex(sHsKeys.iv), "5d313eb2671276ee13000b30")
+
+	if let .Err(e) = ks.DeriveApplicationSecrets(chToSfHash) {
+		t.Fail(e)
+		return
+	}
+	t.Equal(BytesToHex(ks.masterSecret), "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919")
+	t.Equal(BytesToHex(ks.clientAppTrafficSecret), "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5")
+	t.Equal(BytesToHex(ks.serverAppTrafficSecret), "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643")
+
+	let sApKeys = match DeriveTrafficKeys(.TlsAes128GcmSha256, ks.serverAppTrafficSecret) {
+
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	t.Equal(BytesToHex(sApKeys.key), "9f02283b6c9c07efc26bb9f2ac92e356")
+	t.Equal(BytesToHex(sApKeys.iv), "cf782b88dd83549aadf1e984")
+
+	let cFin = match ComputeFinishedVerifyData(.Sha256, ks.clientHandshakeTrafficSecret, chToSfHash) {
+
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	t.Equal(BytesToHex(cFin), "a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61")
+}
+
+@Test
+fun TestRecordLayerEncryptDecryptSequenceAndTamper(t: ^testing.Test) {
+	let suites: List[CipherSuite] = [.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256]
+	for suite in suites {
+		let secret = ZeroBytes(suite.Hash().DigestLen())
+		secret.Set(0, 0x42 as U8)
+		var enc = match RecordCipher.FromTrafficSecret(suite, secret) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		var dec = match RecordCipher.FromTrafficSecret(suite, secret) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+
+		// Encrypt two identical plaintexts -> must produce distinct ciphertexts because seq increments 0 -> 1
+		let pt = StringToBytes("hello tls 1.3 record layer")
+		let rec0 = match enc.EncryptRecord(CONTENT_APPLICATION_DATA, pt) {
+			.Ok(r) => r
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		let rec1 = match enc.EncryptRecord(CONTENT_APPLICATION_DATA, pt) {
+			.Ok(r) => r
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		t.Assert(!ConstantTimeEqual(rec0, rec1), "identical plaintexts must encrypt differently across sequence numbers")
+		t.Assert(enc.SequenceNumber() == 2 as U64, "encoder sequence number must be 2")
+
+		// Decrypt in order
+		let out0 = match dec.DecryptRecord(SliceBytes(rec0, 0, 5), SliceBytes(rec0, 5, rec0.Len())) {
+			.Ok(d) => d
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		t.Assert(out0.contentType == CONTENT_APPLICATION_DATA, "inner content type mismatch")
+		t.Equal(BytesToString(out0.payload), "hello tls 1.3 record layer")
+
+		// Tampered ciphertext byte must fail authentication (and NOT advance seq)
+		let tampered = CloneBytes(rec1)
+		tampered.Set(10, tampered[10] ^ 0x01 as U8)
+		if let .Ok(_) = dec.DecryptRecord(SliceBytes(tampered, 0, 5), SliceBytes(tampered, 5, tampered.Len())) {
+			t.Fail("tampered ciphertext should fail AEAD tag check")
+		}
+
+		// Tampered AAD header must fail authentication
+		let badHdr = SliceBytes(rec1, 0, 5)
+		badHdr.Set(1, 0x04 as U8)
+		if let .Ok(_) = dec.DecryptRecord(badHdr, SliceBytes(rec1, 5, rec1.Len())) {
+			t.Fail("tampered record header AAD should fail AEAD tag check")
+		}
+
+		// Valid record 1 still decrypts cleanly at seq == 1
+		let out1 = match dec.DecryptRecord(SliceBytes(rec1, 0, 5), SliceBytes(rec1, 5, rec1.Len())) {
+			.Ok(d) => d
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		t.Equal(BytesToString(out1.payload), "hello tls 1.3 record layer")
+		t.Assert(dec.SequenceNumber() == 2 as U64, "decoder sequence number must be 2")
+
+		// Replaying record 0 at seq == 2 must fail
+		if let .Ok(_) = dec.DecryptRecord(SliceBytes(rec0, 0, 5), SliceBytes(rec0, 5, rec0.Len())) {
+			t.Fail("replayed record must be rejected")
+		}
+	}
+}
+
+@Test
+fun TestX25519MlKem768HybridKeyExchange(t: ^testing.Test) {
+	let kp = match X25519MlKem768GenerateKeyPair() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(kp.clientShare.Len(), 1216)
+
+	let srv = match X25519MlKem768ServerEncaps(kp.clientShare) {
+
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	t.Equal(srv.serverShare.Len(), 1120)
+	t.Equal(srv.sharedSecret.Len(), 64)
+
+	let cliSecret = match X25519MlKem768ClientDecaps(kp, srv.serverShare) {
+
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	t.Assert(ConstantTimeEqual(cliSecret, srv.sharedSecret), "X25519MLKEM768 client/server shared secrets must match")
+
+	// Tampered ML-KEM ciphertext must trigger FIPS 203 implicit rejection -> different shared secret
+	let badShare = CloneBytes(srv.serverShare)
+	badShare.Set(100, badShare[100] ^ 0x55 as U8)
+	let badSecret = match X25519MlKem768ClientDecaps(kp, badShare) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!ConstantTimeEqual(badSecret, srv.sharedSecret), "tampered ML-KEM ciphertext must produce distinct implicit rejection secret")
+}
+
+@Test
+fun TestX509DerPemParsingAndHostnameMatching(t: ^testing.Test) {
+	let kp = match Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let der = match BuildSelfSignedEd25519CertDer(kp, "test.linlang.org", ["*.example.com", "localhost"], ["127.0.0.1"]) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let pem = EncodePemBlock("CERTIFICATE", der)
+	let certs = match ParseX509PemBundle(pem) {
+		.Ok(cs) => cs
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(certs.Len(), 1)
+	let cert = certs[0]
+	t.Equal(cert.version, 3)
+	t.Equal(cert.subjectCn, "test.linlang.org")
+	t.Equal(cert.issuerCn, "test.linlang.org")
+	t.Assert(cert.isCa, "self-signed test cert must have BasicConstraints CA=true")
+	t.Assert(VerifyCertSignature(cert, cert), "self-signed Ed25519 signature must verify")
+
+	// RFC 6125 hostname & single-label wildcard matching
+	t.Assert(VerifyHostname(cert, "api.example.com"), "wildcard should match single label")
+	t.Assert(VerifyHostname(cert, "API.EXAMPLE.COM."), "wildcard should be case-insensitive and strip trailing dot")
+	t.Assert(VerifyHostname(cert, "localhost"), "exact SAN DNS match")
+	t.Assert(VerifyHostname(cert, "127.0.0.1"), "exact SAN IPv4 match")
+	t.Assert(!VerifyHostname(cert, "example.com"), "wildcard must NOT match apex domain")
+	t.Assert(!VerifyHostname(cert, "a.b.example.com"), "wildcard must NOT match multiple labels")
+	t.Assert(!VerifyHostname(cert, "test.linlang.org"), "CN must be ignored when SAN DNS entries exist")
+	t.Assert(!VerifyHostname(cert, "127.0.0.2"), "non-matching IP must fail")
+
+	// Chain verification succeeds with cert as root CA
+	if let .Err(e) = VerifyCertificateChain([cert], [cert], "api.example.com", 1750000000) {
+		t.Fail("valid chain should pass: " + e)
+	}
+	// Rejects wrong hostname
+	if let .Ok(_) = VerifyCertificateChain([cert], [cert], "evil.org", 1750000000) {
+		t.Fail("wrong hostname must fail chain verification")
+	}
+	// Rejects expired timestamp
+	if let .Ok(_) = VerifyCertificateChain([cert], [cert], "api.example.com", 2900000000) {
+		t.Fail("expired timestamp must fail chain verification")
+	}
+}
+
+@Test
+fun TestEcdsaP256AndRsaVerifyVectors(t: ^testing.Test) {
+	let msg = StringToBytes("lin-tls-verify-vector")
+	let badMsg = StringToBytes("lin-tls-verify-tamper")
+
+	// OpenSSL 3.5 generated ECDSA P-256 + SHA-256 vector
+	let p256Pub = MustHex(t, "04ec42986ba1b239aad4f6287a803a74e4ae2a7db2500999e995a3d21a2c147797dd9b0d2138f5baca2d3394d38ab132d698f35314c88f751a61eeb30a33d0e282")
+	let p256Sig = MustHex(t, "30450221009dc8e7e1e518dace07e0b80db40127300723c11a6cb5c19822776194a4ff7d2002200dfbea5654e7fc2e4541dadb495703b0aa1aad7af57e44c6956087ce0e4d932a")
+	t.Assert(EcdsaP256VerifySha256(p256Pub, msg, p256Sig), "ECDSA P-256 valid signature must verify")
+	t.Assert(!EcdsaP256VerifySha256(p256Pub, badMsg, p256Sig), "ECDSA P-256 tampered message must fail")
+
+	// OpenSSL 3.5 generated RSA-1024 PSS-SHA256 & PKCS#1 v1.5 SHA-256 vectors
+	let rsaKey = RsaPublicKey{
+		modulus: MustHex(t, "c6802b9a70c57b2461bbe56936fa6e7fbbb6a6700ccfb516baeae779a8f1211748dc371adcec38ab6edc485c653b9b2f8174c06e0d9c681f0c706a6268f3bac8436fa7f8fb7215ca2b0955a44c2e55cbf53843d2448bd452852eec4a111fa0e0ed2dd12fd7c2c0ee113f693aded23738745372a4642041f0081645192d5f3203")
+		exponent: MustHex(t, "010001")
+	}
+	let rsaPssSig = MustHex(t, "10f5090ba879deae2662bc5b87112fa10c187e21feea03e4e73766fe88c054c6629490cffba9bca542864461881a0cd057547b9a44b3b5d1b9b07822be4199eef22f9e3a3b9c399329bd86ce4a257b990a3c71dd390447473cb17f64c9a2fb53e2709992455c15888f80c5c8c058eacecd919da36a6701c6f2ca01e14a69cdb1")
+	let rsaPkcs1Sig = MustHex(t, "56a290ed16b6be56a0bc33e2dc649c1f57a4823640021b7645835eaa8aa96d48c405df3b556c841626aa66630d1005b8f030565dde4922cc465173e8dbd30473c44b1a64073990d66f80b9b08e993cfb572f9e081d437427cbf1087b2539ccfaec80ec86868e91e8dca16feb5e6bfb38427bfae69e0ac493516e9479387e155e")
+	t.Assert(RsaPssVerify(rsaKey, .Sha256, msg, rsaPssSig), "RSA-PSS-SHA256 valid signature must verify")
+	t.Assert(!RsaPssVerify(rsaKey, .Sha256, badMsg, rsaPssSig), "RSA-PSS-SHA256 tampered message must fail")
+	t.Assert(RsaPkcs1v15Verify(rsaKey, .Sha256, msg, rsaPkcs1Sig), "RSA-PKCS1v15-SHA256 valid signature must verify")
+	t.Assert(!RsaPkcs1v15Verify(rsaKey, .Sha256, badMsg, rsaPkcs1Sig), "RSA-PKCS1v15-SHA256 tampered message must fail")
+}
+
+@Test
+fun TestHelloRetryRequestAndHttpsParsing(t: ^testing.Test) {
+	// HRR build/parse round-trip
+	let sid = ZeroBytes(32)
+	let hrr = BuildHelloRetryRequest(sid, .TlsAes128GcmSha256, .X25519)
+	let parsed = match ParseServerHello(SliceBytes(hrr, 4, hrr.Len())) {
+		.Ok(sh) => sh
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(parsed.isHelloRetryRequest, "HRR sentinel must be detected")
+	t.Assert(parsed.selectedGroup == NamedGroup.X25519.Code(), "HRR selected group must be X25519")
+	t.Assert(parsed.cipherSuite.Code() == CipherSuite.TlsAes128GcmSha256.Code(), "HRR cipher suite mismatch")
+
+	// URL parser
+	let u1 = match ParseHttpsUrl("https://api.example.com/v1/items?a=1") {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(u1.host, "api.example.com")
+	t.Equal(u1.port, 443)
+	t.Equal(u1.path, "/v1/items?a=1")
+	t.Equal(u1.hostHeader, "api.example.com")
+
+	let u2 = match ParseHttpsUrl("https://localhost:8443") {
+
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	t.Equal(u2.host, "localhost")
+	t.Equal(u2.port, 8443)
+	t.Equal(u2.path, "/")
+	t.Equal(u2.hostHeader, "localhost:8443")
+
+	if let .Ok(_) = ParseHttpsUrl("http://insecure.example.com/") {
+		t.Fail("http:// URL must be rejected")
+	}
+
+	// Chunked body decoder with chunk extensions
+	let chunked = StringToBytes("5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+	let decoded = match DecodeChunkedBody(chunked) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToString(decoded), "hello world")
+}
+
+@Test
+fun TestLoopbackTls13HandshakeAllSuitesAndPostQuantum(t: ^testing.Test) {
+	// Generate server self-signed Ed25519 cert valid for localhost & 127.0.0.1
+	var baseSrvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	baseSrvCfg.alpnProtocols = ["h2", "http/1.1"]
+	let rootCert = match ParseX509Der(baseSrvCfg.certChainDer[0]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	// Test matrix:
+	// 1. X25519MLKEM768 + TLS_AES_128_GCM_SHA256
+	// 2. X25519 + TLS_AES_256_GCM_SHA384
+	// 3. X25519 + TLS_CHACHA20_POLY1305_SHA256
+	let testSuites: List[CipherSuite] = [.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256]
+	let testPq: List[Bool] = [true, false, false]
+
+	var caseIdx: I64 = 0
+	for caseIdx < 3 {
+		let suite = testSuites[caseIdx]
+		let usePq = testPq[caseIdx]
+
+		var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+
+			.Ok(l) => l
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+
+		let port = listener.Port()
+
+		var srvCfg = baseSrvCfg
+		srvCfg.cipherSuites = [suite]
+		srvCfg.enablePostQuantum = usePq
+
+		let srvTask = spawn {
+
+			let tcp = match listener.Accept() {
+
+				.Ok(s) => s
+				.Err(_) => return false
+			}
+
+			var tlsConn = match TlsServer.Accept(tcp, srvCfg) {
+
+				.Ok(s) => s
+				.Err(_) => return false
+			}
+
+			defer {
+				tlsConn.Close()
+			}
+
+			// Read 20 KiB payload (spans 2 TLS records!)
+			let received: List[U8] = []
+			for received.Len() < 20000 {
+				let chunk = match tlsConn.Read(8192) {
+					.Ok(c) => c
+					.Err(_) => return false
+				}
+				if chunk.Len() == 0 { break }
+				AppendBytes(received, chunk)
+			}
+			if received.Len() != 20000 { return false }
+			if let .Err(_) = tlsConn.WriteString("ACK:" + I64ToString(received.Len())) {
+				return false
+			}
+			true
+		}
+
+		var cliCfg = TlsClientConfig.Default()
+		cliCfg.rootCas = [rootCert]
+		cliCfg.alpnProtocols = ["http/1.1"]
+		cliCfg.cipherSuites = [suite]
+		cliCfg.enablePostQuantum = usePq
+
+		var cli = match TlsClient.Connect("localhost", port, cliCfg) {
+
+			.Ok(s) => s
+			.Err(e) => {
+				listener.Close()
+				_ = srvTask.Join()
+				t.Fail("TlsClient.Connect failed for case " + I64ToString(caseIdx) + ": " + e)
+				return
+			}
+		}
+
+		t.Equal(cli.NegotiatedAlpn(), "http/1.1")
+		t.Assert(cli.CipherSuite().Code() == suite.Code(), "negotiated cipher suite mismatch")
+		if usePq {
+			t.Assert(cli.NegotiatedGroup().Code() == NamedGroup.X25519MlKem768.Code(), "expected X25519MLKEM768 hybrid group")
+		} else {
+			t.Assert(cli.NegotiatedGroup().Code() == NamedGroup.X25519.Code(), "expected X25519 group")
+		}
+		let peer = cli.PeerCert()
+		t.Assert(peer != .None, "expected server peer certificate")
+
+		// Send 20,000 bytes (tests automatic multi-record fragmentation > 16384 bytes)
+		let payload: List[U8] = []
+		var k: I64 = 0
+		for k < 20000 {
+			payload.Push((k * 31 & 0xFF) as U8)
+			k += 1
+		}
+		if let .Err(e) = cli.WriteAll(payload) {
+			cli.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("WriteAll failed: " + e)
+			return
+		}
+		let reply = match cli.ReadString(1024) {
+			.Ok(s) => s
+			.Err(e) => {
+				t.Fail("ReadString failed: " + e)
+				""
+			}
+		}
+		t.Equal(reply, "ACK:20000")
+		cli.Close()
+		listener.Close()
+		t.Assert(srvTask.Join(), "server coroutine failed in case " + I64ToString(caseIdx))
+
+		caseIdx += 1
+	}
+
+	// Untrusted certificate rejection test (wrong CA)
+	let otherKp = match Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let otherDer = match BuildSelfSignedEd25519CertDer(otherKp, "other-ca", ["other.local"], []) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let wrongRoot = match ParseX509Der(otherDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	var badListener = match net.TcpListener.Listen("127.0.0.1", 0) {
+
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	let badPort = badListener.Port()
+	let badSrv = spawn {
+		if let .Ok(tcp) = badListener.Accept() {
+			if let .Ok(s) = TlsServer.Accept(tcp, baseSrvCfg) {
+				var sm = s
+				sm.Close()
+			}
+		}
+	}
+	var strictCfg = TlsClientConfig.Default()
+	strictCfg.rootCas = [wrongRoot]
+	if let .Ok(s) = TlsClient.Connect("localhost", badPort, strictCfg) {
+		var sm = s
+		sm.Close()
+		t.Fail("client must reject untrusted server certificate")
+	}
+	badListener.Close()
+	_ = badSrv.Join()
+}
+
+@Test
+fun TestLoopbackHttpsGetAndPostChunkedAndContentLength(t: ^testing.Test) {
+	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	srvCfg.alpnProtocols = ["http/1.1"]
+	let rootCert = match ParseX509Der(srvCfg.certChainDer[0]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	let port = listener.Port()
+
+	let srvTask = spawn {
+
+		// Connection 1: GET -> Transfer-Encoding: chunked response
+		let tcp1 = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var s1 = match TlsServer.Accept(tcp1, srvCfg) {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		let req1 = s1.ReadString(4096).Ok() ?? ""
+		if !req1.StartsWith("GET /chunked HTTP/1.1\r\n") {
+			s1.Close()
+			return false
+		}
+		let resp1 = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\nhello \r\n9\r\npure-lin!\r\n0\r\n\r\n"
+		_ = s1.WriteString(resp1)
+		s1.Close()
+
+		// Connection 2: POST -> Content-Length echo response
+		let tcp2 = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var s2 = match TlsServer.Accept(tcp2, srvCfg) {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		let req2 = s2.ReadString(4096).Ok() ?? ""
+		if !req2.StartsWith("POST /echo HTTP/1.1\r\n") || !req2.Contains("{\"ok\":true}") {
+			s2.Close()
+			return false
+		}
+		let respBody = "echo:{\"ok\":true}"
+		let resp2 = "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: " + I64ToString(respBody.Len()) + "\r\nConnection: close\r\n\r\n" + respBody
+		_ = s2.WriteString(resp2)
+		s2.Close()
+		true
+	}
+
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.rootCas = [rootCert]
+
+	let r1 = match HttpsGetWithConfig("https://localhost:" + I64ToString(port) + "/chunked", cliCfg) {
+
+		.Ok(r) => r
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("HttpsGetWithConfig failed: " + e)
+			return
+		}
+	}
+
+	t.Equal(r1.statusCode, 200)
+	t.Equal(r1.BodyString(), "hello pure-lin!")
+	t.Equal(r1.alpn, "http/1.1")
+	t.Assert(r1.negotiatedGroup.Code() == NamedGroup.X25519MlKem768.Code(), "expected PQ hybrid over HTTPS")
+
+	let r2 = match HttpsPostWithConfig("https://localhost:" + I64ToString(port) + "/echo", "application/json", StringToBytes("{\"ok\":true}"), cliCfg) {
+
+		.Ok(r) => r
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("HttpsPostWithConfig failed: " + e)
+			return
+		}
+	}
+
+	t.Equal(r2.statusCode, 201)
+	t.Equal(r2.BodyString(), "echo:{\"ok\":true}")
+
+	listener.Close()
+	t.Assert(srvTask.Join(), "HTTPS loopback server failed")
+}
+
+// ============================================================================
+// Optional Env-Gated Live Interop Tests (OpenSSL 3 / Docker nginx:alpine)
+// ============================================================================
+
+@Test
+fun TestLiveInteropTlsClient(t: ^testing.Test) {
+	let host = os.Env("LIN_TLS_TEST_HOST")
+	if host.Len() == 0 { return }
+
+	let portStr = os.Env("LIN_TLS_TEST_PORT")
+	let port = if portStr.Len() > 0 { ParseDecimalI64(portStr) ?? 443 } else { 443 }
+	let path = os.Env("LIN_TLS_TEST_PATH")
+	let reqPath = if path.Len() > 0 { path } else { "/" }
+	let sni = os.Env("LIN_TLS_TEST_SNI")
+	let caFile = os.Env("LIN_TLS_TEST_CA")
+	let insecure = os.Env("LIN_TLS_TEST_INSECURE") == "1"
+	let disablePq = os.Env("LIN_TLS_TEST_PQ") == "0"
+
+	var cfg = TlsClientConfig.Default()
+	cfg.insecureSkipVerify = insecure
+	cfg.enablePostQuantum = !disablePq
+	if sni.Len() > 0 {
+		cfg.serverName = sni
+	}
+	if caFile.Len() > 0 {
+		let pem = match fs.ReadText(caFile) {
+			.Ok(s) => s
+			.Err(e) => {
+				t.Fail("failed to read LIN_TLS_TEST_CA: " + e.ToString())
+				return
+			}
+		}
+		if let .Err(e) = cfg.AddRootCaPem(pem) {
+			t.Fail("failed to parse LIN_TLS_TEST_CA: " + e)
+			return
+		}
+	}
+
+	let url = "https://" + host + ":" + I64ToString(port) + reqPath
+	let resp = match HttpsGetWithConfig(url, cfg) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("live HTTPS interop failed against " + url + ": " + e)
+			return
+		}
+	}
+	t.Assert(resp.statusCode >= 200 && resp.statusCode < 400, "unexpected HTTP status: " + I64ToString(resp.statusCode))
+	t.Assert(resp.body.Len() > 0, "expected non-empty live HTTPS response body")
+}
+
+@Test
+fun TestLiveInteropTlsServer(t: ^testing.Test) {
+	let portStr = os.Env("LIN_TLS_SERVER_PORT")
+	if portStr.Len() == 0 { return }
+	let port = ParseDecimalI64(portStr) ?? 0
+	if port <= 0 {
+		t.Fail("invalid LIN_TLS_SERVER_PORT")
+		return
+	}
+
+	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	srvCfg.alpnProtocols = ["http/1.1"]
+
+	let certOut = os.Env("LIN_TLS_SERVER_CERT_OUT")
+	if certOut.Len() > 0 {
+		let pem = EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+		if let .Err(e) = fs.WriteText(certOut, pem) {
+			t.Fail("failed writing LIN_TLS_SERVER_CERT_OUT: " + e.ToString())
+			return
+		}
+	}
+
+	var listener = match net.TcpListener.Listen("127.0.0.1", port) {
+
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("Listen failed: " + e)
+			return
+		}
+	}
+
+	defer {
+		listener.Close()
+	}
+
+	let readyFile = os.Env("LIN_TLS_SERVER_READY_FILE")
+	if readyFile.Len() > 0 {
+		_ = fs.WriteText(readyFile, "ready\n")
+	}
+
+	let tcp = match listener.Accept() {
+
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Accept failed: " + e)
+			return
+		}
+	}
+
+	var conn = match TlsServer.Accept(tcp, srvCfg) {
+
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("TlsServer.Accept failed: " + e)
+			return
+		}
+	}
+
+	defer {
+		conn.Close()
+	}
+
+	let req = match conn.ReadString(4096) {
+
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ReadString failed: " + e)
+			return
+		}
+	}
+
+	t.Assert(req.Len() > 0, "expected request from live TLS client")
+	let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 17\r\nConnection: close\r\n\r\nhello-from-lin-13"
+	if let .Err(e) = conn.WriteString(resp) {
+		t.Fail("WriteString failed: " + e)
+	}
+}

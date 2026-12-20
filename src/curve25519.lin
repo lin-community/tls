@@ -1,0 +1,1068 @@
+//! RFC 7748 X25519 elliptic curve Diffie-Hellman and RFC 8032 Ed25519 digital signatures.
+//!
+//! Field arithmetic over `p = 2^255 - 19` uses radix-2^25.5 (10 signed 64-bit limbs)
+//! for overflow-free, constant-time pure-Lin execution without requiring 128-bit integers.
+
+import std.rand
+
+struct Fe {
+	l0: I64
+	l1: I64
+	l2: I64
+	l3: I64
+	l4: I64
+	l5: I64
+	l6: I64
+	l7: I64
+	l8: I64
+	l9: I64
+}
+
+fun FeZero() -> Fe {
+	Fe{
+		l0: 0
+		l1: 0
+		l2: 0
+		l3: 0
+		l4: 0
+		l5: 0
+		l6: 0
+		l7: 0
+		l8: 0
+		l9: 0
+	}
+}
+
+fun FeOne() -> Fe {
+	Fe{
+		l0: 1
+		l1: 0
+		l2: 0
+		l3: 0
+		l4: 0
+		l5: 0
+		l6: 0
+		l7: 0
+		l8: 0
+		l9: 0
+	}
+}
+
+fun FeCarry(f: Fe) -> Fe {
+	var h0 = f.l0
+	var h1 = f.l1
+	var h2 = f.l2
+	var h3 = f.l3
+	var h4 = f.l4
+	var h5 = f.l5
+	var h6 = f.l6
+	var h7 = f.l7
+	var h8 = f.l8
+	var h9 = f.l9
+
+	let c0 = h0 + (1 << 25) >> 26
+	h1 += c0
+	h0 -= c0 << 26
+	let c4 = h4 + (1 << 25) >> 26
+	h5 += c4
+	h4 -= c4 << 26
+
+	let c1 = h1 + (1 << 24) >> 25
+	h2 += c1
+	h1 -= c1 << 25
+	let c5 = h5 + (1 << 24) >> 25
+	h6 += c5
+	h5 -= c5 << 25
+
+	let c2 = h2 + (1 << 25) >> 26
+	h3 += c2
+	h2 -= c2 << 26
+	let c6 = h6 + (1 << 25) >> 26
+	h7 += c6
+	h6 -= c6 << 26
+
+	let c3 = h3 + (1 << 24) >> 25
+	h4 += c3
+	h3 -= c3 << 25
+	let c7 = h7 + (1 << 24) >> 25
+	h8 += c7
+	h7 -= c7 << 25
+
+	let c4b = h4 + (1 << 25) >> 26
+	h5 += c4b
+	h4 -= c4b << 26
+	let c8 = h8 + (1 << 25) >> 26
+	h9 += c8
+	h8 -= c8 << 26
+
+	let c9 = h9 + (1 << 24) >> 25
+	h0 += c9 * 19
+	h9 -= c9 << 25
+
+	let c0b = h0 + (1 << 25) >> 26
+	h1 += c0b
+	h0 -= c0b << 26
+
+	Fe{
+		l0: h0
+		l1: h1
+		l2: h2
+		l3: h3
+		l4: h4
+		l5: h5
+		l6: h6
+		l7: h7
+		l8: h8
+		l9: h9
+	}
+}
+
+fun FeAdd(a: Fe, b: Fe) -> Fe {
+	Fe{
+		l0: a.l0 + b.l0
+		l1: a.l1 + b.l1
+		l2: a.l2 + b.l2
+		l3: a.l3 + b.l3
+		l4: a.l4 + b.l4
+		l5: a.l5 + b.l5
+		l6: a.l6 + b.l6
+		l7: a.l7 + b.l7
+		l8: a.l8 + b.l8
+		l9: a.l9 + b.l9
+	}
+}
+
+fun FeSub(a: Fe, b: Fe) -> Fe {
+	Fe{
+		l0: a.l0 - b.l0
+		l1: a.l1 - b.l1
+		l2: a.l2 - b.l2
+		l3: a.l3 - b.l3
+		l4: a.l4 - b.l4
+		l5: a.l5 - b.l5
+		l6: a.l6 - b.l6
+		l7: a.l7 - b.l7
+		l8: a.l8 - b.l8
+		l9: a.l9 - b.l9
+	}
+}
+
+fun FeNeg(a: Fe) -> Fe {
+	Fe{
+		l0: -a.l0
+		l1: -a.l1
+		l2: -a.l2
+		l3: -a.l3
+		l4: -a.l4
+		l5: -a.l5
+		l6: -a.l6
+		l7: -a.l7
+		l8: -a.l8
+		l9: -a.l9
+	}
+}
+
+fun FeMul(f: Fe, g: Fe) -> Fe {
+	let f0 = f.l0
+	let f1 = f.l1
+	let f2 = f.l2
+	let f3 = f.l3
+	let f4 = f.l4
+	let f5 = f.l5
+	let f6 = f.l6
+	let f7 = f.l7
+	let f8 = f.l8
+	let f9 = f.l9
+
+	let g0 = g.l0
+	let g1 = g.l1
+	let g2 = g.l2
+	let g3 = g.l3
+	let g4 = g.l4
+	let g5 = g.l5
+	let g6 = g.l6
+	let g7 = g.l7
+	let g8 = g.l8
+	let g9 = g.l9
+
+	let f1_2 = 2 * f1
+	let f3_2 = 2 * f3
+	let f5_2 = 2 * f5
+	let f7_2 = 2 * f7
+	let f9_2 = 2 * f9
+
+	let g1_19 = 19 * g1
+	let g2_19 = 19 * g2
+	let g3_19 = 19 * g3
+	let g4_19 = 19 * g4
+	let g5_19 = 19 * g5
+	let g6_19 = 19 * g6
+	let g7_19 = 19 * g7
+	let g8_19 = 19 * g8
+	let g9_19 = 19 * g9
+
+	let h0 = f0 * g0 + f1_2 * g9_19 + f2 * g8_19 + f3_2 * g7_19 + f4 * g6_19 + f5_2 * g5_19 + f6 * g4_19 + f7_2 * g3_19 + f8 * g2_19 + f9_2 * g1_19
+	let h1 = f0 * g1 + f1 * g0 + f2 * g9_19 + f3 * g8_19 + f4 * g7_19 + f5 * g6_19 + f6 * g5_19 + f7 * g4_19 + f8 * g3_19 + f9 * g2_19
+	let h2 = f0 * g2 + f1_2 * g1 + f2 * g0 + f3_2 * g9_19 + f4 * g8_19 + f5_2 * g7_19 + f6 * g6_19 + f7_2 * g5_19 + f8 * g4_19 + f9_2 * g3_19
+	let h3 = f0 * g3 + f1 * g2 + f2 * g1 + f3 * g0 + f4 * g9_19 + f5 * g8_19 + f6 * g7_19 + f7 * g6_19 + f8 * g5_19 + f9 * g4_19
+	let h4 = f0 * g4 + f1_2 * g3 + f2 * g2 + f3_2 * g1 + f4 * g0 + f5_2 * g9_19 + f6 * g8_19 + f7_2 * g7_19 + f8 * g6_19 + f9_2 * g5_19
+	let h5 = f0 * g5 + f1 * g4 + f2 * g3 + f3 * g2 + f4 * g1 + f5 * g0 + f6 * g9_19 + f7 * g8_19 + f8 * g7_19 + f9 * g6_19
+	let h6 = f0 * g6 + f1_2 * g5 + f2 * g4 + f3_2 * g3 + f4 * g2 + f5_2 * g1 + f6 * g0 + f7_2 * g9_19 + f8 * g8_19 + f9_2 * g7_19
+	let h7 = f0 * g7 + f1 * g6 + f2 * g5 + f3 * g4 + f4 * g3 + f5 * g2 + f6 * g1 + f7 * g0 + f8 * g9_19 + f9 * g8_19
+	let h8 = f0 * g8 + f1_2 * g7 + f2 * g6 + f3_2 * g5 + f4 * g4 + f5_2 * g3 + f6 * g2 + f7_2 * g1 + f8 * g0 + f9_2 * g9_19
+	let h9 = f0 * g9 + f1 * g8 + f2 * g7 + f3 * g6 + f4 * g5 + f5 * g4 + f6 * g3 + f7 * g2 + f8 * g1 + f9 * g0
+
+	FeCarry(Fe{
+		l0: h0
+		l1: h1
+		l2: h2
+		l3: h3
+		l4: h4
+		l5: h5
+		l6: h6
+		l7: h7
+		l8: h8
+		l9: h9
+	})
+}
+
+fun FeSq(f: Fe) -> Fe {
+	FeMul(f, f)
+}
+
+fun FeSqN(f: Fe, n: I64) -> Fe {
+	var r = f
+	var i: I64 = 0
+	for i < n {
+		r = FeSq(r)
+		i += 1
+	}
+	r
+}
+
+fun FeMulA24(f: Fe) -> Fe {
+	// Multiply by a24 = (486662 - 2) / 4 = 121665 (RFC 7748 §5)
+	FeCarry(Fe{
+		l0: f.l0 * 121665
+		l1: f.l1 * 121665
+		l2: f.l2 * 121665
+		l3: f.l3 * 121665
+		l4: f.l4 * 121665
+		l5: f.l5 * 121665
+		l6: f.l6 * 121665
+		l7: f.l7 * 121665
+		l8: f.l8 * 121665
+		l9: f.l9 * 121665
+	})
+}
+
+/// Decodes 32 little-endian bytes into a field element, masking bit 255 per RFC 7748 §5.
+fun FeFromBytes(s: List[U8]) -> Fe {
+	let m26: I64 = 0x3ffffff
+	let m25: I64 = 0x1ffffff
+	let h0 = ReadLeU32(s, 0) as I64 & m26
+	let h1 = ReadLeU32(s, 3) as I64 >> 2 & m25
+	let h2 = ReadLeU32(s, 6) as I64 >> 3 & m26
+	let h3 = ReadLeU32(s, 9) as I64 >> 5 & m25
+	let h4 = ReadLeU32(s, 12) as I64 >> 6 & m26
+	let h5 = ReadLeU32(s, 16) as I64 & m25
+	let h6 = ReadLeU32(s, 19) as I64 >> 1 & m26
+	let h7 = ReadLeU32(s, 22) as I64 >> 3 & m25
+	let h8 = ReadLeU32(s, 25) as I64 >> 4 & m26
+	let h9 = ReadLeU32(s, 28) as I64 >> 6 & m25
+	FeCarry(Fe{
+		l0: h0
+		l1: h1
+		l2: h2
+		l3: h3
+		l4: h4
+		l5: h5
+		l6: h6
+		l7: h7
+		l8: h8
+		l9: h9
+	})
+}
+
+/// Canonically encodes a field element in `[0, 2^255 - 19)` as 32 little-endian bytes.
+fun FeToBytes(f: Fe) -> List[U8] {
+	let c = FeCarry(f)
+	var h0 = c.l0
+	var h1 = c.l1
+	var h2 = c.l2
+	var h3 = c.l3
+	var h4 = c.l4
+	var h5 = c.l5
+	var h6 = c.l6
+	var h7 = c.l7
+	var h8 = c.l8
+	var h9 = c.l9
+
+	var q = 19 * h9 + (1 << 24) >> 25
+	q = h0 + q >> 26
+	q = h1 + q >> 25
+	q = h2 + q >> 26
+	q = h3 + q >> 25
+	q = h4 + q >> 26
+	q = h5 + q >> 25
+	q = h6 + q >> 26
+	q = h7 + q >> 25
+	q = h8 + q >> 26
+	q = h9 + q >> 25
+
+	h0 += 19 * q
+	var carry = h0 >> 26
+	h1 += carry
+	h0 -= carry << 26
+	carry = h1 >> 25
+	h2 += carry
+	h1 -= carry << 25
+	carry = h2 >> 26
+	h3 += carry
+	h2 -= carry << 26
+	carry = h3 >> 25
+	h4 += carry
+	h3 -= carry << 25
+	carry = h4 >> 26
+	h5 += carry
+	h4 -= carry << 26
+	carry = h5 >> 25
+	h6 += carry
+	h5 -= carry << 25
+	carry = h6 >> 26
+	h7 += carry
+	h6 -= carry << 26
+	carry = h7 >> 25
+	h8 += carry
+	h7 -= carry << 25
+	carry = h8 >> 26
+	h9 += carry
+	h8 -= carry << 26
+	carry = h9 >> 25
+	h9 -= carry << 25
+
+	let u0 = h0 as U64
+	let u1 = h1 as U64
+	let u2 = h2 as U64
+	let u3 = h3 as U64
+	let u4 = h4 as U64
+	let u5 = h5 as U64
+	let u6 = h6 as U64
+	let u7 = h7 as U64
+	let u8 = h8 as U64
+	let u9 = h9 as U64
+
+	let w0 = u0 | u1 << 26 | u2 << 51
+	let w1 = u2 >> 13 | u3 << 13 | u4 << 38
+	let w2 = u5 | u6 << 25 | u7 << 51
+	let w3 = u7 >> 13 | u8 << 12 | u9 << 38
+
+	let out: List[U8] = []
+	PushLeU64(out, w0)
+	PushLeU64(out, w1)
+	PushLeU64(out, w2)
+	PushLeU64(out, w3)
+	out
+}
+
+/// Computes `z^(2^252 - 3) mod p`.
+fun FePow22523(z: Fe) -> Fe {
+	let z2 = FeSq(z)
+	let z8 = FeSqN(z2, 2)
+	let z9 = FeMul(z8, z)
+	let z11 = FeMul(z9, z2)
+	let z22 = FeSq(z11)
+	let z31 = FeMul(z22, z9) // 2^5 - 1
+
+	let t10 = FeMul(FeSqN(z31, 5), z31) // 2^10 - 1
+	let t20 = FeMul(FeSqN(t10, 10), t10) // 2^20 - 1
+	let t40 = FeMul(FeSqN(t20, 20), t20) // 2^40 - 1
+	let t50 = FeMul(FeSqN(t40, 10), t10) // 2^50 - 1
+	let t100 = FeMul(FeSqN(t50, 50), t50) // 2^100 - 1
+	let t200 = FeMul(FeSqN(t100, 100), t100) // 2^200 - 1
+	let t250 = FeMul(FeSqN(t200, 50), t50) // 2^250 - 1
+	FeMul(FeSqN(t250, 2), z) // 2^252 - 3
+}
+
+/// Computes `z^(p - 2) = z^(2^255 - 21) mod p` (returns 0 if `z == 0`).
+fun FeInvert(z: Fe) -> Fe {
+	let t = FeSqN(FePow22523(z), 3) // z^(2^255 - 24)
+	let z3 = FeMul(FeSq(z), z)
+	FeMul(t, z3)
+}
+
+fun FeIsZero(f: Fe) -> Bool {
+	let bs = FeToBytes(f)
+	var acc: U8 = 0 as U8
+	for b in bs {
+		acc = acc | b
+	}
+	acc == 0 as U8
+}
+
+fun FeIsNegative(f: Fe) -> U8 {
+	FeToBytes(f)[0] & 1 as U8
+}
+
+fun FeEqual(a: Fe, b: Fe) -> Bool {
+	ConstantTimeEqual(FeToBytes(a), FeToBytes(b))
+}
+
+struct FePair {
+	a: Fe
+	b: Fe
+}
+
+/// Branchless constant-time conditional swap of two field elements.
+fun FeCSwap(a: Fe, b: Fe, swap: I64) -> FePair {
+	let mask = 0 - (swap & 1)
+	let t0 = mask & (a.l0 ^ b.l0)
+	let t1 = mask & (a.l1 ^ b.l1)
+	let t2 = mask & (a.l2 ^ b.l2)
+	let t3 = mask & (a.l3 ^ b.l3)
+	let t4 = mask & (a.l4 ^ b.l4)
+	let t5 = mask & (a.l5 ^ b.l5)
+	let t6 = mask & (a.l6 ^ b.l6)
+	let t7 = mask & (a.l7 ^ b.l7)
+	let t8 = mask & (a.l8 ^ b.l8)
+	let t9 = mask & (a.l9 ^ b.l9)
+	FePair{
+		a: Fe{
+		l0: a.l0 ^ t0
+		l1: a.l1 ^ t1
+		l2: a.l2 ^ t2
+		l3: a.l3 ^ t3
+		l4: a.l4 ^ t4
+		l5: a.l5 ^ t5
+		l6: a.l6 ^ t6
+		l7: a.l7 ^ t7
+		l8: a.l8 ^ t8
+		l9: a.l9 ^ t9
+	}
+		b: Fe{
+		l0: b.l0 ^ t0
+		l1: b.l1 ^ t1
+		l2: b.l2 ^ t2
+		l3: b.l3 ^ t3
+		l4: b.l4 ^ t4
+		l5: b.l5 ^ t5
+		l6: b.l6 ^ t6
+		l7: b.l7 ^ t7
+		l8: b.l8 ^ t8
+		l9: b.l9 ^ t9
+	}
+	}
+}
+
+/// Branchless constant-time conditional select: returns `b` when `choice == 1`, `a` when `choice == 0`.
+fun FeCSelect(a: Fe, b: Fe, choice: I64) -> Fe {
+	let mask = 0 - (choice & 1)
+	Fe{
+		l0: a.l0 ^ mask & (a.l0 ^ b.l0)
+		l1: a.l1 ^ mask & (a.l1 ^ b.l1)
+		l2: a.l2 ^ mask & (a.l2 ^ b.l2)
+		l3: a.l3 ^ mask & (a.l3 ^ b.l3)
+		l4: a.l4 ^ mask & (a.l4 ^ b.l4)
+		l5: a.l5 ^ mask & (a.l5 ^ b.l5)
+		l6: a.l6 ^ mask & (a.l6 ^ b.l6)
+		l7: a.l7 ^ mask & (a.l7 ^ b.l7)
+		l8: a.l8 ^ mask & (a.l8 ^ b.l8)
+		l9: a.l9 ^ mask & (a.l9 ^ b.l9)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// X25519 (RFC 7748)
+// ---------------------------------------------------------------------------
+
+/// Constant-time check returning `true` iff every byte in `bytes` is zero.
+pub fun X25519IsAllZero(bytes: List[U8]) -> Bool {
+	var acc: U8 = 0 as U8
+	for b in bytes {
+		acc = acc | b
+	}
+	acc == 0 as U8
+}
+
+/// Computes the RFC 7748 X25519 scalar multiplication `X25519(scalar, uCoord)` using a constant-time Montgomery ladder.
+///
+/// For key agreement, prefer `X25519SharedSecret` (or check `!X25519IsAllZero(out)`) to reject low-order points.
+pub fun X25519(scalar: List[U8], uCoord: List[U8]) -> List[U8] ! String {
+	if scalar.Len() != 32 { return .Err("x25519: scalar must be 32 bytes") }
+	if uCoord.Len() != 32 { return .Err("x25519: u-coordinate must be 32 bytes") }
+
+	// Clamp scalar per RFC 7748 §5
+	let k: List[U8] = []
+	for b in scalar {
+		k.Push(b)
+	}
+	k.Set(0, k[0] & 248 as U8)
+	k.Set(31, k[31] & 127 as U8 | 64 as U8)
+
+	let x1 = FeFromBytes(uCoord)
+	var x2 = FeOne()
+	var z2 = FeZero()
+	var x3 = x1
+	var z3 = FeOne()
+	var swap: I64 = 0
+
+	var t: I64 = 254
+	for t >= 0 {
+		let kt = (k[t / 8] >> (t % 8) as U8 & 1 as U8) as I64
+		swap = swap ^ kt
+		let px = FeCSwap(x2, x3, swap)
+		x2 = px.a
+		x3 = px.b
+		let pz = FeCSwap(z2, z3, swap)
+		z2 = pz.a
+		z3 = pz.b
+		swap = kt
+
+		let a = FeAdd(x2, z2)
+		let aa = FeSq(a)
+		let b = FeSub(x2, z2)
+		let bb = FeSq(b)
+		let e = FeSub(aa, bb)
+		let c = FeAdd(x3, z3)
+		let d = FeSub(x3, z3)
+		let da = FeMul(d, a)
+		let cb = FeMul(c, b)
+		x3 = FeSq(FeAdd(da, cb))
+		z3 = FeMul(x1, FeSq(FeSub(da, cb)))
+		x2 = FeMul(aa, bb)
+		z2 = FeMul(e, FeAdd(aa, FeMulA24(e)))
+
+		t -= 1
+	}
+
+	let pxEnd = FeCSwap(x2, x3, swap)
+	x2 = pxEnd.a
+	let pzEnd = FeCSwap(z2, z3, swap)
+	z2 = pzEnd.a
+
+	let out = FeMul(x2, FeInvert(z2))
+	.Ok(FeToBytes(out))
+}
+
+/// Computes the X25519 public key corresponding to a 32-byte private `scalar` (`X25519(scalar, 9)`).
+pub fun X25519Base(scalar: List[U8]) -> List[U8] ! String {
+	let base = ZeroBytes(32)
+	base.Set(0, 9 as U8)
+	X25519(scalar, base)
+}
+
+/// Computes an X25519 ECDH shared secret and rejects low-order peer points that produce an all-zero output (RFC 7748 §6.1).
+pub fun X25519SharedSecret(scalar: List[U8], peerPublic: List[U8]) -> List[U8] ! String {
+	let shared = try X25519(scalar, peerPublic)
+	if X25519IsAllZero(shared) {
+		return .Err("x25519: low-order point produced all-zero shared secret")
+	}
+	.Ok(shared)
+}
+
+/// An X25519 key pair consisting of a 32-byte private key and 32-byte public key.
+pub struct X25519KeyPair {
+	pub privateKey: List[U8]
+	pub publicKey: List[U8]
+}
+
+def X25519KeyPair {
+	/// Computes the ECDH shared secret with `peerPublic`, rejecting all-zero low-order outputs.
+	pub fun SharedSecret(self, peerPublic: List[U8]) -> List[U8] ! String {
+		X25519SharedSecret(self.privateKey, peerPublic)
+	}
+}
+
+/// Generates a fresh X25519 key pair using the OS CSPRNG (`std.rand.RandomBytes`).
+pub fun X25519GenerateKey() -> X25519KeyPair ! String {
+	let priv = match rand.RandomBytes(32) {
+		.Ok(bs) => bs
+		.Err(_) => return .Err("x25519: OS CSPRNG failed")
+	}
+	let pubKey = try X25519Base(priv)
+	.Ok(X25519KeyPair{ privateKey: priv; publicKey: pubKey })
+}
+
+// ---------------------------------------------------------------------------
+// Ed25519 (RFC 8032)
+// ---------------------------------------------------------------------------
+
+fun Ed25519ConstD() -> Fe {
+	Fe{
+		l0: 56195235
+		l1: 13857412
+		l2: 51736253
+		l3: 6949390
+		l4: 114729
+		l5: 24766616
+		l6: 60832955
+		l7: 30306712
+		l8: 48412415
+		l9: 21499315
+	}
+}
+
+fun Ed25519ConstD2() -> Fe {
+	Fe{
+		l0: 45281625
+		l1: 27714825
+		l2: 36363642
+		l3: 13898781
+		l4: 229458
+		l5: 15978800
+		l6: 54557047
+		l7: 27058993
+		l8: 29715967
+		l9: 9444199
+	}
+}
+
+fun Ed25519ConstSqrtM1() -> Fe {
+	Fe{
+		l0: 34513072
+		l1: 25610706
+		l2: 9377949
+		l3: 3500415
+		l4: 12389472
+		l5: 33281959
+		l6: 41962654
+		l7: 31548777
+		l8: 326685
+		l9: 11406482
+	}
+}
+
+struct GeExtended {
+	x: Fe
+	y: Fe
+	z: Fe
+	t: Fe
+}
+
+fun GeIdentity() -> GeExtended {
+	GeExtended{
+		x: FeZero()
+		y: FeOne()
+		z: FeOne()
+		t: FeZero()
+	}
+}
+
+fun GeBasePoint() -> GeExtended {
+	GeExtended{
+		x: Fe{
+		l0: 52811034
+		l1: 25909283
+		l2: 16144682
+		l3: 17082669
+		l4: 27570973
+		l5: 30858332
+		l6: 40966398
+		l7: 8378388
+		l8: 20764389
+		l9: 8758491
+	}
+		y: Fe{
+		l0: 40265304
+		l1: 26843545
+		l2: 13421772
+		l3: 20132659
+		l4: 26843545
+		l5: 6710886
+		l6: 53687091
+		l7: 13421772
+		l8: 40265318
+		l9: 26843545
+	}
+		z: FeOne()
+		t: Fe{
+		l0: 28827043
+		l1: 27438313
+		l2: 39759291
+		l3: 244362
+		l4: 8635006
+		l5: 11264893
+		l6: 19351346
+		l7: 13413597
+		l8: 16611511
+		l9: 27139452
+	}
+	}
+}
+
+/// Complete unified twisted Edwards point addition (RFC 8032 §5.1.4).
+fun GeAdd(p: GeExtended, q: GeExtended) -> GeExtended {
+	let a = FeMul(FeSub(p.y, p.x), FeSub(q.y, q.x))
+	let b = FeMul(FeAdd(p.y, p.x), FeAdd(q.y, q.x))
+	let c = FeMul(FeMul(p.t, Ed25519ConstD2()), q.t)
+	let zz = FeMul(p.z, q.z)
+	let d = FeAdd(zz, zz)
+	let e = FeSub(b, a)
+	let f = FeSub(d, c)
+	let g = FeAdd(d, c)
+	let h = FeAdd(b, a)
+	GeExtended{
+		x: FeMul(e, f)
+		y: FeMul(g, h)
+		z: FeMul(f, g)
+		t: FeMul(e, h)
+	}
+}
+
+/// Twisted Edwards point doubling in extended coordinates (RFC 8032 §5.1.4).
+fun GeDouble(p: GeExtended) -> GeExtended {
+	let a = FeSq(p.x)
+	let b = FeSq(p.y)
+	let z2 = FeSq(p.z)
+	let c = FeAdd(z2, z2)
+	let h = FeAdd(a, b)
+	let e = FeSub(h, FeSq(FeAdd(p.x, p.y)))
+	let g = FeSub(a, b)
+	let f = FeAdd(c, g)
+	GeExtended{
+		x: FeMul(e, f)
+		y: FeMul(g, h)
+		z: FeMul(f, g)
+		t: FeMul(e, h)
+	}
+}
+
+fun GeCSelect(a: GeExtended, b: GeExtended, choice: I64) -> GeExtended {
+	GeExtended{
+		x: FeCSelect(a.x, b.x, choice)
+		y: FeCSelect(a.y, b.y, choice)
+		z: FeCSelect(a.z, b.z, choice)
+		t: FeCSelect(a.t, b.t, choice)
+	}
+}
+
+/// Constant-time scalar multiplication `[scalar]point` for a 32-byte little-endian scalar.
+fun GeScalarMult(scalar: List[U8], point: GeExtended) -> GeExtended {
+	var acc = GeIdentity()
+	var bit: I64 = 255
+	for bit >= 0 {
+		acc = GeDouble(acc)
+		let added = GeAdd(acc, point)
+		let b = (scalar[bit / 8] >> (bit % 8) as U8 & 1 as U8) as I64
+		acc = GeCSelect(acc, added, b)
+		bit -= 1
+	}
+	acc
+}
+
+fun GeEqual(p: GeExtended, q: GeExtended) -> Bool {
+	FeEqual(FeMul(p.x, q.z), FeMul(q.x, p.z)) && FeEqual(FeMul(p.y, q.z), FeMul(q.y, p.z))
+}
+
+fun GeToBytes(p: GeExtended) -> List[U8] {
+	let recip = FeInvert(p.z)
+	let x = FeMul(p.x, recip)
+	let y = FeMul(p.y, recip)
+	let s = FeToBytes(y)
+	let sign = FeIsNegative(x)
+	s.Set(31, s[31] ^ sign << 7)
+	s
+}
+
+/// Returns `true` iff 32-byte little-endian `yBytes` (with bit 255 already cleared) satisfies `y < 2^255 - 19`.
+fun IsCanonicalFieldBytes(yBytes: List[U8]) -> Bool {
+	// p = 2^255 - 19 = 0x7fff...ffed in big-endian
+	if yBytes[31] != 0x7f as U8 { return yBytes[31] < 0x7f as U8 }
+	var i: I64 = 30
+	for i >= 1 {
+		if yBytes[i] != 0xff as U8 { return true }
+		i -= 1
+	}
+	yBytes[0] < 0xed as U8
+}
+
+/// Strictly decodes a 32-byte compressed Ed25519 point (rejects non-canonical `y >= p` and non-canonical `-0`).
+fun GeFromBytes(s: List[U8]) -> GeExtended ! String {
+	if s.Len() != 32 { return .Err("ed25519: point encoding must be 32 bytes") }
+	let signBit = s[31] >> 7 & 1 as U8
+	let yBytes: List[U8] = []
+	for b in s {
+		yBytes.Push(b)
+	}
+	yBytes.Set(31, yBytes[31] & 0x7f as U8)
+	if !IsCanonicalFieldBytes(yBytes) {
+		return .Err("ed25519: non-canonical y coordinate")
+	}
+
+	let y = FeFromBytes(yBytes)
+	let y2 = FeSq(y)
+	let u = FeSub(y2, FeOne())
+	let v = FeAdd(FeMul(Ed25519ConstD(), y2), FeOne())
+	let v3 = FeMul(FeSq(v), v)
+	let v7 = FeMul(FeSq(v3), v)
+	var x = FeMul(FeMul(u, v3), FePow22523(FeMul(u, v7)))
+
+	let vx2 = FeMul(v, FeSq(x))
+	if !FeEqual(vx2, u) {
+		if FeEqual(vx2, FeNeg(u)) {
+			x = FeMul(x, Ed25519ConstSqrtM1())
+		} else {
+			return .Err("ed25519: point is not on curve")
+		}
+	}
+
+	if FeIsZero(x) && signBit == 1 as U8 {
+		return .Err("ed25519: non-canonical zero x with sign bit set")
+	}
+	if FeIsNegative(x) != signBit {
+		x = FeNeg(x)
+	}
+	.Ok(GeExtended{
+		x: x
+		y: y
+		z: FeOne()
+		t: FeMul(x, y)
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Scalar arithmetic modulo L = 2^252 + 27742317777372353535851937790883648493
+// ---------------------------------------------------------------------------
+
+fun Ed25519OrderWords() -> List[U64] {
+	[0x5cf5d3ed as U64, 0x5812631a as U64, 0xa2f79cd6 as U64, 0x14def9de as U64, 0 as U64, 0 as U64, 0 as U64, 0x10000000 as U64, 0 as U64]
+}
+
+/// Returns `true` iff 32-byte little-endian `s` satisfies `s < L` (strict canonical RFC 8032 check).
+fun ScIsCanonical(s: List[U8]) -> Bool {
+	if s.Len() != 32 { return false }
+	let lWords = Ed25519OrderWords()
+	var i: I64 = 7
+	for i >= 0 {
+		let w = ReadLeU32(s, i * 4) as U64
+		if w != lWords[i] { return w < lWords[i] }
+		i -= 1
+	}
+	false
+}
+
+/// Constant-time reduction of a little-endian multi-limb integer (32-bit limbs) modulo `L`.
+fun ScReduceWords(words: List[U64], totalBits: I64) -> List[U8] {
+	let lWords = Ed25519OrderWords()
+	let rem: List[U64] = [0 as U64, 0 as U64, 0 as U64, 0 as U64, 0 as U64, 0 as U64, 0 as U64, 0 as U64, 0 as U64]
+	let mask32: U64 = 0xFFFFFFFF as U64
+
+	var bit = totalBits - 1
+	for bit >= 0 {
+		let inBit = words[bit / 32] >> (bit % 32) as U64 & 1 as U64
+		// rem = (rem << 1) | inBit
+		var carry = inBit
+		var i: I64 = 0
+		for i < 9 {
+			let next = rem[i] << 1 | carry
+			carry = next >> 32
+			rem.Set(i, next & mask32)
+			i += 1
+		}
+
+		// diff = rem - L (with borrow)
+		let diff: List[U64] = []
+		var borrow: U64 = 0 as U64
+		i = 0
+		for i < 9 {
+			let sub = lWords[i] + borrow
+			if rem[i] < sub {
+				diff.Push(rem[i] + (1 as U64 << 32) - sub)
+				borrow = 1 as U64
+			} else {
+				diff.Push(rem[i] - sub)
+				borrow = 0 as U64
+			}
+			i += 1
+		}
+
+		// Constant-time select: if borrow == 0 (rem >= L), replace rem with diff
+		let mask = 0 as U64 - (1 as U64 - borrow)
+		let invMask = mask ^ 0xFFFFFFFFFFFFFFFF as U64
+		i = 0
+		for i < 9 {
+			rem.Set(i, rem[i] & invMask | diff[i] & mask)
+			i += 1
+		}
+
+		bit -= 1
+	}
+
+	let out: List[U8] = []
+	var j: I64 = 0
+	for j < 8 {
+		PushLeU32(out, (rem[j] & mask32) as U32)
+		j += 1
+	}
+	out
+}
+
+/// Reduces a 64-byte little-endian integer (e.g. SHA-512 output) modulo `L` into 32 canonical bytes.
+fun ScReduce64(h: List[U8]) -> List[U8] {
+	let words: List[U64] = []
+	var i: I64 = 0
+	for i < 16 {
+		words.Push(ReadLeU32(h, i * 4) as U64)
+		i += 1
+	}
+	ScReduceWords(words, 512)
+}
+
+/// Computes `(a * b + c) mod L` for 32-byte little-endian scalars `a`, `b`, `c`.
+fun ScMulAdd(a: List[U8], b: List[U8], c: List[U8]) -> List[U8] {
+	let aw: List[U64] = []
+	let bw: List[U64] = []
+	let cw: List[U64] = []
+	var i: I64 = 0
+	for i < 8 {
+		aw.Push(ReadLeU32(a, i * 4) as U64)
+		bw.Push(ReadLeU32(b, i * 4) as U64)
+		cw.Push(ReadLeU32(c, i * 4) as U64)
+		i += 1
+	}
+
+	let prod: List[U64] = []
+	i = 0
+	for i < 17 {
+		prod.Push(0 as U64)
+		i += 1
+	}
+	let mask32: U64 = 0xFFFFFFFF as U64
+
+	i = 0
+	for i < 8 {
+		var carry: U64 = 0 as U64
+		var j: I64 = 0
+		for j < 8 {
+			let sum = prod[i + j] + aw[i] * bw[j] + carry
+			prod.Set(i + j, sum & mask32)
+			carry = sum >> 32
+			j += 1
+		}
+		prod.Set(i + 8, prod[i + 8] + carry)
+		i += 1
+	}
+
+	// Add c into prod
+	var carry: U64 = 0 as U64
+	i = 0
+	for i < 17 {
+		let cv = if i < 8 { cw[i] } else { 0 as U64 }
+		let sum = prod[i] + cv + carry
+		prod.Set(i, sum & mask32)
+		carry = sum >> 32
+		i += 1
+	}
+
+	ScReduceWords(prod, 513)
+}
+
+fun ClampEd25519Scalar(digestPrefix: List[U8]) -> List[U8] {
+	let s = SliceBytes(digestPrefix, 0, 32)
+	s.Set(0, s[0] & 248 as U8)
+	s.Set(31, s[31] & 127 as U8 | 64 as U8)
+	s
+}
+
+/// An RFC 8032 Ed25519 key pair containing the 32-byte `seed`, 32-byte `publicKey`, and 64-byte `privateKey` (`seed || publicKey`).
+pub struct Ed25519KeyPair {
+	pub seed: List[U8]
+	pub publicKey: List[U8]
+	pub privateKey: List[U8]
+}
+
+def Ed25519KeyPair {
+	/// Signs `message` deterministically under RFC 8032 Ed25519, returning a 64-byte signature.
+	pub fun Sign(self, message: List[U8]) -> List[U8] ! String {
+		Ed25519Sign(self.seed, message)
+	}
+}
+
+/// Derives an RFC 8032 Ed25519 key pair deterministically from a 32-byte `seed`.
+pub fun Ed25519KeyPairFromSeed(seed: List[U8]) -> Ed25519KeyPair ! String {
+	if seed.Len() != 32 { return .Err("ed25519: seed must be 32 bytes") }
+	let h = Sha512(seed)
+	let a = ClampEd25519Scalar(h)
+	let pubPoint = GeScalarMult(a, GeBasePoint())
+	let pubBytes = GeToBytes(pubPoint)
+	let seedCopy = SliceBytes(seed, 0, 32)
+	let privKey = ConcatBytes(seedCopy, pubBytes)
+	.Ok(Ed25519KeyPair{ seed: seedCopy; publicKey: pubBytes; privateKey: privKey })
+}
+
+/// Generates a fresh Ed25519 key pair using the OS CSPRNG (`std.rand.RandomBytes`).
+pub fun Ed25519GenerateKey() -> Ed25519KeyPair ! String {
+	let seed = match rand.RandomBytes(32) {
+		.Ok(bs) => bs
+		.Err(_) => return .Err("ed25519: OS CSPRNG failed")
+	}
+	Ed25519KeyPairFromSeed(seed)
+}
+
+/// Signs `message` using RFC 8032 Ed25519.
+/// Accepts either a 32-byte seed or a 64-byte expanded private key (`seed || publicKey`).
+pub fun Ed25519Sign(seedOrPrivateKey: List[U8], message: List[U8]) -> List[U8] ! String {
+	let keyLen = seedOrPrivateKey.Len()
+	if keyLen != 32 && keyLen != 64 {
+		return .Err("ed25519: signing key must be a 32-byte seed or 64-byte private key")
+	}
+	let seed = SliceBytes(seedOrPrivateKey, 0, 32)
+	let h = Sha512(seed)
+	let a = ClampEd25519Scalar(h)
+	let prefix = SliceBytes(h, 32, 64)
+	let pubBytes = if keyLen == 64 { SliceBytes(seedOrPrivateKey, 32, 64) } else { GeToBytes(GeScalarMult(a, GeBasePoint())) }
+
+	// r = SHA-512(prefix || message) mod L
+	var rHasher = Sha512Hasher.New()
+	rHasher.Write(prefix)
+	rHasher.Write(message)
+	let r = ScReduce64(rHasher.Finalize())
+
+	// R = [r]B
+	let rBytes = GeToBytes(GeScalarMult(r, GeBasePoint()))
+
+	// k = SHA-512(R || A || message) mod L
+	var kHasher = Sha512Hasher.New()
+	kHasher.Write(rBytes)
+	kHasher.Write(pubBytes)
+	kHasher.Write(message)
+	let k = ScReduce64(kHasher.Finalize())
+
+	// S = (r + k * a) mod L
+	let sBytes = ScMulAdd(k, a, r)
+	.Ok(ConcatBytes(rBytes, sBytes))
+}
+
+/// Verifies an RFC 8032 Ed25519 `signature` (64 bytes) for `message` under `publicKey` (32 bytes).
+///
+/// Enforces strict canonical encoding of both `publicKey` and `R`, strict `S < L` to prevent
+/// signature malleability, and exact group equation `[S]B == R + [k]A`.
+pub fun Ed25519Verify(publicKey: List[U8], message: List[U8], signature: List[U8]) -> Bool {
+	if publicKey.Len() != 32 || signature.Len() != 64 { return false }
+
+	let rBytes = SliceBytes(signature, 0, 32)
+	let sBytes = SliceBytes(signature, 32, 64)
+	if !ScIsCanonical(sBytes) { return false }
+
+	let pubPoint = match GeFromBytes(publicKey) {
+
+		.Ok(pt) => pt
+		.Err(_) => return false
+	}
+
+	let rPoint = match GeFromBytes(rBytes) {
+
+		.Ok(pt) => pt
+		.Err(_) => return false
+	}
+
+	var kHasher = Sha512Hasher.New()
+	kHasher.Write(rBytes)
+	kHasher.Write(publicKey)
+	kHasher.Write(message)
+	let k = ScReduce64(kHasher.Finalize())
+
+	let lhs = GeScalarMult(sBytes, GeBasePoint())
+	let rhs = GeAdd(rPoint, GeScalarMult(k, pubPoint))
+	GeEqual(lhs, rhs)
+}

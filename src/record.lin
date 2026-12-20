@@ -1,0 +1,218 @@
+//! RFC 8446 §5 TLS 1.3 Record Layer framing, AEAD protection, and §6 Alert definitions.
+
+/// TLS record content types (RFC 8446 §5.1).
+pub const CONTENT_CHANGE_CIPHER_SPEC: U8 = 20 as U8
+pub const CONTENT_ALERT: U8 = 21 as U8
+pub const CONTENT_HANDSHAKE: U8 = 22 as U8
+pub const CONTENT_APPLICATION_DATA: U8 = 23 as U8
+
+/// Maximum TLS 1.3 plaintext fragment length (16 KiB, RFC 8446 §5.1).
+pub const MAX_TLS_PLAINTEXT_LEN: I64 = 16384
+/// Maximum TLS 1.3 ciphertext length (`16384 + 256`, RFC 8446 §5.2).
+pub const MAX_TLS_CIPHERTEXT_LEN: I64 = 16640
+
+/// TLS alert levels (RFC 8446 §6).
+pub const ALERT_WARNING: U8 = 1 as U8
+pub const ALERT_FATAL: U8 = 2 as U8
+
+/// Standard TLS 1.3 alert descriptions (RFC 8446 §6.2).
+pub const ALERT_CLOSE_NOTIFY: U8 = 0 as U8
+pub const ALERT_UNEXPECTED_MESSAGE: U8 = 10 as U8
+pub const ALERT_BAD_RECORD_MAC: U8 = 20 as U8
+pub const ALERT_RECORD_OVERFLOW: U8 = 22 as U8
+pub const ALERT_HANDSHAKE_FAILURE: U8 = 40 as U8
+pub const ALERT_BAD_CERTIFICATE: U8 = 42 as U8
+pub const ALERT_CERTIFICATE_EXPIRED: U8 = 45 as U8
+pub const ALERT_UNKNOWN_CA: U8 = 48 as U8
+pub const ALERT_DECODE_ERROR: U8 = 50 as U8
+pub const ALERT_DECRYPT_ERROR: U8 = 51 as U8
+pub const ALERT_PROTOCOL_VERSION: U8 = 70 as U8
+pub const ALERT_INTERNAL_ERROR: U8 = 80 as U8
+pub const ALERT_MISSING_EXTENSION: U8 = 109 as U8
+pub const ALERT_UNRECOGNIZED_NAME: U8 = 112 as U8
+pub const ALERT_NO_APPLICATION_PROTOCOL: U8 = 120 as U8
+
+/// Returns a human-readable name for a TLS alert description code.
+pub fun AlertDescriptionName(code: U8) -> String {
+	let c = code as I64
+	if c == 0 { return "close_notify" }
+	if c == 10 { return "unexpected_message" }
+	if c == 20 { return "bad_record_mac" }
+	if c == 22 { return "record_overflow" }
+	if c == 40 { return "handshake_failure" }
+	if c == 42 { return "bad_certificate" }
+	if c == 43 { return "unsupported_certificate" }
+	if c == 45 { return "certificate_expired" }
+	if c == 48 { return "unknown_ca" }
+	if c == 50 { return "decode_error" }
+	if c == 51 { return "decrypt_error" }
+	if c == 70 { return "protocol_version" }
+	if c == 71 { return "insufficient_security" }
+	if c == 80 { return "internal_error" }
+	if c == 109 { return "missing_extension" }
+	if c == 110 { return "unsupported_extension" }
+	if c == 112 { return "unrecognized_name" }
+	if c == 116 { return "certificate_required" }
+	if c == 120 { return "no_application_protocol" }
+	"alert(" + I64ToString(c) + ")"
+}
+
+/// A parsed raw TLS wire record (`5-byte header + payload`).
+pub struct RawTlsRecord {
+	pub contentType: U8
+	pub legacyVersion: I64
+	pub header: List[U8]
+	pub payload: List[U8]
+}
+
+/// A decrypted TLS 1.3 inner record with its true inner content type and unpadded payload.
+pub struct DecryptedRecord {
+	pub contentType: U8
+	pub payload: List[U8]
+}
+
+/// Encodes an unencrypted TLSPlaintext record (`5-byte header + payload`).
+pub fun EncodePlaintextRecord(contentType: U8, legacyVersion: I64, payload: List[U8]) -> List[U8] {
+	let out: List[U8] = [contentType]
+	PushBeU16(out, legacyVersion)
+	PushBeU16(out, payload.Len())
+	AppendBytes(out, payload)
+	out
+}
+
+/// Stateful per-direction TLS 1.3 AEAD record protector (caches expanded cipher state and 64-bit sequence counter).
+/// Sequence counter is stored in a shared 1-element list so `defer { stream.Close() }` sees live sequence numbers.
+pub struct RecordCipher {
+	suite: CipherSuite
+	aesCipher: ?AesGcmCipher
+	chachaKey: List[U8]
+	iv: List[U8]
+	seqBox: List[U64]
+}
+
+def RecordCipher {
+	/// Initializes a `RecordCipher` for `suite` from a traffic secret (`c hs traffic`, `s hs traffic`, `c ap traffic`, `s ap traffic`).
+	pub fun FromTrafficSecret(suite: CipherSuite, trafficSecret: List[U8]) -> RecordCipher ! String {
+		let keys = try DeriveTrafficKeys(suite, trafficSecret)
+		RecordCipher.FromTrafficKeys(suite, keys)
+	}
+
+	/// Initializes a `RecordCipher` directly from derived `TrafficKeys`.
+
+	pub fun FromTrafficKeys(suite: CipherSuite, keys: TrafficKeys) -> RecordCipher ! String {
+		if keys.iv.Len() != 12 { return .Err("tls: record: IV must be 12 bytes") }
+		let seqBox: List[U64] = [0 as U64]
+		match suite {
+			.TlsAes128GcmSha256 => {
+				let aes = try AesGcmCipher.New(keys.key)
+				let empty: List[U8] = []
+				.Ok(RecordCipher{
+					suite: suite
+					aesCipher: .Some(aes)
+					chachaKey: empty
+					iv: CloneBytes(keys.iv)
+					seqBox: seqBox
+				})
+			}
+			.TlsAes256GcmSha384 => {
+				let aes = try AesGcmCipher.New(keys.key)
+				let empty: List[U8] = []
+				.Ok(RecordCipher{
+					suite: suite
+					aesCipher: .Some(aes)
+					chachaKey: empty
+					iv: CloneBytes(keys.iv)
+					seqBox: seqBox
+				})
+			}
+			.TlsChacha20Poly1305Sha256 => {
+				if keys.key.Len() != 32 {
+					return .Err("tls: record: ChaCha20 key must be 32 bytes")
+				}
+				.Ok(RecordCipher{
+					suite: suite
+					aesCipher: .None
+					chachaKey: CloneBytes(keys.key)
+					iv: CloneBytes(keys.iv)
+					seqBox: seqBox
+				})
+			}
+		}
+	}
+
+	/// Returns the current 64-bit sequence number (number of records processed under this key).
+
+	pub fun SequenceNumber(self) -> U64 {
+		self.seqBox[0]
+	}
+
+	/// Encrypts `plaintext` with inner content type `innerType` into a complete `TLSCiphertext` record
+	/// (5-byte header `[0x17, 0x03, 0x03, lenHi, lenLo]` + `ciphertext || tag`) and increments `seq`.
+
+	pub fun EncryptRecord(var self, innerType: U8, plaintext: List[U8]) -> List[U8] ! String {
+		if plaintext.Len() > MAX_TLS_PLAINTEXT_LEN {
+			return .Err("tls: record: plaintext exceeds 16384 bytes")
+		}
+		let seq = self.seqBox[0]
+		if seq == 0xFFFFFFFFFFFFFFFF as U64 {
+			return .Err("tls: record: sequence number overflow")
+		}
+		// TLSInnerPlaintext = content || ContentType
+		let inner = CloneBytes(plaintext)
+		inner.Push(innerType)
+
+		let ctLen = inner.Len() + 16
+		let aad: List[U8] = [CONTENT_APPLICATION_DATA, 0x03 as U8, 0x03 as U8]
+		PushBeU16(aad, ctLen)
+
+		let nonce = ComputeRecordNonce(self.iv, seq)
+		let ct = match self.suite {
+			.TlsChacha20Poly1305Sha256 => try ChaCha20Poly1305Seal(self.chachaKey, nonce, inner, aad)
+			_ => match self.aesCipher {
+				.Some(c) => try c.Seal(nonce, inner, aad)
+				.None => return .Err("tls: record: uninitialized AES cipher")
+			}
+		}
+		self.seqBox.Set(0, seq + 1 as U64)
+		.Ok(ConcatBytes(aad, ct))
+	}
+
+	/// Decrypts and authenticates a `TLSCiphertext` record using its 5-byte `recordHeader` as AAD,
+	/// increments `seq`, strips RFC 8446 §5.4 trailing zero padding, and returns the inner content type & payload.
+
+	pub fun DecryptRecord(var self, recordHeader: List[U8], ciphertext: List[U8]) -> DecryptedRecord ! String {
+		if recordHeader.Len() != 5 { return .Err("tls: record: invalid 5-byte header") }
+		if ciphertext.Len() > MAX_TLS_CIPHERTEXT_LEN {
+			return .Err("tls: record: record_overflow")
+		}
+		if ciphertext.Len() < 17 { return .Err("tls: record: ciphertext too short") }
+		let seq = self.seqBox[0]
+		if seq == 0xFFFFFFFFFFFFFFFF as U64 {
+			return .Err("tls: record: sequence number overflow")
+		}
+
+		let nonce = ComputeRecordNonce(self.iv, seq)
+		let inner = match self.suite {
+			.TlsChacha20Poly1305Sha256 => try ChaCha20Poly1305Open(self.chachaKey, nonce, ciphertext, recordHeader)
+			_ => match self.aesCipher {
+				.Some(c) => try c.Open(nonce, ciphertext, recordHeader)
+				.None => return .Err("tls: record: uninitialized AES cipher")
+			}
+		}
+		self.seqBox.Set(0, seq + 1 as U64)
+
+		// RFC 8446 §5.4: strip trailing zero bytes; final non-zero byte is inner ContentType
+		var end = inner.Len() - 1
+		for end >= 0 && inner[end] == 0 as U8 {
+			end -= 1
+		}
+		if end < 0 {
+			return .Err("tls: record: unexpected_message (missing inner content type)")
+		}
+		let contentType = inner[end]
+		if end > MAX_TLS_PLAINTEXT_LEN {
+			return .Err("tls: record: inner plaintext exceeds 16384 bytes")
+		}
+		.Ok(DecryptedRecord{ contentType: contentType; payload: SliceBytes(inner, 0, end) })
+	}
+}

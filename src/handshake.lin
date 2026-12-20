@@ -1,0 +1,747 @@
+//! Target-independent RFC 8446 TLS 1.3 handshake wire codecs, message parsers,
+//! configuration types, HelloRetryRequest detection, and CertificateVerify signing/verification.
+
+import std.rand
+
+/// TLS 1.3 handshake message type codes (RFC 8446 §4).
+pub const HS_CLIENT_HELLO: U8 = 1 as U8
+pub const HS_SERVER_HELLO: U8 = 2 as U8
+pub const HS_NEW_SESSION_TICKET: U8 = 4 as U8
+pub const HS_ENCRYPTED_EXTENSIONS: U8 = 8 as U8
+pub const HS_CERTIFICATE: U8 = 11 as U8
+pub const HS_CERTIFICATE_VERIFY: U8 = 15 as U8
+pub const HS_FINISHED: U8 = 20 as U8
+pub const HS_KEY_UPDATE: U8 = 24 as U8
+
+/// TLS 1.3 extension type codes (RFC 8446 §4.2).
+pub const EXT_SERVER_NAME: I64 = 0x0000
+pub const EXT_SUPPORTED_GROUPS: I64 = 0x000a
+pub const EXT_SIGNATURE_ALGORITHMS: I64 = 0x000d
+pub const EXT_ALPN: I64 = 0x0010
+pub const EXT_SUPPORTED_VERSIONS: I64 = 0x002b
+pub const EXT_COOKIE: I64 = 0x002c
+pub const EXT_KEY_SHARE: I64 = 0x0033
+
+/// Returns the 32-byte RFC 8446 §4.1.3 HelloRetryRequest sentinel random.
+pub fun HelloRetryRequestRandom() -> List[U8] {
+	HexToBytes("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c").Ok() ?? []
+}
+
+/// Configuration for a TLS 1.3 client connection.
+pub struct TlsClientConfig {
+	pub serverName: String
+	pub alpnProtocols: List[String]
+	pub rootCas: List[X509Cert]
+	pub insecureSkipVerify: Bool
+	pub enablePostQuantum: Bool
+	pub cipherSuites: List[CipherSuite]
+	pub readTimeoutMs: I64
+	pub writeTimeoutMs: I64
+}
+
+def TlsClientConfig {
+	/// Creates a secure default TLS 1.3 client configuration (verification enabled, PQ hybrid enabled).
+	pub fun Default() -> TlsClientConfig {
+		let alpn: List[String] = []
+		let roots: List[X509Cert] = []
+		let suites: List[CipherSuite] = [.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256]
+		TlsClientConfig{
+			serverName: ""
+			alpnProtocols: alpn
+			rootCas: roots
+			insecureSkipVerify: false
+			enablePostQuantum: true
+			cipherSuites: suites
+			readTimeoutMs: 30000
+			writeTimeoutMs: 30000
+		}
+	}
+
+	/// Appends PEM-encoded root CA certificates to `self.rootCas`.
+
+	pub fun AddRootCaPem(var self, pem: String) -> Unit ! String {
+		let certs = try ParseX509PemBundle(pem)
+		for c in certs {
+			self.rootCas.Push(c)
+		}
+		.Ok(.())
+	}
+}
+
+/// Configuration for a TLS 1.3 server.
+pub struct TlsServerConfig {
+	pub certChainDer: List[List[U8]]
+	pub ed25519Seed: List[U8]
+	pub alpnProtocols: List[String]
+	pub cipherSuites: List[CipherSuite]
+	pub enablePostQuantum: Bool
+	pub readTimeoutMs: I64
+	pub writeTimeoutMs: I64
+}
+
+def TlsServerConfig {
+	/// Builds a `TlsServerConfig` from PEM-encoded certificate chain and PKCS#8 Ed25519 private key.
+	pub fun FromEd25519Pem(certPem: String, keyPem: String) -> TlsServerConfig ! String {
+		let certs = try ParseX509PemBundle(certPem)
+		let seed = try ParseEd25519PrivateKeyPem(keyPem)
+		let chainDer: List[List[U8]] = []
+		for c in certs {
+			chainDer.Push(c.rawDer)
+		}
+		let alpn: List[String] = []
+		let suites: List[CipherSuite] = [.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256]
+		.Ok(TlsServerConfig{
+			certChainDer: chainDer
+			ed25519Seed: seed
+			alpnProtocols: alpn
+			cipherSuites: suites
+			enablePostQuantum: true
+			readTimeoutMs: 30000
+			writeTimeoutMs: 30000
+		})
+	}
+
+	/// Generates an ephemeral Ed25519 key pair and self-signed X.509 v3 certificate for local testing/dev.
+
+	pub fun SelfSignedEd25519(cn: String, sanDns: List[String], sanIps: List[String]) -> TlsServerConfig ! String {
+		let kp = try Ed25519GenerateKey()
+		let certDer = try BuildSelfSignedEd25519CertDer(kp, cn, sanDns, sanIps)
+		let chainDer: List[List[U8]] = [certDer]
+		let alpn: List[String] = []
+		let suites: List[CipherSuite] = [.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256]
+		.Ok(TlsServerConfig{
+			certChainDer: chainDer
+			ed25519Seed: kp.seed
+			alpnProtocols: alpn
+			cipherSuites: suites
+			enablePostQuantum: true
+			readTimeoutMs: 30000
+			writeTimeoutMs: 30000
+		})
+	}
+}
+
+/// A framed TLS 1.3 handshake message (`msgType` + `body` + `raw` including the 4-byte header).
+pub struct HandshakeMessage {
+	pub msgType: U8
+	pub body: List[U8]
+	pub raw: List[U8]
+}
+
+/// Wraps a handshake message body with its 4-byte RFC 8446 header (`type (1B) || length (3B)`).
+pub fun EncodeHandshakeMessage(msgType: U8, body: List[U8]) -> List[U8] {
+	let out: List[U8] = [msgType]
+	PushBeU24(out, body.Len())
+	AppendBytes(out, body)
+	out
+}
+
+/// Extension entry in a TLS 1.3 handshake message.
+pub struct TlsExtension {
+	pub extType: I64
+	pub data: List[U8]
+}
+
+fun PushExtension(out: List[U8], extType: I64, data: List[U8]) {
+	PushBeU16(out, extType)
+	PushBeU16(out, data.Len())
+	AppendBytes(out, data)
+}
+
+fun ParseExtensions(buf: List[U8], start: I64, end: I64) -> List[TlsExtension] ! String {
+	let exts: List[TlsExtension] = []
+	var pos = start
+	for pos < end {
+		if pos + 4 > end { return .Err("tls: truncated extension header") }
+		let extType = ReadBeU16(buf, pos)
+		let extLen = ReadBeU16(buf, pos + 2)
+		pos += 4
+		if pos + extLen > end { return .Err("tls: truncated extension payload") }
+		exts.Push(TlsExtension{ extType: extType; data: SliceBytes(buf, pos, pos + extLen) })
+		pos += extLen
+	}
+	.Ok(exts)
+}
+
+/// A single key_share entry (`group`, `keyExchange` wire bytes).
+pub struct KeyShareEntry {
+	pub group: I64
+	pub keyExchange: List[U8]
+}
+
+/// Client ephemeral key shares generated for a handshake attempt.
+pub struct ClientKeyShares {
+	pub x25519Priv: List[U8]
+	pub x25519Pub: List[U8]
+	pub pqKeyPair: ?X25519MlKem768KeyPair
+	pub entries: List[KeyShareEntry]
+}
+
+/// Generates ephemeral key shares for the client (`X25519MLKEM768` + `X25519`, or `X25519` only).
+pub fun GenerateClientKeyShares(enablePostQuantum: Bool) -> ClientKeyShares ! String {
+	let xKp = try X25519GenerateKey()
+	let entries: List[KeyShareEntry] = []
+	var pqKp: ?X25519MlKem768KeyPair = .None
+	if enablePostQuantum {
+		let pq = try X25519MlKem768GenerateKeyPair()
+		entries.Push(KeyShareEntry{ group: NamedGroup.X25519MlKem768.Code(); keyExchange: pq.clientShare })
+		pqKp = .Some(pq)
+	}
+	entries.Push(KeyShareEntry{ group: NamedGroup.X25519.Code(); keyExchange: xKp.publicKey })
+	.Ok(ClientKeyShares{
+		x25519Priv: xKp.privateKey
+		x25519Pub: xKp.publicKey
+		pqKeyPair: pqKp
+		entries: entries
+	})
+}
+
+/// Encodes an RFC 8446 §4.1.2 `ClientHello` handshake message (including its 4-byte handshake header).
+pub fun BuildClientHello(clientRandom: List[U8], sessionId: List[U8], cipherSuites: List[CipherSuite], sniHost: String, alpnProtocols: List[String], supportedGroups: List[NamedGroup], keyShares: List[KeyShareEntry], cookie: List[U8]) -> List[U8] {
+	let body: List[U8] = []
+	// legacy_version = 0x0303 (TLS 1.2)
+	PushBeU16(body, 0x0303)
+	// random (32 bytes)
+	AppendBytes(body, clientRandom)
+	// legacy_session_id (0..32 bytes)
+	body.Push(sessionId.Len() as U8)
+	AppendBytes(body, sessionId)
+
+	// cipher_suites
+	PushBeU16(body, cipherSuites.Len() * 2)
+	for cs in cipherSuites {
+		PushBeU16(body, cs.Code())
+	}
+
+	// legacy_compression_methods = [0x00]
+	body.Push(1 as U8)
+	body.Push(0 as U8)
+
+	// Extensions
+	let exts: List[U8] = []
+
+	// 1. server_name (SNI) - RFC 6066: only for DNS hostnames, not IP literals
+	if sniHost.Len() > 0 && !IsIpv4Literal(sniHost) {
+		let nameBytes = StringToBytes(sniHost)
+		let entry: List[U8] = [0 as U8]
+		PushBeU16(entry, nameBytes.Len())
+		AppendBytes(entry, nameBytes)
+		let sniData: List[U8] = []
+		PushBeU16(sniData, entry.Len())
+		AppendBytes(sniData, entry)
+		PushExtension(exts, EXT_SERVER_NAME, sniData)
+	}
+
+	// 2. supported_versions = [0x0304 (TLS 1.3)]
+	let svData: List[U8] = [2 as U8, 0x03 as U8, 0x04 as U8]
+	PushExtension(exts, EXT_SUPPORTED_VERSIONS, svData)
+
+	// 3. supported_groups
+	let sgData: List[U8] = []
+	PushBeU16(sgData, supportedGroups.Len() * 2)
+	for g in supportedGroups {
+		PushBeU16(sgData, g.Code())
+	}
+	PushExtension(exts, EXT_SUPPORTED_GROUPS, sgData)
+
+	// 4. signature_algorithms
+	let sigAlgs: List[I64] = [SIG_ED25519, SIG_ECDSA_SECP256R1_SHA256, SIG_RSA_PSS_RSAE_SHA256, SIG_RSA_PSS_RSAE_SHA384, SIG_RSA_PSS_RSAE_SHA512, SIG_RSA_PSS_PSS_SHA256, SIG_RSA_PSS_PSS_SHA384, SIG_RSA_PSS_PSS_SHA512]
+	let saData: List[U8] = []
+	PushBeU16(saData, sigAlgs.Len() * 2)
+	for sa in sigAlgs {
+		PushBeU16(saData, sa)
+	}
+	PushExtension(exts, EXT_SIGNATURE_ALGORITHMS, saData)
+
+	// 5. ALPN (if configured)
+	if alpnProtocols.Len() > 0 {
+		let alpnList: List[U8] = []
+		for proto in alpnProtocols {
+			let pb = StringToBytes(proto)
+			if pb.Len() > 0 && pb.Len() <= 255 {
+				alpnList.Push(pb.Len() as U8)
+				AppendBytes(alpnList, pb)
+			}
+		}
+		if alpnList.Len() > 0 {
+			let alpnData: List[U8] = []
+			PushBeU16(alpnData, alpnList.Len())
+			AppendBytes(alpnData, alpnList)
+			PushExtension(exts, EXT_ALPN, alpnData)
+		}
+	}
+
+	// 6. cookie (echoed from HelloRetryRequest if present)
+	if cookie.Len() > 0 {
+		let cookieData: List[U8] = []
+		PushBeU16(cookieData, cookie.Len())
+		AppendBytes(cookieData, cookie)
+		PushExtension(exts, EXT_COOKIE, cookieData)
+	}
+
+	// 7. key_share
+	let ksEntries: List[U8] = []
+	for ks in keyShares {
+		PushBeU16(ksEntries, ks.group)
+		PushBeU16(ksEntries, ks.keyExchange.Len())
+		AppendBytes(ksEntries, ks.keyExchange)
+	}
+	let ksData: List[U8] = []
+	PushBeU16(ksData, ksEntries.Len())
+	AppendBytes(ksData, ksEntries)
+	PushExtension(exts, EXT_KEY_SHARE, ksData)
+
+	PushBeU16(body, exts.Len())
+	AppendBytes(body, exts)
+	EncodeHandshakeMessage(HS_CLIENT_HELLO, body)
+}
+
+/// Parsed `ClientHello` message (used by `TlsServer`).
+pub struct ParsedClientHello {
+	pub random: List[U8]
+	pub sessionId: List[U8]
+	pub cipherSuites: List[I64]
+	pub sniHost: String
+	pub alpnProtocols: List[String]
+	pub supportsTls13: Bool
+	pub supportedGroups: List[I64]
+	pub signatureAlgorithms: List[I64]
+	pub keyShares: List[KeyShareEntry]
+}
+
+/// Parses a `ClientHello` handshake body (excluding the 4-byte handshake header).
+pub fun ParseClientHello(body: List[U8]) -> ParsedClientHello ! String {
+	if body.Len() < 38 { return .Err("tls: ClientHello too short") }
+	var pos: I64 = 2 // skip legacy_version
+	let random = SliceBytes(body, pos, pos + 32)
+	pos += 32
+
+	let sidLen = body[pos] as I64
+	pos += 1
+	if pos + sidLen > body.Len() {
+		return .Err("tls: ClientHello truncated session_id")
+	}
+	let sessionId = SliceBytes(body, pos, pos + sidLen)
+	pos += sidLen
+
+	if pos + 2 > body.Len() {
+		return .Err("tls: ClientHello truncated cipher_suites")
+	}
+	let csLen = ReadBeU16(body, pos)
+	pos += 2
+	if csLen % 2 != 0 || pos + csLen > body.Len() {
+		return .Err("tls: ClientHello invalid cipher_suites length")
+	}
+	let cipherSuites: List[I64] = []
+	var i: I64 = 0
+	for i < csLen {
+		cipherSuites.Push(ReadBeU16(body, pos + i))
+		i += 2
+	}
+	pos += csLen
+
+	if pos + 1 > body.Len() {
+		return .Err("tls: ClientHello truncated compression_methods")
+	}
+	let compLen = body[pos] as I64
+	pos += 1 + compLen
+	if pos > body.Len() {
+		return .Err("tls: ClientHello invalid compression_methods")
+	}
+
+	var sniHost = ""
+	let alpnProtocols: List[String] = []
+	var supportsTls13 = false
+	let supportedGroups: List[I64] = []
+	let signatureAlgorithms: List[I64] = []
+	let keyShares: List[KeyShareEntry] = []
+
+	if pos + 2 <= body.Len() {
+		let extTotal = ReadBeU16(body, pos)
+		pos += 2
+		if pos + extTotal > body.Len() {
+			return .Err("tls: ClientHello truncated extensions")
+		}
+		let exts = try ParseExtensions(body, pos, pos + extTotal)
+		for ext in exts {
+			let d = ext.data
+			if ext.extType == EXT_SERVER_NAME && d.Len() >= 5 {
+				let listLen = ReadBeU16(d, 0)
+				if 2 + listLen <= d.Len() && d[2] == 0 as U8 {
+					let nameLen = ReadBeU16(d, 3)
+					if 5 + nameLen <= d.Len() {
+						sniHost = BytesToString(SliceBytes(d, 5, 5 + nameLen))
+					}
+				}
+			} else if ext.extType == EXT_SUPPORTED_VERSIONS && d.Len() >= 3 {
+				let vLen = d[0] as I64
+				var vp: I64 = 1
+				for vp + 1 < 1 + vLen && vp + 1 < d.Len() {
+					if ReadBeU16(d, vp) == 0x0304 {
+						supportsTls13 = true
+					}
+					vp += 2
+				}
+			} else if ext.extType == EXT_SUPPORTED_GROUPS && d.Len() >= 2 {
+				let gLen = ReadBeU16(d, 0)
+				var gp: I64 = 2
+				for gp + 1 < 2 + gLen && gp + 1 < d.Len() {
+					supportedGroups.Push(ReadBeU16(d, gp))
+					gp += 2
+				}
+			} else if ext.extType == EXT_SIGNATURE_ALGORITHMS && d.Len() >= 2 {
+				let sLen = ReadBeU16(d, 0)
+				var sp: I64 = 2
+				for sp + 1 < 2 + sLen && sp + 1 < d.Len() {
+					signatureAlgorithms.Push(ReadBeU16(d, sp))
+					sp += 2
+				}
+			} else if ext.extType == EXT_ALPN && d.Len() >= 2 {
+				let aLen = ReadBeU16(d, 0)
+				var ap: I64 = 2
+				let aEnd = if 2 + aLen <= d.Len() { 2 + aLen } else { d.Len() }
+				for ap < aEnd {
+					let pLen = d[ap] as I64
+					ap += 1
+					if ap + pLen > aEnd { break }
+					alpnProtocols.Push(BytesToString(SliceBytes(d, ap, ap + pLen)))
+					ap += pLen
+				}
+			} else if ext.extType == EXT_KEY_SHARE && d.Len() >= 2 {
+				let kLen = ReadBeU16(d, 0)
+				var kp: I64 = 2
+				let kEnd = if 2 + kLen <= d.Len() { 2 + kLen } else { d.Len() }
+				for kp + 4 <= kEnd {
+					let grp = ReadBeU16(d, kp)
+					let keLen = ReadBeU16(d, kp + 2)
+					kp += 4
+					if kp + keLen > kEnd { break }
+					keyShares.Push(KeyShareEntry{ group: grp; keyExchange: SliceBytes(d, kp, kp + keLen) })
+					kp += keLen
+				}
+			}
+		}
+	}
+
+	.Ok(ParsedClientHello{
+		random: random
+		sessionId: sessionId
+		cipherSuites: cipherSuites
+		sniHost: sniHost
+		alpnProtocols: alpnProtocols
+		supportsTls13: supportsTls13
+		supportedGroups: supportedGroups
+		signatureAlgorithms: signatureAlgorithms
+		keyShares: keyShares
+	})
+}
+
+/// Parsed `ServerHello` (or `HelloRetryRequest` when `isHelloRetryRequest == true`).
+pub struct ParsedServerHello {
+	pub random: List[U8]
+	pub sessionIdEcho: List[U8]
+	pub cipherSuite: CipherSuite
+	pub isHelloRetryRequest: Bool
+	pub selectedVersion: I64
+	pub selectedGroup: I64
+	pub serverKeyExchange: List[U8]
+	pub cookie: List[U8]
+}
+
+/// Parses a `ServerHello` (or `HelloRetryRequest`) handshake body.
+pub fun ParseServerHello(body: List[U8]) -> ParsedServerHello ! String {
+	if body.Len() < 38 { return .Err("tls: ServerHello too short") }
+	var pos: I64 = 2 // legacy_version
+	let random = SliceBytes(body, pos, pos + 32)
+	pos += 32
+
+	let sidLen = body[pos] as I64
+	pos += 1
+	if pos + sidLen + 3 > body.Len() { return .Err("tls: ServerHello truncated") }
+	let sessionIdEcho = SliceBytes(body, pos, pos + sidLen)
+	pos += sidLen
+
+	let csCode = ReadBeU16(body, pos)
+	pos += 2
+	let suite = match CipherSuite.FromCode(csCode) {
+		.Some(s) => s
+		.None => return .Err("tls: ServerHello selected unsupported cipher suite")
+	}
+
+	// legacy_compression_method must be 0
+	if body[pos] != 0 as U8 {
+		return .Err("tls: ServerHello non-zero compression method")
+	}
+	pos += 1
+
+	let isHrr = ConstantTimeEqual(random, HelloRetryRequestRandom())
+	var selectedVersion: I64 = 0
+	var selectedGroup: I64 = 0
+	var serverKeyExchange: List[U8] = []
+	var cookie: List[U8] = []
+
+	if pos + 2 <= body.Len() {
+		let extLen = ReadBeU16(body, pos)
+		pos += 2
+		if pos + extLen > body.Len() {
+			return .Err("tls: ServerHello truncated extensions")
+		}
+		let exts = try ParseExtensions(body, pos, pos + extLen)
+		for ext in exts {
+			let d = ext.data
+			if ext.extType == EXT_SUPPORTED_VERSIONS && d.Len() == 2 {
+				selectedVersion = ReadBeU16(d, 0)
+			} else if ext.extType == EXT_KEY_SHARE {
+				if isHrr {
+					if d.Len() == 2 {
+						selectedGroup = ReadBeU16(d, 0)
+					}
+				} else {
+					if d.Len() >= 4 {
+						selectedGroup = ReadBeU16(d, 0)
+						let keLen = ReadBeU16(d, 2)
+						if 4 + keLen == d.Len() {
+							serverKeyExchange = SliceBytes(d, 4, 4 + keLen)
+						}
+					}
+				}
+			} else if ext.extType == EXT_COOKIE && d.Len() >= 2 {
+				let cLen = ReadBeU16(d, 0)
+				if 2 + cLen == d.Len() {
+					cookie = SliceBytes(d, 2, 2 + cLen)
+				}
+			}
+		}
+	}
+
+	if selectedVersion != 0x0304 {
+		return .Err("tls: peer did not negotiate TLS 1.3 (0x0304)")
+	}
+	.Ok(ParsedServerHello{
+		random: random
+		sessionIdEcho: sessionIdEcho
+		cipherSuite: suite
+		isHelloRetryRequest: isHrr
+		selectedVersion: selectedVersion
+		selectedGroup: selectedGroup
+		serverKeyExchange: serverKeyExchange
+		cookie: cookie
+	})
+}
+
+/// Builds a TLS 1.3 `ServerHello` handshake message (including 4-byte header).
+pub fun BuildServerHello(serverRandom: List[U8], sessionIdEcho: List[U8], suite: CipherSuite, group: NamedGroup, serverKeyExchange: List[U8]) -> List[U8] {
+	let body: List[U8] = []
+	PushBeU16(body, 0x0303)
+	AppendBytes(body, serverRandom)
+	body.Push(sessionIdEcho.Len() as U8)
+	AppendBytes(body, sessionIdEcho)
+	PushBeU16(body, suite.Code())
+	body.Push(0 as U8) // legacy_compression_method
+
+	let exts: List[U8] = []
+	PushExtension(exts, EXT_SUPPORTED_VERSIONS, [0x03 as U8, 0x04 as U8])
+	let ksData: List[U8] = []
+	PushBeU16(ksData, group.Code())
+	PushBeU16(ksData, serverKeyExchange.Len())
+	AppendBytes(ksData, serverKeyExchange)
+	PushExtension(exts, EXT_KEY_SHARE, ksData)
+
+	PushBeU16(body, exts.Len())
+	AppendBytes(body, exts)
+	EncodeHandshakeMessage(HS_SERVER_HELLO, body)
+}
+
+/// Builds a TLS 1.3 `HelloRetryRequest` handshake message requesting `selectedGroup`.
+pub fun BuildHelloRetryRequest(sessionIdEcho: List[U8], suite: CipherSuite, selectedGroup: NamedGroup) -> List[U8] {
+	let body: List[U8] = []
+	PushBeU16(body, 0x0303)
+	AppendBytes(body, HelloRetryRequestRandom())
+	body.Push(sessionIdEcho.Len() as U8)
+	AppendBytes(body, sessionIdEcho)
+	PushBeU16(body, suite.Code())
+	body.Push(0 as U8)
+
+	let exts: List[U8] = []
+	PushExtension(exts, EXT_SUPPORTED_VERSIONS, [0x03 as U8, 0x04 as U8])
+	let ksData: List[U8] = []
+	PushBeU16(ksData, selectedGroup.Code())
+	PushExtension(exts, EXT_KEY_SHARE, ksData)
+
+	PushBeU16(body, exts.Len())
+	AppendBytes(body, exts)
+	EncodeHandshakeMessage(HS_SERVER_HELLO, body)
+}
+
+/// Builds a TLS 1.3 `EncryptedExtensions` handshake message (with optional negotiated ALPN).
+pub fun BuildEncryptedExtensions(alpn: String) -> List[U8] {
+	let exts: List[U8] = []
+	if alpn.Len() > 0 {
+		let pb = StringToBytes(alpn)
+		let entry: List[U8] = [pb.Len() as U8]
+		AppendBytes(entry, pb)
+		let alpnData: List[U8] = []
+		PushBeU16(alpnData, entry.Len())
+		AppendBytes(alpnData, entry)
+		PushExtension(exts, EXT_ALPN, alpnData)
+	}
+	let body: List[U8] = []
+	PushBeU16(body, exts.Len())
+	AppendBytes(body, exts)
+	EncodeHandshakeMessage(HS_ENCRYPTED_EXTENSIONS, body)
+}
+
+/// Parses an `EncryptedExtensions` body and returns the negotiated ALPN protocol (or `""`).
+pub fun ParseEncryptedExtensions(body: List[U8]) -> String ! String {
+	if body.Len() < 2 { return .Err("tls: EncryptedExtensions too short") }
+	let extLen = ReadBeU16(body, 0)
+	if 2 + extLen != body.Len() {
+		return .Err("tls: EncryptedExtensions invalid length")
+	}
+	let exts = try ParseExtensions(body, 2, 2 + extLen)
+	var alpn = ""
+	for ext in exts {
+		if ext.extType == EXT_ALPN && ext.data.Len() >= 3 {
+			let listLen = ReadBeU16(ext.data, 0)
+			if 2 + listLen == ext.data.Len() {
+				let pLen = ext.data[2] as I64
+				if 3 + pLen <= ext.data.Len() {
+					alpn = BytesToString(SliceBytes(ext.data, 3, 3 + pLen))
+				}
+			}
+		}
+	}
+	.Ok(alpn)
+}
+
+/// Builds a TLS 1.3 `Certificate` handshake message from a list of DER-encoded certificates.
+pub fun BuildCertificateMessage(certChainDer: List[List[U8]]) -> List[U8] {
+	let listBytes: List[U8] = []
+	for der in certChainDer {
+		PushBeU24(listBytes, der.Len())
+		AppendBytes(listBytes, der)
+		// Empty certificate extensions
+		PushBeU16(listBytes, 0)
+	}
+	let body: List[U8] = [0 as U8] // certificate_request_context (empty)
+	PushBeU24(body, listBytes.Len())
+	AppendBytes(body, listBytes)
+	EncodeHandshakeMessage(HS_CERTIFICATE, body)
+}
+
+/// Parses a TLS 1.3 `Certificate` handshake body into a list of parsed `X509Cert`s.
+pub fun ParseCertificateMessage(body: List[U8]) -> List[X509Cert] ! String {
+	if body.Len() < 4 { return .Err("tls: Certificate message too short") }
+	let ctxLen = body[0] as I64
+	var pos = 1 + ctxLen
+	if pos + 3 > body.Len() { return .Err("tls: Certificate message truncated") }
+	let listLen = ReadBeU24(body, pos)
+	pos += 3
+	if pos + listLen != body.Len() {
+		return .Err("tls: Certificate list length mismatch")
+	}
+	let end = pos + listLen
+	let certs: List[X509Cert] = []
+	for pos < end {
+		if pos + 3 > end { return .Err("tls: truncated CertificateEntry") }
+		let certLen = ReadBeU24(body, pos)
+		pos += 3
+		if pos + certLen + 2 > end { return .Err("tls: truncated certificate bytes") }
+		let certDer = SliceBytes(body, pos, pos + certLen)
+		pos += certLen
+		let extLen = ReadBeU16(body, pos)
+		pos += 2
+		if pos + extLen > end { return .Err("tls: truncated certificate extensions") }
+		pos += extLen
+		let parsed = try ParseX509Der(certDer)
+		certs.Push(parsed)
+	}
+	.Ok(certs)
+}
+
+/// Builds the RFC 8446 §4.4.3 `CertificateVerify` signed content:
+/// `64 * 0x20 || contextString || 0x00 || transcriptHash`.
+pub fun BuildCertificateVerifyContent(isServer: Bool, transcriptHash: List[U8]) -> List[U8] {
+	let content: List[U8] = []
+	var i: I64 = 0
+	for i < 64 {
+		content.Push(0x20 as U8)
+		i += 1
+	}
+	let ctx = if isServer { "TLS 1.3, server CertificateVerify" } else { "TLS 1.3, client CertificateVerify" }
+	AppendBytes(content, StringToBytes(ctx))
+	content.Push(0 as U8)
+	AppendBytes(content, transcriptHash)
+	content
+}
+
+/// Builds a TLS 1.3 `CertificateVerify` handshake message signed with Ed25519.
+pub fun BuildCertificateVerifyEd25519(ed25519Seed: List[U8], isServer: Bool, transcriptHash: List[U8]) -> List[U8] ! String {
+	let content = BuildCertificateVerifyContent(isServer, transcriptHash)
+	let sig = try Ed25519Sign(ed25519Seed, content)
+	let body: List[U8] = []
+	PushBeU16(body, SIG_ED25519)
+	PushBeU16(body, sig.Len())
+	AppendBytes(body, sig)
+	.Ok(EncodeHandshakeMessage(HS_CERTIFICATE_VERIFY, body))
+}
+
+/// Verifies a peer's `CertificateVerify` handshake body against `leafCert.publicKey` and `transcriptHash`.
+pub fun VerifyCertificateVerifyMessage(body: List[U8], leafCert: X509Cert, isServer: Bool, transcriptHash: List[U8]) -> Unit ! String {
+	if body.Len() < 4 { return .Err("tls: CertificateVerify too short") }
+	let scheme = ReadBeU16(body, 0)
+	let sigLen = ReadBeU16(body, 2)
+	if 4 + sigLen != body.Len() {
+		return .Err("tls: CertificateVerify signature length mismatch")
+	}
+	let sig = SliceBytes(body, 4, 4 + sigLen)
+	let content = BuildCertificateVerifyContent(isServer, transcriptHash)
+
+	let ok = match leafCert.publicKey {
+
+		.Ed25519(pk) => {
+			if scheme != SIG_ED25519 {
+				false
+			} else {
+				Ed25519Verify(pk, content, sig)
+			}
+		}
+		.EcdsaP256(pk) => {
+			if scheme != SIG_ECDSA_SECP256R1_SHA256 {
+				false
+			} else {
+				EcdsaP256VerifySha256(pk, content, sig)
+			}
+		}
+		.Rsa(rsa) => {
+			if scheme == SIG_RSA_PSS_RSAE_SHA256 || scheme == SIG_RSA_PSS_PSS_SHA256 {
+				RsaPssVerify(rsa, .Sha256, content, sig)
+			} else if scheme == SIG_RSA_PSS_RSAE_SHA384 || scheme == SIG_RSA_PSS_PSS_SHA384 {
+				RsaPssVerify(rsa, .Sha384, content, sig)
+			} else if scheme == SIG_RSA_PSS_RSAE_SHA512 || scheme == SIG_RSA_PSS_PSS_SHA512 {
+				RsaPssVerify(rsa, .Sha512, content, sig)
+			} else {
+				false
+			}
+		}
+		.Unsupported(_) => false
+	}
+
+	if !ok {
+		return .Err("tls: decrypt_error: CertificateVerify signature verification failed")
+	}
+	.Ok(.())
+}
+
+/// Builds a TLS 1.3 `Finished` handshake message.
+pub fun BuildFinishedMessage(verifyData: List[U8]) -> List[U8] {
+	EncodeHandshakeMessage(HS_FINISHED, verifyData)
+}
+
+/// Generates `n` cryptographically secure random bytes via `std.rand.RandomBytes`.
+pub fun TlsRandomBytes(n: I64) -> List[U8] ! String {
+	match rand.RandomBytes(n) {
+		.Ok(bs) => .Ok(bs)
+		.Err(_) => .Err("tls: CSPRNG failure")
+	}
+}

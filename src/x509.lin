@@ -1,0 +1,956 @@
+//! Pure-Lin PEM codec, ASN.1 DER parser/encoder, X.509 v3 certificate parser,
+//! RFC 6125 hostname/wildcard matcher, and certificate chain verifier.
+
+import std.encoding
+
+/// A decoded PEM block (`-----BEGIN <label>----- ... -----END <label>-----`).
+pub struct PemBlock {
+	pub label: String
+	pub der: List[U8]
+}
+
+fun FindSubstrFrom(haystack: String, needle: String, from: I64) -> I64 {
+	if needle.Len() == 0 { return from }
+	if needle.Len() > haystack.Len() { return -1 }
+	var i = if from < 0 { 0 } else { from }
+	let limit = haystack.Len() - needle.Len()
+	for i <= limit {
+		if haystack.Slice(i, i + needle.Len()) == needle { return i }
+		i += 1
+	}
+	-1
+}
+
+/// Decodes all PEM blocks found in `pem`.
+pub fun DecodePemBlocks(pem: String) -> List[PemBlock] ! String {
+	let blocks: List[PemBlock] = []
+	var pos: I64 = 0
+	for pos < pem.Len() {
+		let beginIdx = FindSubstrFrom(pem, "-----BEGIN ", pos)
+		if beginIdx < 0 { break }
+		let labelStart = beginIdx + 11
+		let headerEnd = FindSubstrFrom(pem, "-----", labelStart)
+		if headerEnd < 0 { return .Err("tls: pem: malformed BEGIN header") }
+		let label = pem.Slice(labelStart, headerEnd)
+		let bodyStart = headerEnd + 5
+		let endMarker = "-----END " + label + "-----"
+		let endIdx = FindSubstrFrom(pem, endMarker, bodyStart)
+		if endIdx < 0 { return .Err("tls: pem: missing END footer for " + label) }
+		let b64Body = pem.Slice(bodyStart, endIdx)
+		let rawStr = try encoding.Base64Decode(b64Body)
+		blocks.Push(PemBlock{ label: label; der: StringToBytes(rawStr) })
+		pos = endIdx + endMarker.Len()
+	}
+	.Ok(blocks)
+}
+
+/// Encodes `der` bytes as a standard 64-column PEM block with `label`.
+pub fun EncodePemBlock(label: String, der: List[U8]) -> String {
+	let b64 = encoding.Base64Encode(BytesToString(der))
+	let sb = StringBuilder.New()
+	sb.Append("-----BEGIN ")
+	sb.Append(label)
+	sb.Append("-----\n")
+	var i: I64 = 0
+	for i < b64.Len() {
+		let end = if i + 64 < b64.Len() { i + 64 } else { b64.Len() }
+		sb.Append(b64.Slice(i, end))
+		sb.Append("\n")
+		i = end
+	}
+	sb.Append("-----END ")
+	sb.Append(label)
+	sb.Append("-----\n")
+	sb.Build()
+}
+
+// ============================================================================
+// ASN.1 DER TLV Parser & Encoder
+// ============================================================================
+
+struct DerTlv {
+	tag: U8
+	tlvStart: I64
+	valueStart: I64
+	valueEnd: I64
+	nextPos: I64
+}
+
+fun ReadDerTlv(buf: List[U8], pos: I64, limit: I64) -> DerTlv ! String {
+	if pos < 0 || pos >= limit { return .Err("tls: der: unexpected end of input") }
+	let tag = buf[pos]
+	var p = pos + 1
+	if p >= limit { return .Err("tls: der: missing length byte") }
+	let first = buf[p] as I64
+	p += 1
+	var length: I64 = 0
+	if first < 0x80 {
+		length = first
+	} else {
+		let numBytes = first & 0x7F
+		if numBytes == 0 || numBytes > 4 {
+			return .Err("tls: der: invalid length encoding")
+		}
+		if p + numBytes > limit { return .Err("tls: der: truncated length bytes") }
+		var i: I64 = 0
+		for i < numBytes {
+			length = length << 8 | buf[p + i] as I64
+			i += 1
+		}
+		p += numBytes
+	}
+	if p + length > limit { return .Err("tls: der: value exceeds bounds") }
+	.Ok(DerTlv{
+		tag: tag
+		tlvStart: pos
+		valueStart: p
+		valueEnd: p + length
+		nextPos: p + length
+	})
+}
+
+fun StripLeadingZeroBytes(bytes: List[U8]) -> List[U8] {
+	var start: I64 = 0
+	for start < bytes.Len() - 1 && bytes[start] == 0 as U8 {
+		start += 1
+	}
+	SliceBytes(bytes, start, bytes.Len())
+}
+
+fun DecodeDerOid(buf: List[U8], start: I64, end: I64) -> String ! String {
+	if start >= end { return .Err("tls: der: empty OID") }
+	let first = buf[start] as I64
+	let c0 = if first < 40 {
+		0
+	} else if first < 80 {
+		1
+	} else {
+		2
+	}
+	let c1 = first - c0 * 40
+	let sb = StringBuilder.New()
+	sb.Append(I64ToString(c0))
+	sb.Append(".")
+	sb.Append(I64ToString(c1))
+	var pos = start + 1
+	for pos < end {
+		var val: I64 = 0
+		var more = true
+		for more {
+			if pos >= end { return .Err("tls: der: truncated OID subidentifier") }
+			let b = buf[pos] as I64
+			pos += 1
+			val = val << 7 | b & 0x7F
+			more = b & 0x80 != 0
+		}
+		sb.Append(".")
+		sb.Append(I64ToString(val))
+	}
+	.Ok(sb.Build())
+}
+
+fun DerWrap(tag: U8, content: List[U8]) -> List[U8] {
+	let out: List[U8] = [tag]
+	let n = content.Len()
+	if n < 0x80 {
+		out.Push(n as U8)
+	} else if n < 0x100 {
+		out.Push(0x81 as U8)
+		out.Push(n as U8)
+	} else if n < 0x10000 {
+		out.Push(0x82 as U8)
+		out.Push((n >> 8 & 0xFF) as U8)
+		out.Push((n & 0xFF) as U8)
+	} else {
+		out.Push(0x83 as U8)
+		out.Push((n >> 16 & 0xFF) as U8)
+		out.Push((n >> 8 & 0xFF) as U8)
+		out.Push((n & 0xFF) as U8)
+	}
+	AppendBytes(out, content)
+	out
+}
+
+fun DerEncodeInteger(bytes: List[U8]) -> List[U8] {
+	let trimmed = StripLeadingZeroBytes(bytes)
+	let content: List[U8] = []
+	if trimmed.Len() == 0 {
+		content.Push(0 as U8)
+	} else {
+		if trimmed[0] & 0x80 as U8 != 0 as U8 {
+			content.Push(0 as U8)
+		}
+		AppendBytes(content, trimmed)
+	}
+	DerWrap(0x02 as U8, content)
+}
+
+fun DerEncodeBitString(bytes: List[U8]) -> List[U8] {
+	let content: List[U8] = [0 as U8]
+	AppendBytes(content, bytes)
+	DerWrap(0x03 as U8, content)
+}
+
+// ============================================================================
+// X.509 v3 Certificate Types & Parser
+// ============================================================================
+
+/// Subject public key extracted from an X.509 SubjectPublicKeyInfo.
+pub enum PublicKey {
+	Ed25519(List[U8])
+	EcdsaP256(List[U8])
+	Rsa(RsaPublicKey)
+	Unsupported(String)
+}
+
+/// Parsed X.509 v3 certificate.
+pub struct X509Cert {
+	pub rawDer: List[U8]
+	pub tbsRaw: List[U8]
+	pub version: I64
+	pub serialHex: String
+	pub sigAlgOid: String
+	pub sigAlgRsaPssHash: RsaHashAlg
+	pub signature: List[U8]
+	pub issuerRaw: List[U8]
+	pub issuerCn: String
+	pub subjectRaw: List[U8]
+	pub subjectCn: String
+	pub notBeforeUnix: I64
+	pub notAfterUnix: I64
+	pub publicKey: PublicKey
+	pub sanDns: List[String]
+	pub sanIps: List[String]
+	pub isCa: Bool
+}
+
+fun ParseTwoDigits(s: String, off: I64) -> I64 ! String {
+	if off + 2 > s.Len() { return .Err("tls: x509: truncated time field") }
+	let b0 = s.ByteAt(off)
+	let b1 = s.ByteAt(off + 1)
+	if b0 < b'0' || b0 > b'9' || b1 < b'0' || b1 > b'9' {
+		return .Err("tls: x509: non-digit in time field")
+	}
+	.Ok((b0 - b'0') as I64 * 10 + (b1 - b'0') as I64)
+}
+
+/// Converts a UTC civil date/time to Unix seconds since 1970-01-01T00:00:00Z.
+fun CivilToUnixSeconds(year: I64, month: I64, day: I64, hour: I64, minute: I64, second: I64) -> I64 {
+	let y = if month <= 2 { year - 1 } else { year }
+	let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+	let yoe = y - era * 400
+	let mp = if month > 2 { month - 3 } else { month + 9 }
+	let doy = (153 * mp + 2) / 5 + day - 1
+	let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+	let days = era * 146097 + doe - 719468
+	days * 86400 + hour * 3600 + minute * 60 + second
+}
+
+fun ParseDerTime(buf: List[U8], tlv: DerTlv) -> I64 ! String {
+	let s = BytesToString(SliceBytes(buf, tlv.valueStart, tlv.valueEnd))
+	if tlv.tag == 0x17 as U8 {
+		// UTCTime: YYMMDDHHMMSSZ
+		if s.Len() < 13 || s.ByteAt(12) != b'Z' {
+			return .Err("tls: x509: invalid UTCTime")
+		}
+		let yy = try ParseTwoDigits(s, 0)
+		let year = if yy >= 50 { 1900 + yy } else { 2000 + yy }
+		let month = try ParseTwoDigits(s, 2)
+		let day = try ParseTwoDigits(s, 4)
+		let hour = try ParseTwoDigits(s, 6)
+		let minute = try ParseTwoDigits(s, 8)
+		let second = try ParseTwoDigits(s, 10)
+		return .Ok(CivilToUnixSeconds(year, month, day, hour, minute, second))
+	}
+	if tlv.tag == 0x18 as U8 {
+		// GeneralizedTime: YYYYMMDDHHMMSSZ
+		if s.Len() < 15 || s.ByteAt(14) != b'Z' {
+			return .Err("tls: x509: invalid GeneralizedTime")
+		}
+		let yHi = try ParseTwoDigits(s, 0)
+		let yLo = try ParseTwoDigits(s, 2)
+		let year = yHi * 100 + yLo
+		let month = try ParseTwoDigits(s, 4)
+		let day = try ParseTwoDigits(s, 6)
+		let hour = try ParseTwoDigits(s, 8)
+		let minute = try ParseTwoDigits(s, 10)
+		let second = try ParseTwoDigits(s, 12)
+		return .Ok(CivilToUnixSeconds(year, month, day, hour, minute, second))
+	}
+	.Err("tls: x509: expected UTCTime or GeneralizedTime")
+}
+
+/// Extracts the CommonName (`2.5.4.3`) string from an X.509 Name SEQUENCE.
+fun ExtractCommonName(buf: List[U8], start: I64, end: I64) -> String {
+	var pos = start
+	for pos < end {
+		let rdn = match ReadDerTlv(buf, pos, end) {
+			.Ok(t) => t
+			.Err(_) => return ""
+		}
+		if rdn.tag == 0x31 as U8 {
+			var setPos = rdn.valueStart
+			for setPos < rdn.valueEnd {
+				let atv = match ReadDerTlv(buf, setPos, rdn.valueEnd) {
+					.Ok(t) => t
+					.Err(_) => break
+				}
+				if atv.tag == 0x30 as U8 {
+					if let .Ok(oidTlv) = ReadDerTlv(buf, atv.valueStart, atv.valueEnd) {
+						if oidTlv.tag == 0x06 as U8 {
+							let oid = DecodeDerOid(buf, oidTlv.valueStart, oidTlv.valueEnd).Ok() ?? ""
+							if oid == "2.5.4.3" {
+								if let .Ok(valTlv) = ReadDerTlv(buf, oidTlv.nextPos, atv.valueEnd) {
+									return BytesToString(SliceBytes(buf, valTlv.valueStart, valTlv.valueEnd))
+								}
+							}
+						}
+					}
+				}
+				setPos = atv.nextPos
+			}
+		}
+		pos = rdn.nextPos
+	}
+	""
+}
+
+fun ParsePkcs1RsaPublicKey(buf: List[U8], start: I64, end: I64) -> RsaPublicKey ! String {
+	let seq = try ReadDerTlv(buf, start, end)
+	if seq.tag != 0x30 as U8 {
+		return .Err("tls: x509: expected RSA public key SEQUENCE")
+	}
+	let modTlv = try ReadDerTlv(buf, seq.valueStart, seq.valueEnd)
+	if modTlv.tag != 0x02 as U8 {
+		return .Err("tls: x509: expected RSA modulus INTEGER")
+	}
+	let expTlv = try ReadDerTlv(buf, modTlv.nextPos, seq.valueEnd)
+	if expTlv.tag != 0x02 as U8 {
+		return .Err("tls: x509: expected RSA exponent INTEGER")
+	}
+	let modulus = StripLeadingZeroBytes(SliceBytes(buf, modTlv.valueStart, modTlv.valueEnd))
+	let exponent = StripLeadingZeroBytes(SliceBytes(buf, expTlv.valueStart, expTlv.valueEnd))
+	if modulus.Len() == 0 || exponent.Len() == 0 {
+		return .Err("tls: x509: empty RSA modulus or exponent")
+	}
+	.Ok(RsaPublicKey{ modulus: modulus; exponent: exponent })
+}
+
+fun ParseSpki(buf: List[U8], spki: DerTlv) -> PublicKey ! String {
+	if spki.tag != 0x30 as U8 {
+		return .Err("tls: x509: expected SubjectPublicKeyInfo SEQUENCE")
+	}
+	let algSeq = try ReadDerTlv(buf, spki.valueStart, spki.valueEnd)
+	if algSeq.tag != 0x30 as U8 {
+		return .Err("tls: x509: expected SPKI AlgorithmIdentifier SEQUENCE")
+	}
+	let algOidTlv = try ReadDerTlv(buf, algSeq.valueStart, algSeq.valueEnd)
+	if algOidTlv.tag != 0x06 as U8 {
+		return .Err("tls: x509: expected SPKI algorithm OID")
+	}
+	let algOid = try DecodeDerOid(buf, algOidTlv.valueStart, algOidTlv.valueEnd)
+
+	let bitStr = try ReadDerTlv(buf, algSeq.nextPos, spki.valueEnd)
+	if bitStr.tag != 0x03 as U8 || bitStr.valueEnd - bitStr.valueStart < 2 || buf[bitStr.valueStart] != 0 as U8 {
+		return .Err("tls: x509: invalid SPKI BIT STRING")
+	}
+	let keyStart = bitStr.valueStart + 1
+	let keyEnd = bitStr.valueEnd
+
+	// Ed25519
+	if algOid == "1.3.101.112" {
+		let pk = SliceBytes(buf, keyStart, keyEnd)
+		if pk.Len() != 32 {
+			return .Err("tls: x509: Ed25519 public key must be 32 bytes")
+		}
+		return .Ok(.Ed25519(pk))
+	}
+
+	// RSA
+	if algOid == "1.2.840.113549.1.1.1" {
+		let rsa = try ParsePkcs1RsaPublicKey(buf, keyStart, keyEnd)
+		return .Ok(.Rsa(rsa))
+	}
+
+	// EC publicKey
+	if algOid == "1.2.840.10045.2.1" {
+		if algOidTlv.nextPos < algSeq.valueEnd {
+			let curveTlv = try ReadDerTlv(buf, algOidTlv.nextPos, algSeq.valueEnd)
+			if curveTlv.tag == 0x06 as U8 {
+				let curveOid = try DecodeDerOid(buf, curveTlv.valueStart, curveTlv.valueEnd)
+				if curveOid == "1.2.840.10045.3.1.7" {
+					let pk = SliceBytes(buf, keyStart, keyEnd)
+					return .Ok(.EcdsaP256(pk))
+				}
+				return .Ok(.Unsupported("ec-curve:" + curveOid))
+			}
+		}
+		return .Ok(.Unsupported("ec-unknown"))
+	}
+
+	.Ok(.Unsupported(algOid))
+}
+
+fun FormatIpv4Bytes(buf: List[U8], off: I64) -> String {
+	I64ToString(buf[off] as I64) + "." + I64ToString(buf[off + 1] as I64) + "." + I64ToString(buf[off + 2] as I64) + "." + I64ToString(buf[off + 3] as I64)
+}
+
+fun ParseRsaPssHashParam(buf: List[U8], paramStart: I64, paramEnd: I64) -> RsaHashAlg {
+	// RSASSA-PSS-params ::= SEQUENCE { [0] hashAlgorithm AlgorithmIdentifier DEFAULT sha1, ... }
+	if let .Ok(seq) = ReadDerTlv(buf, paramStart, paramEnd) {
+		if seq.tag == 0x30 as U8 {
+			if let .Ok(ctx0) = ReadDerTlv(buf, seq.valueStart, seq.valueEnd) {
+				if ctx0.tag == 0xA0 as U8 {
+					if let .Ok(hashAlg) = ReadDerTlv(buf, ctx0.valueStart, ctx0.valueEnd) {
+						if let .Ok(oidTlv) = ReadDerTlv(buf, hashAlg.valueStart, hashAlg.valueEnd) {
+							if oidTlv.tag == 0x06 as U8 {
+								let oid = DecodeDerOid(buf, oidTlv.valueStart, oidTlv.valueEnd).Ok() ?? ""
+								if oid == "2.16.840.1.101.3.4.2.1" { return .Sha256 }
+								if oid == "2.16.840.1.101.3.4.2.2" { return .Sha384 }
+								if oid == "2.16.840.1.101.3.4.2.3" { return .Sha512 }
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	.Sha256
+}
+
+/// Parses an X.509 v3 certificate from raw ASN.1 DER bytes.
+pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
+	let outer = try ReadDerTlv(der, 0, der.Len())
+	if outer.tag != 0x30 as U8 {
+		return .Err("tls: x509: expected outer Certificate SEQUENCE")
+	}
+	let tbs = try ReadDerTlv(der, outer.valueStart, outer.valueEnd)
+	if tbs.tag != 0x30 as U8 {
+		return .Err("tls: x509: expected tbsCertificate SEQUENCE")
+	}
+	let tbsRaw = SliceBytes(der, tbs.tlvStart, tbs.nextPos)
+
+	// signatureAlgorithm
+	let sigAlg = try ReadDerTlv(der, tbs.nextPos, outer.valueEnd)
+	if sigAlg.tag != 0x30 as U8 {
+		return .Err("tls: x509: expected signatureAlgorithm SEQUENCE")
+	}
+	let sigAlgOidTlv = try ReadDerTlv(der, sigAlg.valueStart, sigAlg.valueEnd)
+	if sigAlgOidTlv.tag != 0x06 as U8 {
+		return .Err("tls: x509: expected signatureAlgorithm OID")
+	}
+	let sigAlgOid = try DecodeDerOid(der, sigAlgOidTlv.valueStart, sigAlgOidTlv.valueEnd)
+	let rsaPssHash: RsaHashAlg = if sigAlgOid == "1.2.840.113549.1.1.10" && sigAlgOidTlv.nextPos < sigAlg.valueEnd { ParseRsaPssHashParam(der, sigAlgOidTlv.nextPos, sigAlg.valueEnd) } else { RsaHashAlg.Sha256 }
+
+	// signatureValue BIT STRING
+	let sigVal = try ReadDerTlv(der, sigAlg.nextPos, outer.valueEnd)
+	if sigVal.tag != 0x03 as U8 || sigVal.valueEnd - sigVal.valueStart < 1 || der[sigVal.valueStart] != 0 as U8 {
+		return .Err("tls: x509: invalid signatureValue BIT STRING")
+	}
+	let signature = SliceBytes(der, sigVal.valueStart + 1, sigVal.valueEnd)
+
+	// Walk tbsCertificate fields
+	var pos = tbs.valueStart
+	var version: I64 = 1
+	let firstTlv = try ReadDerTlv(der, pos, tbs.valueEnd)
+	if firstTlv.tag == 0xA0 as U8 {
+		let verInt = try ReadDerTlv(der, firstTlv.valueStart, firstTlv.valueEnd)
+		if verInt.tag == 0x02 as U8 && verInt.valueEnd > verInt.valueStart {
+			version = der[verInt.valueEnd - 1] as I64 + 1
+		}
+		pos = firstTlv.nextPos
+	}
+
+	// serialNumber INTEGER
+	let serialTlv = try ReadDerTlv(der, pos, tbs.valueEnd)
+	if serialTlv.tag != 0x02 as U8 {
+		return .Err("tls: x509: expected serialNumber INTEGER")
+	}
+	let serialHex = BytesToHex(StripLeadingZeroBytes(SliceBytes(der, serialTlv.valueStart, serialTlv.valueEnd)))
+	pos = serialTlv.nextPos
+
+	// signature AlgorithmIdentifier (inside TBS)
+	let tbsSigAlg = try ReadDerTlv(der, pos, tbs.valueEnd)
+	pos = tbsSigAlg.nextPos
+
+	// issuer Name
+	let issuerTlv = try ReadDerTlv(der, pos, tbs.valueEnd)
+	if issuerTlv.tag != 0x30 as U8 {
+		return .Err("tls: x509: expected issuer SEQUENCE")
+	}
+	let issuerRaw = SliceBytes(der, issuerTlv.tlvStart, issuerTlv.nextPos)
+	let issuerCn = ExtractCommonName(der, issuerTlv.valueStart, issuerTlv.valueEnd)
+	pos = issuerTlv.nextPos
+
+	// validity SEQUENCE { notBefore, notAfter }
+	let validityTlv = try ReadDerTlv(der, pos, tbs.valueEnd)
+	if validityTlv.tag != 0x30 as U8 {
+		return .Err("tls: x509: expected validity SEQUENCE")
+	}
+	let nbTlv = try ReadDerTlv(der, validityTlv.valueStart, validityTlv.valueEnd)
+	let naTlv = try ReadDerTlv(der, nbTlv.nextPos, validityTlv.valueEnd)
+	let notBeforeUnix = try ParseDerTime(der, nbTlv)
+	let notAfterUnix = try ParseDerTime(der, naTlv)
+	pos = validityTlv.nextPos
+
+	// subject Name
+	let subjectTlv = try ReadDerTlv(der, pos, tbs.valueEnd)
+	if subjectTlv.tag != 0x30 as U8 {
+		return .Err("tls: x509: expected subject SEQUENCE")
+	}
+	let subjectRaw = SliceBytes(der, subjectTlv.tlvStart, subjectTlv.nextPos)
+	let subjectCn = ExtractCommonName(der, subjectTlv.valueStart, subjectTlv.valueEnd)
+	pos = subjectTlv.nextPos
+
+	// subjectPublicKeyInfo
+	let spkiTlv = try ReadDerTlv(der, pos, tbs.valueEnd)
+	let publicKey = try ParseSpki(der, spkiTlv)
+	pos = spkiTlv.nextPos
+
+	// Optional fields: issuerUniqueID [1], subjectUniqueID [2], extensions [3]
+	let sanDns: List[String] = []
+	let sanIps: List[String] = []
+	var isCa = false
+
+	for pos < tbs.valueEnd {
+		let optTlv = try ReadDerTlv(der, pos, tbs.valueEnd)
+		if optTlv.tag == 0xA3 as U8 {
+			let extsSeq = try ReadDerTlv(der, optTlv.valueStart, optTlv.valueEnd)
+			if extsSeq.tag == 0x30 as U8 {
+				var ePos = extsSeq.valueStart
+				for ePos < extsSeq.valueEnd {
+					let ext = try ReadDerTlv(der, ePos, extsSeq.valueEnd)
+					if ext.tag == 0x30 as U8 {
+						let eOidTlv = try ReadDerTlv(der, ext.valueStart, ext.valueEnd)
+						let eOid = DecodeDerOid(der, eOidTlv.valueStart, eOidTlv.valueEnd).Ok() ?? ""
+						var next = eOidTlv.nextPos
+						var valTlv = try ReadDerTlv(der, next, ext.valueEnd)
+						// Skip optional critical BOOLEAN (0x01)
+						if valTlv.tag == 0x01 as U8 {
+							valTlv = try ReadDerTlv(der, valTlv.nextPos, ext.valueEnd)
+						}
+						if valTlv.tag == 0x04 as U8 {
+							if eOid == "2.5.29.17" {
+								// Subject Alternative Name: SEQUENCE OF GeneralName
+								if let .Ok(sanSeq) = ReadDerTlv(der, valTlv.valueStart, valTlv.valueEnd) {
+									if sanSeq.tag == 0x30 as U8 {
+										var sPos = sanSeq.valueStart
+										for sPos < sanSeq.valueEnd {
+											let gn = match ReadDerTlv(der, sPos, sanSeq.valueEnd) {
+												.Ok(g) => g
+												.Err(_) => break
+											}
+											if gn.tag == 0x82 as U8 {
+												sanDns.Push(BytesToString(SliceBytes(der, gn.valueStart, gn.valueEnd)))
+											} else if gn.tag == 0x87 as U8 {
+												let ipLen = gn.valueEnd - gn.valueStart
+												if ipLen == 4 {
+													sanIps.Push(FormatIpv4Bytes(der, gn.valueStart))
+												}
+											}
+											sPos = gn.nextPos
+										}
+									}
+								}
+							} else if eOid == "2.5.29.19" {
+								// BasicConstraints: SEQUENCE { cA BOOLEAN DEFAULT FALSE, ... }
+								if let .Ok(bcSeq) = ReadDerTlv(der, valTlv.valueStart, valTlv.valueEnd) {
+									if bcSeq.tag == 0x30 as U8 && bcSeq.valueStart < bcSeq.valueEnd {
+										if let .Ok(caBool) = ReadDerTlv(der, bcSeq.valueStart, bcSeq.valueEnd) {
+											if caBool.tag == 0x01 as U8 && caBool.valueEnd > caBool.valueStart {
+												isCa = der[caBool.valueStart] != 0 as U8
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+					ePos = ext.nextPos
+				}
+			}
+		}
+		pos = optTlv.nextPos
+	}
+
+	.Ok(X509Cert{
+		rawDer: CloneBytes(der)
+		tbsRaw: tbsRaw
+		version: version
+		serialHex: serialHex
+		sigAlgOid: sigAlgOid
+		sigAlgRsaPssHash: rsaPssHash
+		signature: signature
+		issuerRaw: issuerRaw
+		issuerCn: issuerCn
+		subjectRaw: subjectRaw
+		subjectCn: subjectCn
+		notBeforeUnix: notBeforeUnix
+		notAfterUnix: notAfterUnix
+		publicKey: publicKey
+		sanDns: sanDns
+		sanIps: sanIps
+		isCa: isCa
+	})
+}
+
+/// Parses all `CERTIFICATE` PEM blocks from `pem` (supports single certs and CA bundles).
+pub fun ParseX509PemBundle(pem: String) -> List[X509Cert] ! String {
+	let blocks = try DecodePemBlocks(pem)
+	let certs: List[X509Cert] = []
+	for blk in blocks {
+		if blk.label == "CERTIFICATE" {
+			let c = try ParseX509Der(blk.der)
+			certs.Push(c)
+		}
+	}
+	if certs.Len() == 0 {
+		return .Err("tls: x509: no CERTIFICATE blocks found in PEM")
+	}
+	.Ok(certs)
+}
+
+/// Parses a PKCS#8 PEM private key (`-----BEGIN PRIVATE KEY-----`) for Ed25519, returning the 32-byte seed.
+pub fun ParseEd25519PrivateKeyPem(pem: String) -> List[U8] ! String {
+	let blocks = try DecodePemBlocks(pem)
+	for blk in blocks {
+		if blk.label == "PRIVATE KEY" {
+			let der = blk.der
+			let outer = try ReadDerTlv(der, 0, der.Len())
+			if outer.tag != 0x30 as U8 {
+				return .Err("tls: pkcs8: expected outer SEQUENCE")
+			}
+			let ver = try ReadDerTlv(der, outer.valueStart, outer.valueEnd)
+			let alg = try ReadDerTlv(der, ver.nextPos, outer.valueEnd)
+			let oidTlv = try ReadDerTlv(der, alg.valueStart, alg.valueEnd)
+			let oid = try DecodeDerOid(der, oidTlv.valueStart, oidTlv.valueEnd)
+			if oid != "1.3.101.112" {
+				return .Err("tls: pkcs8: expected Ed25519 OID 1.3.101.112, got " + oid)
+			}
+			let privOctet = try ReadDerTlv(der, alg.nextPos, outer.valueEnd)
+			if privOctet.tag != 0x04 as U8 {
+				return .Err("tls: pkcs8: expected privateKey OCTET STRING")
+			}
+			// RFC 8410 wraps the 32-byte seed inside an inner OCTET STRING (0x04 0x20 <32 bytes>)
+			let inner = try ReadDerTlv(der, privOctet.valueStart, privOctet.valueEnd)
+			if inner.tag != 0x04 as U8 || inner.valueEnd - inner.valueStart != 32 {
+				return .Err("tls: pkcs8: invalid Ed25519 private key length")
+			}
+			return .Ok(SliceBytes(der, inner.valueStart, inner.valueEnd))
+		}
+	}
+	.Err("tls: pkcs8: no PRIVATE KEY block found")
+}
+
+// ============================================================================
+// RFC 6125 Hostname & Wildcard Verification + Chain Signature Verification
+// ============================================================================
+
+fun ToAsciiLower(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			sb.AppendByte(b + 32 as U8)
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun StripTrailingDot(s: String) -> String {
+	if s.Len() > 0 && s.ByteAt(s.Len() - 1) == b'.' {
+		return s.Slice(0, s.Len() - 1)
+	}
+	s
+}
+
+fun IsIpv4Literal(host: String) -> Bool {
+	if host.Len() < 7 || host.Len() > 15 { return false }
+	var dots: I64 = 0
+	var digits: I64 = 0
+	var octet: I64 = 0
+	var i: I64 = 0
+	for i <= host.Len() {
+		let atEnd = i == host.Len()
+		let b = if atEnd { b'.' } else { host.ByteAt(i) }
+		if b == b'.' {
+			if digits == 0 || octet > 255 { return false }
+			if !atEnd {
+				dots += 1
+			}
+			digits = 0
+			octet = 0
+		} else if b >= b'0' && b <= b'9' {
+			octet = octet * 10 + (b - b'0') as I64
+			digits += 1
+		} else {
+			return false
+		}
+		i += 1
+	}
+	dots == 3
+}
+
+fun CountDots(s: String) -> I64 {
+	var count: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == b'.' {
+			count += 1
+		}
+		i += 1
+	}
+	count
+}
+
+fun FindFirstDot(s: String) -> I64 {
+	var i: I64 = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == b'.' { return i }
+		i += 1
+	}
+	-1
+}
+
+/// Matches a single DNS pattern (exact or RFC 6125 single-label wildcard `*.example.com`) against `host`.
+pub fun MatchDnsName(patternIn: String, hostIn: String) -> Bool {
+	let pat = StripTrailingDot(ToAsciiLower(patternIn))
+	let host = StripTrailingDot(ToAsciiLower(hostIn))
+	if pat.Len() == 0 || host.Len() == 0 { return false }
+	if pat == host { return true }
+	if !pat.StartsWith("*.") { return false }
+	// RFC 6125: wildcard must have at least 2 labels after "*." (e.g., "*.example.com")
+	let suffix = pat.Slice(2, pat.Len())
+	if CountDots(suffix) < 1 { return false }
+	// Host must have a single non-empty leftmost label before "." + suffix
+	let dot = FindFirstDot(host)
+	if dot <= 0 { return false }
+	let hostSuffix = host.Slice(dot + 1, host.Len())
+	hostSuffix == suffix
+}
+
+/// Verifies that `cert` is valid for `host` (DNS name or IPv4 literal) per RFC 6125.
+pub fun VerifyHostname(cert: X509Cert, host: String) -> Bool {
+	if host.Len() == 0 { return false }
+	if IsIpv4Literal(host) {
+		for ip in cert.sanIps {
+			if ip == host { return true }
+		}
+		if cert.sanIps.Len() == 0 && cert.sanDns.Len() == 0 && cert.subjectCn == host {
+			return true
+		}
+		return false
+	}
+	if cert.sanDns.Len() > 0 {
+		for dns in cert.sanDns {
+			if MatchDnsName(dns, host) { return true }
+		}
+		return false
+	}
+	MatchDnsName(cert.subjectCn, host)
+}
+
+/// Verifies `child`'s X.509 signature using `issuer`'s public key.
+pub fun VerifyCertSignature(child: X509Cert, issuer: X509Cert) -> Bool {
+	match issuer.publicKey {
+		.Ed25519(pk) => {
+			if child.sigAlgOid != "1.3.101.112" { return false }
+			Ed25519Verify(pk, child.tbsRaw, child.signature)
+		}
+		.EcdsaP256(pk) => {
+			if child.sigAlgOid == "1.2.840.10045.4.3.2" {
+				return EcdsaP256VerifySha256(pk, child.tbsRaw, child.signature)
+			}
+			if child.sigAlgOid == "1.2.840.10045.4.3.3" {
+				return EcdsaP256VerifySha384(pk, child.tbsRaw, child.signature)
+			}
+			false
+		}
+		.Rsa(rsa) => {
+			if child.sigAlgOid == "1.2.840.113549.1.1.11" {
+				return RsaPkcs1v15Verify(rsa, .Sha256, child.tbsRaw, child.signature)
+			}
+			if child.sigAlgOid == "1.2.840.113549.1.1.12" {
+				return RsaPkcs1v15Verify(rsa, .Sha384, child.tbsRaw, child.signature)
+			}
+			if child.sigAlgOid == "1.2.840.113549.1.1.13" {
+				return RsaPkcs1v15Verify(rsa, .Sha512, child.tbsRaw, child.signature)
+			}
+			if child.sigAlgOid == "1.2.840.113549.1.1.10" {
+				return RsaPssVerify(rsa, child.sigAlgRsaPssHash, child.tbsRaw, child.signature)
+			}
+			false
+		}
+		.Unsupported(_) => false
+	}
+}
+
+fun CheckValidity(cert: X509Cert, nowUnix: I64) -> Bool {
+	if nowUnix <= 0 { return true }
+	nowUnix >= cert.notBeforeUnix && nowUnix <= cert.notAfterUnix
+}
+
+/// Verifies a certificate chain `[leaf, intermediate..., ...]` against trusted `roots`,
+/// optional `hostname` (skipped if `""`), and optional Unix timestamp `nowUnix` (skipped if `<= 0`).
+pub fun VerifyCertificateChain(chain: List[X509Cert], roots: List[X509Cert], hostname: String, nowUnix: I64) -> Unit ! String {
+	if chain.Len() == 0 { return .Err("tls: x509: empty certificate chain") }
+	let leaf = chain[0]
+	if !CheckValidity(leaf, nowUnix) {
+		return .Err("tls: x509: leaf certificate expired or not yet valid")
+	}
+	if hostname.Len() > 0 && !VerifyHostname(leaf, hostname) {
+		return .Err("tls: x509: certificate does not match hostname " + hostname)
+	}
+	if roots.Len() == 0 { return .Err("tls: x509: no trusted root CAs configured") }
+
+	// Check if leaf itself is directly pinned in roots
+	for root in roots {
+		if ConstantTimeEqual(leaf.rawDer, root.rawDer) { return .Ok(.()) }
+	}
+
+	// Walk chain from leaf upward until a trusted root verifies the current cert
+	var idx: I64 = 0
+	for idx < chain.Len() {
+		let cur = chain[idx]
+		if !CheckValidity(cur, nowUnix) {
+			return .Err("tls: x509: certificate in chain expired or not yet valid")
+		}
+		// Check if any trusted root signed `cur`
+		for root in roots {
+			if ConstantTimeEqual(cur.issuerRaw, root.subjectRaw) && CheckValidity(root, nowUnix) {
+				if VerifyCertSignature(cur, root) { return .Ok(.()) }
+			}
+		}
+		// Otherwise verify against next intermediate in chain
+		if idx + 1 >= chain.Len() {
+			return .Err("tls: x509: certificate signed by unknown authority")
+		}
+		let parent = chain[idx + 1]
+		if !parent.isCa {
+			return .Err("tls: x509: intermediate certificate is not a CA")
+		}
+		if !ConstantTimeEqual(cur.issuerRaw, parent.subjectRaw) {
+			return .Err("tls: x509: issuer/subject mismatch in certificate chain")
+		}
+		if !VerifyCertSignature(cur, parent) {
+			return .Err("tls: x509: invalid certificate signature in chain")
+		}
+		idx += 1
+	}
+	.Err("tls: x509: chain verification failed")
+}
+
+// ============================================================================
+// Pure-Lin Self-Signed X.509 v3 Ed25519 Certificate Builder
+// ============================================================================
+
+fun DerEncodeOidEd25519() -> List[U8] {
+	// OID 1.3.101.112 -> 06 03 2b 65 70
+	[0x06 as U8, 0x03 as U8, 0x2b as U8, 0x65 as U8, 0x70 as U8]
+}
+
+fun DerEncodeAlgIdEd25519() -> List[U8] {
+	DerWrap(0x30 as U8, DerEncodeOidEd25519())
+}
+
+fun DerEncodeNameCn(cn: String) -> List[U8] {
+	// OID 2.5.4.3 -> 06 03 55 04 03
+	let oid: List[U8] = [0x06 as U8, 0x03 as U8, 0x55 as U8, 0x04 as U8, 0x03 as U8]
+	let val = DerWrap(0x0C as U8, StringToBytes(cn))
+	let atv = DerWrap(0x30 as U8, ConcatBytes(oid, val))
+	let rdn = DerWrap(0x31 as U8, atv)
+	DerWrap(0x30 as U8, rdn)
+}
+
+fun DerEncodeGeneralizedTime(utcStr: String) -> List[U8] {
+	DerWrap(0x18 as U8, StringToBytes(utcStr))
+}
+
+fun ParseIpv4ToBytes(ip: String) -> List[U8] ! String {
+	let out: List[U8] = []
+	var octet: I64 = 0
+	var digits: I64 = 0
+	var i: I64 = 0
+	for i <= ip.Len() {
+		let atEnd = i == ip.Len()
+		let b = if atEnd { b'.' } else { ip.ByteAt(i) }
+		if b == b'.' {
+			if digits == 0 || octet > 255 { return .Err("tls: invalid IPv4 address") }
+			out.Push(octet as U8)
+			octet = 0
+			digits = 0
+		} else if b >= b'0' && b <= b'9' {
+			octet = octet * 10 + (b - b'0') as I64
+			digits += 1
+		} else {
+			return .Err("tls: invalid IPv4 address")
+		}
+		i += 1
+	}
+	if out.Len() != 4 { return .Err("tls: invalid IPv4 address") }
+	.Ok(out)
+}
+
+/// Builds a standards-compliant self-signed X.509 v3 Ed25519 certificate (DER bytes).
+/// Valid from `2020-01-01T00:00:00Z` to `2049-12-31T23:59:59Z` with `BasicConstraints CA:TRUE`
+/// and optional SAN DNS names and IPv4 addresses.
+pub fun BuildSelfSignedEd25519CertDer(kp: Ed25519KeyPair, cn: String, sanDns: List[String], sanIps: List[String]) -> List[U8] ! String {
+	let tbsContent: List[U8] = []
+
+	// [0] EXPLICIT version v3 (INTEGER 2)
+	AppendBytes(tbsContent, DerWrap(0xA0 as U8, DerEncodeInteger([2 as U8])))
+	// serialNumber INTEGER 1
+	AppendBytes(tbsContent, DerEncodeInteger([1 as U8]))
+	// signature AlgorithmIdentifier (Ed25519)
+	let edAlg = DerEncodeAlgIdEd25519()
+	AppendBytes(tbsContent, edAlg)
+	// issuer Name
+	let name = DerEncodeNameCn(cn)
+	AppendBytes(tbsContent, name)
+	// validity SEQUENCE { GeneralizedTime, GeneralizedTime }
+	let valContent = ConcatBytes(DerEncodeGeneralizedTime("20200101000000Z"), DerEncodeGeneralizedTime("20491231235959Z"))
+	AppendBytes(tbsContent, DerWrap(0x30 as U8, valContent))
+	// subject Name
+	AppendBytes(tbsContent, name)
+	// subjectPublicKeyInfo
+	let spki = DerWrap(0x30 as U8, ConcatBytes(edAlg, DerEncodeBitString(kp.publicKey)))
+	AppendBytes(tbsContent, spki)
+
+	// Extensions [3] EXPLICIT SEQUENCE OF Extension
+	let extsContent: List[U8] = []
+	// BasicConstraints (2.5.29.19): CA=TRUE, critical=TRUE
+	let bcOid: List[U8] = [0x06 as U8, 0x03 as U8, 0x55 as U8, 0x1D as U8, 0x13 as U8]
+	let bcCrit: List[U8] = [0x01 as U8, 0x01 as U8, 0xFF as U8]
+	let bcVal = DerWrap(0x04 as U8, DerWrap(0x30 as U8, [0x01 as U8, 0x01 as U8, 0xFF as U8]))
+	AppendBytes(extsContent, DerWrap(0x30 as U8, ConcatBytes(ConcatBytes(bcOid, bcCrit), bcVal)))
+
+	// SubjectAltName (2.5.29.17) if any DNS or IP SANs provided
+	if sanDns.Len() > 0 || sanIps.Len() > 0 {
+		let sanOid: List[U8] = [0x06 as U8, 0x03 as U8, 0x55 as U8, 0x1D as U8, 0x11 as U8]
+		let gns: List[U8] = []
+		for dns in sanDns {
+			AppendBytes(gns, DerWrap(0x82 as U8, StringToBytes(dns)))
+		}
+		for ip in sanIps {
+			let ipBytes = try ParseIpv4ToBytes(ip)
+			AppendBytes(gns, DerWrap(0x87 as U8, ipBytes))
+		}
+		let sanVal = DerWrap(0x04 as U8, DerWrap(0x30 as U8, gns))
+		AppendBytes(extsContent, DerWrap(0x30 as U8, ConcatBytes(sanOid, sanVal)))
+	}
+
+	AppendBytes(tbsContent, DerWrap(0xA3 as U8, DerWrap(0x30 as U8, extsContent)))
+
+	let tbsDer = DerWrap(0x30 as U8, tbsContent)
+	let sig = try Ed25519Sign(kp.seed, tbsDer)
+
+	let certContent: List[U8] = []
+	AppendBytes(certContent, tbsDer)
+	AppendBytes(certContent, edAlg)
+	AppendBytes(certContent, DerEncodeBitString(sig))
+	.Ok(DerWrap(0x30 as U8, certContent))
+}

@@ -1,0 +1,249 @@
+//! RFC 8446 §7.1 TLS 1.3 cipher suites, named groups, signature schemes,
+//! transcript hashing, key schedule, traffic keys, and Finished MAC derivation.
+
+/// TLS 1.3 cipher suite identifiers (RFC 8446 Appendix B.4).
+pub enum CipherSuite {
+	TlsAes128GcmSha256
+	TlsAes256GcmSha384
+	TlsChacha20Poly1305Sha256
+}
+
+def CipherSuite {
+	/// Returns the 16-bit wire codepoint (`0x1301`, `0x1302`, `0x1303`).
+	pub fun Code(self) -> I64 {
+		match self {
+			.TlsAes128GcmSha256 => 0x1301
+			.TlsAes256GcmSha384 => 0x1302
+			.TlsChacha20Poly1305Sha256 => 0x1303
+		}
+	}
+
+	/// Parses a 16-bit wire codepoint into a `CipherSuite`.
+
+	pub fun FromCode(code: I64) -> ?CipherSuite {
+		if code == 0x1301 { return .Some(.TlsAes128GcmSha256) }
+		if code == 0x1302 { return .Some(.TlsAes256GcmSha384) }
+		if code == 0x1303 { return .Some(.TlsChacha20Poly1305Sha256) }
+		.None
+	}
+
+	/// Returns the standard IANA name of this cipher suite.
+
+	pub fun Name(self) -> String {
+		match self {
+			.TlsAes128GcmSha256 => "TLS_AES_128_GCM_SHA256"
+			.TlsAes256GcmSha384 => "TLS_AES_256_GCM_SHA384"
+			.TlsChacha20Poly1305Sha256 => "TLS_CHACHA20_POLY1305_SHA256"
+		}
+	}
+
+	/// Returns the hash algorithm associated with this cipher suite.
+
+	pub fun Hash(self) -> HashAlg {
+		match self {
+			.TlsAes128GcmSha256 => .Sha256
+			.TlsAes256GcmSha384 => .Sha384
+			.TlsChacha20Poly1305Sha256 => .Sha256
+		}
+	}
+
+	/// Returns the AEAD key length in bytes (`16` or `32`).
+
+	pub fun KeyLen(self) -> I64 {
+		match self {
+			.TlsAes128GcmSha256 => 16
+			.TlsAes256GcmSha384 => 32
+			.TlsChacha20Poly1305Sha256 => 32
+		}
+	}
+
+	/// Returns the AEAD IV length in bytes (`12` for all RFC 8446 cipher suites).
+
+	pub fun IvLen(self) -> I64 {
+		12
+	}
+}
+
+/// TLS 1.3 key exchange NamedGroup identifiers.
+pub enum NamedGroup {
+	X25519
+	X25519MlKem768
+}
+
+def NamedGroup {
+	/// Returns the 16-bit wire codepoint (`0x001d` or `0x11ec`).
+	pub fun Code(self) -> I64 {
+		match self {
+			.X25519 => 0x001d
+			.X25519MlKem768 => 0x11ec
+		}
+	}
+
+	/// Parses a 16-bit wire codepoint into a supported `NamedGroup`.
+
+	pub fun FromCode(code: I64) -> ?NamedGroup {
+		if code == 0x001d { return .Some(.X25519) }
+		if code == 0x11ec { return .Some(.X25519MlKem768) }
+		.None
+	}
+
+	/// Returns the standard name of this group.
+
+	pub fun Name(self) -> String {
+		match self {
+			.X25519 => "X25519"
+			.X25519MlKem768 => "X25519MLKEM768"
+		}
+	}
+}
+
+/// TLS 1.3 signature scheme wire codepoints (RFC 8446 §4.2.3).
+pub const SIG_ECDSA_SECP256R1_SHA256: I64 = 0x0403
+pub const SIG_RSA_PSS_RSAE_SHA256: I64 = 0x0804
+pub const SIG_RSA_PSS_RSAE_SHA384: I64 = 0x0805
+pub const SIG_RSA_PSS_RSAE_SHA512: I64 = 0x0806
+pub const SIG_ED25519: I64 = 0x0807
+pub const SIG_RSA_PSS_PSS_SHA256: I64 = 0x0809
+pub const SIG_RSA_PSS_PSS_SHA384: I64 = 0x080a
+pub const SIG_RSA_PSS_PSS_SHA512: I64 = 0x080b
+
+/// Derived AEAD key and IV for one direction of TLS 1.3 traffic.
+pub struct TrafficKeys {
+	pub key: List[U8]
+	pub iv: List[U8]
+}
+
+/// Derives RFC 8446 §7.3 AEAD `key` and `iv` from a `trafficSecret`.
+pub fun DeriveTrafficKeys(suite: CipherSuite, trafficSecret: List[U8]) -> TrafficKeys ! String {
+	let alg = suite.Hash()
+	let key = try HkdfExpandLabel(alg, trafficSecret, "key", [], suite.KeyLen())
+	let iv = try HkdfExpandLabel(alg, trafficSecret, "iv", [], suite.IvLen())
+	.Ok(TrafficKeys{ key: key; iv: iv })
+}
+
+/// Computes the 12-byte RFC 8446 §5.3 per-record AEAD nonce: `iv XOR pad12(seq)`.
+pub fun ComputeRecordNonce(iv: List[U8], seq: U64) -> List[U8] {
+	let nonce = CloneBytes(iv)
+	var i: I64 = 0
+	for i < 8 {
+		let shift = ((7 - i) * 8) as U64
+		let sb = (seq >> shift & 0xFF as U64) as U8
+		nonce.Set(4 + i, nonce[4 + i] ^ sb)
+		i += 1
+	}
+	nonce
+}
+
+/// Computes RFC 8446 §4.4.4 `Finished.verify_data`:
+/// `HMAC(HKDF-Expand-Label(baseSecret, "finished", "", Hash.length), transcriptHash)`.
+pub fun ComputeFinishedVerifyData(alg: HashAlg, baseSecret: List[U8], transcriptHash: List[U8]) -> List[U8] ! String {
+	let finishedKey = try HkdfExpandLabel(alg, baseSecret, "finished", [], alg.DigestLen())
+	.Ok(HmacDigest(alg, finishedKey, transcriptHash))
+}
+
+/// Computes the RFC 8446 §7.2 next application traffic secret for KeyUpdate (`"traffic upd"`).
+pub fun DeriveNextTrafficSecret(alg: HashAlg, currentSecret: List[U8]) -> List[U8] ! String {
+	HkdfExpandLabel(alg, currentSecret, "traffic upd", [], alg.DigestLen())
+}
+
+/// Dual-hash transcript accumulator supporting late cipher suite selection (SHA-256 or SHA-384)
+/// and RFC 8446 §4.4.1 HelloRetryRequest `message_hash` replacement.
+pub struct Transcript {
+	sha256: Sha256Hasher
+	sha384: Sha512Hasher
+}
+
+def Transcript {
+	/// Creates a fresh empty handshake transcript.
+	pub fun New() -> Transcript {
+		Transcript{ sha256: Sha256Hasher.New(); sha384: Sha512Hasher.New384() }
+	}
+
+	/// Appends a raw handshake message (including its 4-byte handshake header) to the transcript.
+
+	pub fun Update(var self, msg: List[U8]) {
+		self.sha256.Write(msg)
+		self.sha384.Write(msg)
+	}
+
+	/// Returns the current transcript hash for `alg` without mutating the transcript.
+
+	pub fun CurrentHash(self, alg: HashAlg) -> List[U8] {
+		match alg {
+			.Sha256 => self.sha256.Finalize()
+			.Sha384 => self.sha384.Finalize()
+		}
+	}
+
+	/// Applies RFC 8446 §4.4.1 HelloRetryRequest transcript replacement:
+	/// replaces the transcript of `ClientHello1` with `message_hash(0xFE, 0, 0, HashLen, Hash(CH1))`.
+
+	pub fun ReplaceWithMessageHash(var self, alg: HashAlg) {
+		let ch1Hash = self.CurrentHash(alg)
+		let synthetic: List[U8] = [0xFE as U8, 0x00 as U8, 0x00 as U8, ch1Hash.Len() as U8]
+		AppendBytes(synthetic, ch1Hash)
+		self.sha256 = Sha256Hasher.New()
+		self.sha384 = Sha512Hasher.New384()
+		self.sha256.Write(synthetic)
+		self.sha384.Write(synthetic)
+	}
+}
+
+/// RFC 8446 §7.1 TLS 1.3 Key Schedule state machine.
+pub struct KeySchedule {
+	pub suite: CipherSuite
+	pub earlySecret: List[U8]
+	pub handshakeSecret: List[U8]
+	pub clientHandshakeTrafficSecret: List[U8]
+	pub serverHandshakeTrafficSecret: List[U8]
+	pub masterSecret: List[U8]
+	pub clientAppTrafficSecret: List[U8]
+	pub serverAppTrafficSecret: List[U8]
+}
+
+def KeySchedule {
+	/// Initializes the TLS 1.3 Key Schedule for `suite` (without PSK: `EarlySecret = HKDF-Extract(0, 0)`).
+	pub fun New(suite: CipherSuite) -> KeySchedule {
+		let alg = suite.Hash()
+		let zeros = ZeroBytes(alg.DigestLen())
+		let earlySecret = HkdfExtract(alg, zeros, zeros)
+		let empty: List[U8] = []
+		KeySchedule{
+			suite: suite
+			earlySecret: earlySecret
+			handshakeSecret: empty
+			clientHandshakeTrafficSecret: empty
+			serverHandshakeTrafficSecret: empty
+			masterSecret: empty
+			clientAppTrafficSecret: empty
+			serverAppTrafficSecret: empty
+		}
+	}
+
+	/// Advances the key schedule with `sharedSecret` and `chToShHash = Transcript-Hash(ClientHello..ServerHello)`,
+	/// deriving `handshakeSecret`, `clientHandshakeTrafficSecret`, and `serverHandshakeTrafficSecret`.
+
+	pub fun DeriveHandshakeSecrets(var self, sharedSecret: List[U8], chToShHash: List[U8]) -> Unit ! String {
+		let alg = self.suite.Hash()
+		let emptyHash = HashDigest(alg, [])
+		let derived = try DeriveSecretFromHash(alg, self.earlySecret, "derived", emptyHash)
+		self.handshakeSecret = HkdfExtract(alg, derived, sharedSecret)
+		self.clientHandshakeTrafficSecret = try DeriveSecretFromHash(alg, self.handshakeSecret, "c hs traffic", chToShHash)
+		self.serverHandshakeTrafficSecret = try DeriveSecretFromHash(alg, self.handshakeSecret, "s hs traffic", chToShHash)
+		.Ok(.())
+	}
+
+	/// Advances the key schedule with `chToSfHash = Transcript-Hash(ClientHello..ServerFinished)`,
+	/// deriving `masterSecret`, `clientAppTrafficSecret`, and `serverAppTrafficSecret`.
+
+	pub fun DeriveApplicationSecrets(var self, chToSfHash: List[U8]) -> Unit ! String {
+		let alg = self.suite.Hash()
+		let emptyHash = HashDigest(alg, [])
+		let derived = try DeriveSecretFromHash(alg, self.handshakeSecret, "derived", emptyHash)
+		let zeros = ZeroBytes(alg.DigestLen())
+		self.masterSecret = HkdfExtract(alg, derived, zeros)
+		self.clientAppTrafficSecret = try DeriveSecretFromHash(alg, self.masterSecret, "c ap traffic", chToSfHash)
+		self.serverAppTrafficSecret = try DeriveSecretFromHash(alg, self.masterSecret, "s ap traffic", chToSfHash)
+		.Ok(.())
+	}
+}
