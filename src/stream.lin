@@ -170,8 +170,11 @@ def HandshakeReader {
 }
 
 /// Loads system root CA certificates from standard OS trust bundle paths if available.
+/// Covers Linux distros, macOS (`/etc/ssl/cert.pem`, Homebrew OpenSSL), and common BSD paths.
+/// Windows system certificate stores (registry/CryptoAPI) are not PEM files and are not auto-loaded;
+/// use `TlsClientConfig.AddRootCaPem` with an exported PEM bundle there.
 pub fun LoadSystemRootCas() -> List[X509Cert] {
-	let paths: List[String] = ["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem"]
+	let paths: List[String] = ["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ca-certificates/extracted/tls-ca-bundle.pem", "/usr/local/etc/openssl@3/cert.pem", "/usr/local/etc/openssl/cert.pem", "/opt/homebrew/etc/openssl@3/cert.pem", "/opt/homebrew/etc/ca-certificates/cert.pem"]
 	for p in paths {
 		if let .Ok(pem) = fs.ReadText(p) {
 			if let .Ok(certs) = ParseX509PemBundle(pem) {
@@ -285,18 +288,8 @@ def TlsStream {
 				let empty: List[U8] = []
 				return .Ok(empty)
 			}
-			let recRes = self.wire.ReadRawRecord()
-			let rec = match recRes {
-				.Ok(r) => r
-				.Err(e) => {
-					if e.Contains("unexpected EOF") {
-						self.eof = true
-						let empty: List[U8] = []
-						return .Ok(empty)
-					}
-					return .Err(e)
-				}
-			}
+			// Only close_notify is a clean EOF; an abrupt TCP close/truncation is an error.
+			let rec = try self.wire.ReadRawRecord()
 			if rec.contentType == CONTENT_CHANGE_CIPHER_SPEC { continue }
 			if rec.contentType == CONTENT_ALERT {
 				if rec.payload.Len() >= 2 && rec.payload[1] == ALERT_CLOSE_NOTIFY {
@@ -449,6 +442,7 @@ def TlsClient {
 			return .Err("tls: expected ServerHello, got handshake type " + I64ToString(shMsg1.msgType as I64))
 		}
 		var sh = try ParseServerHello(shMsg1.body)
+		try ValidateServerHelloSuite(sh.cipherSuite, suites)
 
 		// Handle RFC 8446 §4.1.4 HelloRetryRequest (at most once)
 		if sh.isHelloRetryRequest {
@@ -499,6 +493,7 @@ def TlsClient {
 			if sh.isHelloRetryRequest {
 				return .Err("tls: unexpected second HelloRetryRequest")
 			}
+			try ValidateServerHelloSuite(sh.cipherSuite, suites)
 			transcript.Update(shMsg2.raw)
 		} else {
 			transcript.Update(shMsg1.raw)
@@ -532,6 +527,14 @@ def TlsClient {
 			return .Err("tls: expected EncryptedExtensions")
 		}
 		let negotiatedAlpn = try ParseEncryptedExtensions(eeMsg.body)
+		if config.alpnProtocols.Len() > 0 {
+			if negotiatedAlpn.Len() == 0 {
+				return .Err("tls: server did not negotiate a requested ALPN protocol")
+			}
+			if !ListContainsString(config.alpnProtocols, negotiatedAlpn) {
+				return .Err("tls: server selected unoffered ALPN protocol: " + negotiatedAlpn)
+			}
+		}
 		transcript.Update(eeMsg.raw)
 
 		// 2. Certificate (note: CertificateRequest not supported yet; skip if none)
@@ -606,6 +609,13 @@ def TlsClient {
 			closedBox: [false]
 		})
 	}
+}
+
+fun ValidateServerHelloSuite(selected: CipherSuite, offered: List[CipherSuite]) -> Unit ! String {
+	for suite in offered {
+		if suite.Code() == selected.Code() { return .Ok(.()) }
+	}
+	.Err("tls: ServerHello selected unoffered cipher suite " + selected.Name())
 }
 
 fun ListContainsI64(xs: List[I64], target: I64) -> Bool {

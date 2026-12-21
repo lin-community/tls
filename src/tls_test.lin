@@ -896,6 +896,298 @@ fun TestLoopbackCloseNotifyCleanEof(t: ^testing.Test) {
 }
 
 // ============================================================================
+// MF-6 Regression Tests: Emitted EOF, Suite/ALPN Validation, X.509 EKU/KeyUsage
+// ============================================================================
+
+@Test
+fun TestX509EkuKeyUsageAndPathLenValidation(t: ^testing.Test) {
+	let kp = match Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	// serverAuth EKU + digitalSignature keyUsage + pathLen=0 should verify
+	let goodDer = match BuildSelfSignedEd25519CertDerWithExtensions(kp, "eku.local", ["eku.local"], [], 1, true, false, 0) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let goodCert = match ParseX509Der(goodDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(goodCert.hasExtKeyUsage && goodCert.extKeyUsageServerAuth, "expected serverAuth EKU")
+	t.Assert(!goodCert.extKeyUsageClientAuth, "did not expect clientAuth EKU")
+	t.Assert(goodCert.hasKeyUsage && goodCert.keyUsageDigitalSignature, "expected digitalSignature KeyUsage")
+	t.Assert(!goodCert.keyUsageKeyCertSign, "did not expect keyCertSign KeyUsage")
+	t.Assert(goodCert.isCa, "expected CA BasicConstraints")
+	t.Assert(goodCert.hasPathLen && goodCert.pathLen == 0, "expected pathLenConstraint 0")
+	if let .Err(e) = VerifyCertificateChain([goodCert], [goodCert], "eku.local", 1750000000) {
+		t.Fail("serverAuth+digitalSignature cert must verify: " + e)
+	}
+
+	// clientAuth-only EKU must fail default serverAuth check
+	let clientDer = match BuildSelfSignedEd25519CertDerWithExtensions(kp, "client.local", ["client.local"], [], 1, false, true, -1) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let clientCert = match ParseX509Der(clientDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	match VerifyCertificateChain([clientCert], [clientCert], "client.local", 1750000000) {
+		.Ok(_) => t.Fail("clientAuth-only EKU leaf must fail serverAuth check")
+		.Err(e) => t.Assert(e.Contains("ExtendedKeyUsage"), "expected EKU error, got: " + e)
+	}
+	var skipEku = X509VerifyOptions.Default()
+	skipEku.skipServerAuthEku = true
+	match VerifyCertificateChainWithOptions([clientCert], [clientCert], "client.local", 1750000000, skipEku) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("skipServerAuthEku should allow clientAuth leaf: " + e)
+	}
+
+	// keyUsage without digitalSignature (only keyCertSign bit 5) must fail leaf check
+	let badKuDer = match BuildSelfSignedEd25519CertDerWithExtensions(kp, "badku.local", ["badku.local"], [], 32, true, false, -1) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let badKuCert = match ParseX509Der(badKuDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	match VerifyCertificateChain([badKuCert], [badKuCert], "badku.local", 1750000000) {
+		.Ok(_) => t.Fail("keyUsage missing digitalSignature must fail leaf check")
+		.Err(e) => t.Assert(e.Contains("KeyUsage"), "expected KeyUsage error, got: " + e)
+	}
+	var skipKu = X509VerifyOptions.Default()
+	skipKu.skipKeyUsage = true
+	match VerifyCertificateChainWithOptions([badKuCert], [badKuCert], "badku.local", 1750000000, skipKu) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("skipKeyUsage should allow keyCertSign-only leaf: " + e)
+	}
+}
+
+@Test
+fun TestTruncatedConnectionReturnsError(t: ^testing.Test) {
+	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	srvCfg.enablePostQuantum = false
+	let rootCert = match ParseX509Der(srvCfg.certChainDer[0]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var s = match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(v) => v
+			.Err(_) => return false
+		}
+		let req = match s.ReadString(64) {
+			.Ok(v) => v
+			.Err(_) => return false
+		}
+		// Abruptly close the TCP connection without sending close_notify
+		var abrupt = tcp
+		abrupt.Close()
+		req == "ping"
+	}
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.rootCas = [rootCert]
+	cliCfg.enablePostQuantum = false
+	var cli = match TlsClient.Connect("localhost", port, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail(e)
+			return
+		}
+	}
+	match cli.WriteString("ping") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e)
+	}
+	match cli.ReadString(64) {
+		.Ok(v) => t.Fail("truncated TCP close must return an error, got: " + v)
+		.Err(_) => {}
+	}
+	cli.Close()
+	listener.Close()
+	_ = srvTask.Join()
+}
+
+@Test
+fun TestServerHelloUnofferedCipherSuiteRejected(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		let rnd = ZeroBytes(32)
+		let sid = ZeroBytes(32)
+		let fakeSh = BuildServerHello(rnd, sid, .TlsAes256GcmSha384, .X25519, ZeroBytes(32))
+		let rec = EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0303, fakeSh)
+		match tcp.Send(BytesToString(rec)) {
+			.Ok(_) => {}
+			.Err(_) => return false
+		}
+		var tc = tcp
+		tc.Close()
+		true
+	}
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.enablePostQuantum = false
+	cliCfg.insecureSkipVerify = true
+	cliCfg.cipherSuites = [.TlsAes128GcmSha256]
+	match TlsClient.Connect("localhost", port, cliCfg) {
+		.Ok(s) => {
+			var sm = s
+			sm.Close()
+			t.Fail("ServerHello selecting unoffered cipher suite must fail")
+		}
+		.Err(e) => t.Assert(e.Contains("unoffered cipher suite"), "expected unoffered suite error, got: " + e)
+	}
+	listener.Close()
+	t.Assert(srvTask.Join(), "fake ServerHello server failed")
+}
+
+@Test
+fun TestAlpnMismatchRejected(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var hsReader = HandshakeReader.New(WireReader.New(tcp))
+		let chMsg = match hsReader.NextMessage() {
+			.Ok(m) => m
+			.Err(_) => return false
+		}
+		let ch = match ParseClientHello(chMsg.body) {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		let suite: CipherSuite = .TlsAes128GcmSha256
+		let alg = suite.Hash()
+		var transcript = Transcript.New()
+		transcript.Update(chMsg.raw)
+		let srvKp = match X25519GenerateKey() {
+			.Ok(k) => k
+			.Err(_) => return false
+		}
+		let clientShare = match FindKeyShare(ch.keyShares, NamedGroup.X25519.Code()) {
+			.Some(ke) => ke
+			.None => return false
+		}
+		let shared = match X25519SharedSecret(srvKp.privateKey, clientShare) {
+			.Ok(v) => v
+			.Err(_) => return false
+		}
+		let serverRandom = match TlsRandomBytes(32) {
+			.Ok(v) => v
+			.Err(_) => return false
+		}
+		let shMsg = BuildServerHello(serverRandom, ch.sessionId, suite, .X25519, srvKp.publicKey)
+		transcript.Update(shMsg)
+		match SendAllTcp(tcp, EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0303, shMsg)) {
+			.Ok(_) => {}
+			.Err(_) => return false
+		}
+		var ks = KeySchedule.New(suite)
+		match ks.DeriveHandshakeSecrets(shared, transcript.CurrentHash(alg)) {
+			.Ok(_) => {}
+			.Err(_) => return false
+		}
+		var serverHsCipher = match RecordCipher.FromTrafficSecret(suite, ks.serverHandshakeTrafficSecret) {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		// Deliberately negotiate an ALPN protocol the client never offered
+		let eeMsg = BuildEncryptedExtensions("h2")
+		let eeRec = match serverHsCipher.EncryptRecord(CONTENT_HANDSHAKE, eeMsg) {
+			.Ok(r) => r
+			.Err(_) => return false
+		}
+		match SendAllTcp(tcp, eeRec) {
+			.Ok(_) => {}
+			.Err(_) => return false
+		}
+		var tc = tcp
+		tc.Close()
+		true
+	}
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.enablePostQuantum = false
+	cliCfg.insecureSkipVerify = true
+	cliCfg.alpnProtocols = ["http/1.1"]
+	match TlsClient.Connect("localhost", port, cliCfg) {
+		.Ok(s) => {
+			var sm = s
+			sm.Close()
+			t.Fail("ALPN mismatch must fail client handshake")
+		}
+		.Err(e) => t.Assert(e.Contains("ALPN"), "expected ALPN mismatch error, got: " + e)
+	}
+	listener.Close()
+	t.Assert(srvTask.Join(), "fake ALPN server failed")
+}
+
+// ============================================================================
 // Optional Env-Gated Live Interop Tests (OpenSSL 3 / Docker nginx:alpine)
 // ============================================================================
 

@@ -222,6 +222,16 @@ pub struct X509Cert {
 	pub sanDns: List[String]
 	pub sanIps: List[String]
 	pub isCa: Bool
+	pub hasPathLen: Bool
+	pub pathLen: I64
+	pub hasKeyUsage: Bool
+	pub keyUsageDigitalSignature: Bool
+	pub keyUsageKeyEncipherment: Bool
+	pub keyUsageKeyCertSign: Bool
+	pub hasExtKeyUsage: Bool
+	pub extKeyUsageServerAuth: Bool
+	pub extKeyUsageClientAuth: Bool
+	pub extKeyUsageAny: Bool
 }
 
 fun ParseTwoDigits(s: String, off: I64) -> I64 ! String {
@@ -418,6 +428,20 @@ fun ParseRsaPssHashParam(buf: List[U8], paramStart: I64, paramEnd: I64) -> RsaHa
 	.Sha256
 }
 
+/// Tests whether a DER BIT STRING TLV has the bit at zero-based MSB-first index `bitIndex` set.
+fun DerBitStringHasBit(buf: List[U8], tlv: DerTlv, bitIndex: I64) -> Bool {
+	if tlv.tag != 0x03 as U8 || tlv.valueStart >= tlv.valueEnd { return false }
+	let dataStart = tlv.valueStart + 1
+	let unused = buf[tlv.valueStart] as I64
+	let dataLen = tlv.valueEnd - dataStart
+	if dataLen <= 0 || unused < 0 || unused > 7 { return false }
+	let totalBits = dataLen * 8 - unused
+	if bitIndex < 0 || bitIndex >= totalBits { return false }
+	let byteIdx = dataStart + bitIndex / 8
+	let mask = (0x80 >> bitIndex % 8) as U8
+	buf[byteIdx] & mask != 0 as U8
+}
+
 /// Parses an X.509 v3 certificate from raw ASN.1 DER bytes.
 pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 	let outer = try ReadDerTlv(der, 0, der.Len())
@@ -511,6 +535,16 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 	let sanDns: List[String] = []
 	let sanIps: List[String] = []
 	var isCa = false
+	var hasPathLen = false
+	var pathLen: I64 = 0
+	var hasKeyUsage = false
+	var keyUsageDigitalSignature = false
+	var keyUsageKeyEncipherment = false
+	var keyUsageKeyCertSign = false
+	var hasExtKeyUsage = false
+	var extKeyUsageServerAuth = false
+	var extKeyUsageClientAuth = false
+	var extKeyUsageAny = false
 
 	for pos < tbs.valueEnd {
 		let optTlv = try ReadDerTlv(der, pos, tbs.valueEnd)
@@ -553,13 +587,66 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 									}
 								}
 							} else if eOid == "2.5.29.19" {
-								// BasicConstraints: SEQUENCE { cA BOOLEAN DEFAULT FALSE, ... }
+								// BasicConstraints: SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }
 								if let .Ok(bcSeq) = ReadDerTlv(der, valTlv.valueStart, valTlv.valueEnd) {
 									if bcSeq.tag == 0x30 as U8 && bcSeq.valueStart < bcSeq.valueEnd {
-										if let .Ok(caBool) = ReadDerTlv(der, bcSeq.valueStart, bcSeq.valueEnd) {
+										var bp = bcSeq.valueStart
+										if let .Ok(caBool) = ReadDerTlv(der, bp, bcSeq.valueEnd) {
 											if caBool.tag == 0x01 as U8 && caBool.valueEnd > caBool.valueStart {
 												isCa = der[caBool.valueStart] != 0 as U8
+												bp = caBool.nextPos
 											}
+										}
+										if bp < bcSeq.valueEnd {
+											if let .Ok(plTlv) = ReadDerTlv(der, bp, bcSeq.valueEnd) {
+												if plTlv.tag == 0x02 as U8 && plTlv.valueEnd > plTlv.valueStart {
+													var v: I64 = 0
+													var pj = plTlv.valueStart
+													for pj < plTlv.valueEnd {
+														v = v << 8 | der[pj] as I64
+														pj += 1
+													}
+													hasPathLen = true
+													pathLen = v
+												}
+											}
+										}
+									}
+								}
+							} else if eOid == "2.5.29.15" {
+								// KeyUsage BIT STRING (bit 0 digitalSignature, bit 2 keyEncipherment, bit 5 keyCertSign)
+								if let .Ok(kuTlv) = ReadDerTlv(der, valTlv.valueStart, valTlv.valueEnd) {
+									if kuTlv.tag == 0x03 as U8 {
+										hasKeyUsage = true
+										keyUsageDigitalSignature = DerBitStringHasBit(der, kuTlv, 0)
+										keyUsageKeyEncipherment = DerBitStringHasBit(der, kuTlv, 2)
+										keyUsageKeyCertSign = DerBitStringHasBit(der, kuTlv, 5)
+									}
+								}
+							} else if eOid == "2.5.29.37" {
+								// ExtKeyUsage SEQUENCE OF OID
+								if let .Ok(ekuSeq) = ReadDerTlv(der, valTlv.valueStart, valTlv.valueEnd) {
+									if ekuSeq.tag == 0x30 as U8 {
+										hasExtKeyUsage = true
+										var ep = ekuSeq.valueStart
+										for ep < ekuSeq.valueEnd {
+											let oidTlv = match ReadDerTlv(der, ep, ekuSeq.valueEnd) {
+												.Ok(t) => t
+												.Err(_) => break
+											}
+											if oidTlv.tag == 0x06 as U8 {
+												let oid = DecodeDerOid(der, oidTlv.valueStart, oidTlv.valueEnd).Ok() ?? ""
+												if oid == "1.3.6.1.5.5.7.3.1" {
+													extKeyUsageServerAuth = true
+												}
+												if oid == "1.3.6.1.5.5.7.3.2" {
+													extKeyUsageClientAuth = true
+												}
+												if oid == "2.5.29.37.0" {
+													extKeyUsageAny = true
+												}
+											}
+											ep = oidTlv.nextPos
 										}
 									}
 								}
@@ -591,6 +678,16 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 		sanDns: sanDns
 		sanIps: sanIps
 		isCa: isCa
+		hasPathLen: hasPathLen
+		pathLen: pathLen
+		hasKeyUsage: hasKeyUsage
+		keyUsageDigitalSignature: keyUsageDigitalSignature
+		keyUsageKeyEncipherment: keyUsageKeyEncipherment
+		keyUsageKeyCertSign: keyUsageKeyCertSign
+		hasExtKeyUsage: hasExtKeyUsage
+		extKeyUsageServerAuth: extKeyUsageServerAuth
+		extKeyUsageClientAuth: extKeyUsageClientAuth
+		extKeyUsageAny: extKeyUsageAny
 	})
 }
 
@@ -794,14 +891,57 @@ fun CheckValidity(cert: X509Cert, nowUnix: I64) -> Bool {
 	nowUnix >= cert.notBeforeUnix && nowUnix <= cert.notAfterUnix
 }
 
+/// Options for X.509 chain verification.
+pub struct X509VerifyOptions {
+	/// Skip ExtendedKeyUsage serverAuth check on the leaf certificate.
+	pub skipServerAuthEku: Bool
+	/// Skip KeyUsage checks on the leaf and CA certificates.
+	pub skipKeyUsage: Bool
+}
+
+def X509VerifyOptions {
+	/// Default verification options: serverAuth EKU and keyUsage checks enabled.
+	pub fun Default() -> X509VerifyOptions {
+		X509VerifyOptions{ skipServerAuthEku: false; skipKeyUsage: false }
+	}
+}
+
+fun CheckLeafUsage(leaf: X509Cert, opts: X509VerifyOptions) -> Unit ! String {
+	if leaf.hasExtKeyUsage && !opts.skipServerAuthEku {
+		if !leaf.extKeyUsageServerAuth && !leaf.extKeyUsageAny {
+			return .Err("tls: x509: leaf certificate ExtendedKeyUsage does not permit serverAuth")
+		}
+	}
+	if leaf.hasKeyUsage && !opts.skipKeyUsage {
+		if !leaf.keyUsageDigitalSignature {
+			return .Err("tls: x509: leaf certificate KeyUsage does not permit digitalSignature")
+		}
+	}
+	.Ok(.())
+}
+
+fun CheckIssuerUsage(issuer: X509Cert, opts: X509VerifyOptions) -> Unit ! String {
+	if issuer.hasKeyUsage && !opts.skipKeyUsage && !issuer.keyUsageKeyCertSign {
+		return .Err("tls: x509: CA certificate KeyUsage does not permit keyCertSign")
+	}
+	.Ok(.())
+}
+
 /// Verifies a certificate chain `[leaf, intermediate..., ...]` against trusted `roots`,
-/// optional `hostname` (skipped if `""`), and optional Unix timestamp `nowUnix` (skipped if `<= 0`).
+/// optional `hostname` (skipped if `""`), and optional Unix timestamp `nowUnix` (skipped if `<= 0`),
+/// using default options (serverAuth EKU and KeyUsage checks enabled).
 pub fun VerifyCertificateChain(chain: List[X509Cert], roots: List[X509Cert], hostname: String, nowUnix: I64) -> Unit ! String {
+	VerifyCertificateChainWithOptions(chain, roots, hostname, nowUnix, X509VerifyOptions.Default())
+}
+
+/// Verifies a certificate chain with explicit `X509VerifyOptions` (EKU/KeyUsage/pathLen checks).
+pub fun VerifyCertificateChainWithOptions(chain: List[X509Cert], roots: List[X509Cert], hostname: String, nowUnix: I64, opts: X509VerifyOptions) -> Unit ! String {
 	if chain.Len() == 0 { return .Err("tls: x509: empty certificate chain") }
 	let leaf = chain[0]
 	if !CheckValidity(leaf, nowUnix) {
 		return .Err("tls: x509: leaf certificate expired or not yet valid")
 	}
+	try CheckLeafUsage(leaf, opts)
 	if hostname.Len() > 0 && !VerifyHostname(leaf, hostname) {
 		return .Err("tls: x509: certificate does not match hostname " + hostname)
 	}
@@ -822,6 +962,10 @@ pub fun VerifyCertificateChain(chain: List[X509Cert], roots: List[X509Cert], hos
 		// Check if any trusted root signed `cur`
 		for root in roots {
 			if ConstantTimeEqual(cur.issuerRaw, root.subjectRaw) && CheckValidity(root, nowUnix) {
+				try CheckIssuerUsage(root, opts)
+				if root.hasPathLen && idx > root.pathLen {
+					return .Err("tls: x509: pathLenConstraint exceeded")
+				}
 				if VerifyCertSignature(cur, root) { return .Ok(.()) }
 			}
 		}
@@ -832,6 +976,10 @@ pub fun VerifyCertificateChain(chain: List[X509Cert], roots: List[X509Cert], hos
 		let parent = chain[idx + 1]
 		if !parent.isCa {
 			return .Err("tls: x509: intermediate certificate is not a CA")
+		}
+		try CheckIssuerUsage(parent, opts)
+		if parent.hasPathLen && idx > parent.pathLen {
+			return .Err("tls: x509: pathLenConstraint exceeded")
 		}
 		if !ConstantTimeEqual(cur.issuerRaw, parent.subjectRaw) {
 			return .Err("tls: x509: issuer/subject mismatch in certificate chain")
@@ -899,6 +1047,12 @@ fun ParseIpv4ToBytes(ip: String) -> List[U8] ! String {
 /// Valid from `2020-01-01T00:00:00Z` to `2049-12-31T23:59:59Z` with `BasicConstraints CA:TRUE`
 /// and optional SAN DNS names and IPv4 addresses.
 pub fun BuildSelfSignedEd25519CertDer(kp: Ed25519KeyPair, cn: String, sanDns: List[String], sanIps: List[String]) -> List[U8] ! String {
+	BuildSelfSignedEd25519CertDerWithExtensions(kp, cn, sanDns, sanIps, -1, false, false, -1)
+}
+
+/// Builds a self-signed X.509 v3 Ed25519 certificate with optional KeyUsage bits, EKU serverAuth/clientAuth,
+/// and BasicConstraints pathLenConstraint (`-1` omits the field/extension flags false).
+pub fun BuildSelfSignedEd25519CertDerWithExtensions(kp: Ed25519KeyPair, cn: String, sanDns: List[String], sanIps: List[String], keyUsageBits: I64, ekuServerAuth: Bool, ekuClientAuth: Bool, pathLen: I64) -> List[U8] ! String {
 	let tbsContent: List[U8] = []
 
 	// [0] EXPLICIT version v3 (INTEGER 2)
@@ -922,11 +1076,73 @@ pub fun BuildSelfSignedEd25519CertDer(kp: Ed25519KeyPair, cn: String, sanDns: Li
 
 	// Extensions [3] EXPLICIT SEQUENCE OF Extension
 	let extsContent: List[U8] = []
-	// BasicConstraints (2.5.29.19): CA=TRUE, critical=TRUE
+	// BasicConstraints (2.5.29.19): CA=TRUE, optional pathLenConstraint, critical=TRUE
 	let bcOid: List[U8] = [0x06 as U8, 0x03 as U8, 0x55 as U8, 0x1D as U8, 0x13 as U8]
 	let bcCrit: List[U8] = [0x01 as U8, 0x01 as U8, 0xFF as U8]
-	let bcVal = DerWrap(0x04 as U8, DerWrap(0x30 as U8, [0x01 as U8, 0x01 as U8, 0xFF as U8]))
+	let bcInner: List[U8] = [0x01 as U8, 0x01 as U8, 0xFF as U8]
+	if pathLen >= 0 {
+		let plDer = DerEncodeInteger([pathLen as U8])
+		AppendBytes(bcInner, plDer)
+	}
+	let bcVal = DerWrap(0x04 as U8, DerWrap(0x30 as U8, bcInner))
 	AppendBytes(extsContent, DerWrap(0x30 as U8, ConcatBytes(ConcatBytes(bcOid, bcCrit), bcVal)))
+
+	// KeyUsage (2.5.29.15) if requested (bit 0 digitalSignature, bit 2 keyEncipherment, bit 5 keyCertSign)
+	if keyUsageBits >= 0 {
+		let kuOid: List[U8] = [0x06 as U8, 0x03 as U8, 0x55 as U8, 0x1D as U8, 0x0F as U8]
+		var nBytes: I64 = 1
+		if keyUsageBits > 0xFF {
+			nBytes = 2
+		}
+		var highest: I64 = -1
+		var bi: I64 = 0
+		for bi < nBytes * 8 {
+			if keyUsageBits >> bi & 1 != 0 {
+				highest = bi
+			}
+			bi += 1
+		}
+		if highest >= 0 {
+			let needed = highest / 8 + 1
+			if needed < nBytes {
+				nBytes = needed
+			}
+		}
+		let unused: I64 = if highest < 0 { 0 } else { nBytes * 8 - (highest + 1) }
+		let kuBitsContent: List[U8] = [unused as U8]
+		var byteIdx: I64 = 0
+		for byteIdx < nBytes {
+			var v: I64 = 0
+			var bitInByte: I64 = 0
+			for bitInByte < 8 {
+				let logicalBit = byteIdx * 8 + bitInByte
+				if keyUsageBits >> logicalBit & 1 != 0 {
+					v = v | 0x80 >> bitInByte
+				}
+				bitInByte += 1
+			}
+			kuBitsContent.Push(v as U8)
+			byteIdx += 1
+		}
+		let kuVal = DerWrap(0x04 as U8, DerWrap(0x03 as U8, kuBitsContent))
+		AppendBytes(extsContent, DerWrap(0x30 as U8, ConcatBytes(ConcatBytes(kuOid, bcCrit), kuVal)))
+	}
+
+	// ExtendedKeyUsage (2.5.29.37) if serverAuth or clientAuth requested
+	if ekuServerAuth || ekuClientAuth {
+		let ekuOid: List[U8] = [0x06 as U8, 0x03 as U8, 0x55 as U8, 0x1D as U8, 0x25 as U8]
+		let ekuList: List[U8] = []
+		if ekuServerAuth {
+			// 1.3.6.1.5.5.7.3.1
+			AppendBytes(ekuList, [0x06 as U8, 0x08 as U8, 0x2B as U8, 0x06 as U8, 0x01 as U8, 0x05 as U8, 0x05 as U8, 0x07 as U8, 0x03 as U8, 0x01 as U8])
+		}
+		if ekuClientAuth {
+			// 1.3.6.1.5.5.7.3.2
+			AppendBytes(ekuList, [0x06 as U8, 0x08 as U8, 0x2B as U8, 0x06 as U8, 0x01 as U8, 0x05 as U8, 0x05 as U8, 0x07 as U8, 0x03 as U8, 0x02 as U8])
+		}
+		let ekuVal = DerWrap(0x04 as U8, DerWrap(0x30 as U8, ekuList))
+		AppendBytes(extsContent, DerWrap(0x30 as U8, ConcatBytes(ekuOid, ekuVal)))
+	}
 
 	// SubjectAltName (2.5.29.17) if any DNS or IP SANs provided
 	if sanDns.Len() > 0 || sanIps.Len() > 0 {
