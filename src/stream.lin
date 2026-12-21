@@ -283,24 +283,24 @@ def TlsStream {
 			return .Ok(empty)
 		}
 		if self.closedBox[0] { return .Err("tls: stream is closed") }
+		var consecutiveCcs: I64 = 0
 		for self.appOff >= self.appBuf.Len() {
 			if self.eof {
 				let empty: List[U8] = []
 				return .Ok(empty)
 			}
-			// Only close_notify is a clean EOF; an abrupt TCP close/truncation is an error.
+			// Only encrypted close_notify is a clean EOF; an abrupt TCP close/truncation or plaintext alert is an error.
 			let rec = try self.wire.ReadRawRecord()
-			if rec.contentType == CONTENT_CHANGE_CIPHER_SPEC { continue }
+			if rec.contentType == CONTENT_CHANGE_CIPHER_SPEC {
+				consecutiveCcs += 1
+				if consecutiveCcs > 2 {
+					return .Err("tls: unexpected_message: too many consecutive ChangeCipherSpec records")
+				}
+				continue
+			}
+			consecutiveCcs = 0
 			if rec.contentType == CONTENT_ALERT {
-				if rec.payload.Len() >= 2 && rec.payload[1] == ALERT_CLOSE_NOTIFY {
-					self.eof = true
-					let empty: List[U8] = []
-					return .Ok(empty)
-				}
-				if rec.payload.Len() >= 2 {
-					return .Err("tls: peer alert: " + AlertDescriptionName(rec.payload[1]))
-				}
-				return .Err("tls: peer sent alert")
+				return .Err("tls: unexpected_message: plaintext alert received after handshake")
 			}
 			if rec.contentType != CONTENT_APPLICATION_DATA {
 				return .Err("tls: unexpected record type " + I64ToString(rec.contentType as I64))

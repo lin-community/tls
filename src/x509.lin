@@ -219,6 +219,7 @@ pub struct X509Cert {
 	pub notBeforeUnix: I64
 	pub notAfterUnix: I64
 	pub publicKey: PublicKey
+	pub hasSan: Bool
 	pub sanDns: List[String]
 	pub sanIps: List[String]
 	pub isCa: Bool
@@ -459,6 +460,7 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 	if sigAlg.tag != 0x30 as U8 {
 		return .Err("tls: x509: expected signatureAlgorithm SEQUENCE")
 	}
+	let sigAlgRaw = SliceBytes(der, sigAlg.tlvStart, sigAlg.nextPos)
 	let sigAlgOidTlv = try ReadDerTlv(der, sigAlg.valueStart, sigAlg.valueEnd)
 	if sigAlgOidTlv.tag != 0x06 as U8 {
 		return .Err("tls: x509: expected signatureAlgorithm OID")
@@ -495,6 +497,13 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 
 	// signature AlgorithmIdentifier (inside TBS)
 	let tbsSigAlg = try ReadDerTlv(der, pos, tbs.valueEnd)
+	if tbsSigAlg.tag != 0x30 as U8 {
+		return .Err("tls: x509: expected tbsCertificate signature SEQUENCE")
+	}
+	let tbsSigAlgRaw = SliceBytes(der, tbsSigAlg.tlvStart, tbsSigAlg.nextPos)
+	if !ConstantTimeEqual(tbsSigAlgRaw, sigAlgRaw) {
+		return .Err("tls: x509: tbsCertificate signatureAlgorithm does not match outer signatureAlgorithm")
+	}
 	pos = tbsSigAlg.nextPos
 
 	// issuer Name
@@ -532,6 +541,7 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 	pos = spkiTlv.nextPos
 
 	// Optional fields: issuerUniqueID [1], subjectUniqueID [2], extensions [3]
+	var hasSan = false
 	let sanDns: List[String] = []
 	let sanIps: List[String] = []
 	var isCa = false
@@ -559,12 +569,21 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 						let eOid = DecodeDerOid(der, eOidTlv.valueStart, eOidTlv.valueEnd).Ok() ?? ""
 						var next = eOidTlv.nextPos
 						var valTlv = try ReadDerTlv(der, next, ext.valueEnd)
-						// Skip optional critical BOOLEAN (0x01)
+						var isCritical = false
+						// Parse optional critical BOOLEAN (0x01)
 						if valTlv.tag == 0x01 as U8 {
+							if valTlv.valueEnd - valTlv.valueStart != 1 {
+								return .Err("tls: x509: invalid extension critical BOOLEAN length")
+							}
+							isCritical = der[valTlv.valueStart] != 0 as U8
 							valTlv = try ReadDerTlv(der, valTlv.nextPos, ext.valueEnd)
+						}
+						if isCritical && eOid != "2.5.29.17" && eOid != "2.5.29.19" && eOid != "2.5.29.15" && eOid != "2.5.29.37" {
+							return .Err("tls: x509: unsupported critical extension " + eOid)
 						}
 						if valTlv.tag == 0x04 as U8 {
 							if eOid == "2.5.29.17" {
+								hasSan = true
 								// Subject Alternative Name: SEQUENCE OF GeneralName
 								if let .Ok(sanSeq) = ReadDerTlv(der, valTlv.valueStart, valTlv.valueEnd) {
 									if sanSeq.tag == 0x30 as U8 {
@@ -675,6 +694,7 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 		notBeforeUnix: notBeforeUnix
 		notAfterUnix: notAfterUnix
 		publicKey: publicKey
+		hasSan: hasSan
 		sanDns: sanDns
 		sanIps: sanIps
 		isCa: isCa
@@ -833,16 +853,15 @@ pub fun MatchDnsName(patternIn: String, hostIn: String) -> Bool {
 /// Verifies that `cert` is valid for `host` (DNS name or IPv4 literal) per RFC 6125.
 pub fun VerifyHostname(cert: X509Cert, host: String) -> Bool {
 	if host.Len() == 0 { return false }
+	let hasAnySan = cert.hasSan || cert.sanDns.Len() > 0 || cert.sanIps.Len() > 0
 	if IsIpv4Literal(host) {
 		for ip in cert.sanIps {
 			if ip == host { return true }
 		}
-		if cert.sanIps.Len() == 0 && cert.sanDns.Len() == 0 && cert.subjectCn == host {
-			return true
-		}
+		if !hasAnySan && cert.subjectCn == host { return true }
 		return false
 	}
-	if cert.sanDns.Len() > 0 {
+	if hasAnySan {
 		for dns in cert.sanDns {
 			if MatchDnsName(dns, host) { return true }
 		}

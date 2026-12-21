@@ -1206,6 +1206,410 @@ fun TestAlpnMismatchRejected(t: ^testing.Test) {
 }
 
 // ============================================================================
+// Security Regression Tests: Plaintext Alert / CCS Bound & X.509 Hardening
+// ============================================================================
+
+fun BuildCustomCertDerForTest(kp: Ed25519KeyPair, cn: String, extraExtDer: List[U8], outerSigAlgDer: List[U8]) -> List[U8] ! String {
+	let tbsContent: List[U8] = []
+	AppendBytes(tbsContent, DerWrap(0xA0 as U8, DerEncodeInteger([2 as U8])))
+	AppendBytes(tbsContent, DerEncodeInteger([1 as U8]))
+	let edAlg = DerEncodeAlgIdEd25519()
+	AppendBytes(tbsContent, edAlg)
+	let name = DerEncodeNameCn(cn)
+	AppendBytes(tbsContent, name)
+	let valContent = ConcatBytes(DerEncodeGeneralizedTime("20200101000000Z"), DerEncodeGeneralizedTime("20491231235959Z"))
+	AppendBytes(tbsContent, DerWrap(0x30 as U8, valContent))
+	AppendBytes(tbsContent, name)
+	let spki = DerWrap(0x30 as U8, ConcatBytes(edAlg, DerEncodeBitString(kp.publicKey)))
+	AppendBytes(tbsContent, spki)
+
+	let extsContent: List[U8] = []
+	let bcOid: List[U8] = [0x06 as U8, 0x03 as U8, 0x55 as U8, 0x1D as U8, 0x13 as U8]
+	let bcCrit: List[U8] = [0x01 as U8, 0x01 as U8, 0xFF as U8]
+	let bcInner: List[U8] = [0x01 as U8, 0x01 as U8, 0xFF as U8]
+	let bcVal = DerWrap(0x04 as U8, DerWrap(0x30 as U8, bcInner))
+	AppendBytes(extsContent, DerWrap(0x30 as U8, ConcatBytes(ConcatBytes(bcOid, bcCrit), bcVal)))
+	if extraExtDer.Len() > 0 {
+		AppendBytes(extsContent, extraExtDer)
+	}
+	AppendBytes(tbsContent, DerWrap(0xA3 as U8, DerWrap(0x30 as U8, extsContent)))
+
+	let tbsDer = DerWrap(0x30 as U8, tbsContent)
+	let sig = try Ed25519Sign(kp.seed, tbsDer)
+	let outerAlg = if outerSigAlgDer.Len() > 0 { outerSigAlgDer } else { edAlg }
+
+	let certContent: List[U8] = []
+	AppendBytes(certContent, tbsDer)
+	AppendBytes(certContent, outerAlg)
+	AppendBytes(certContent, DerEncodeBitString(sig))
+	.Ok(DerWrap(0x30 as U8, certContent))
+}
+
+@Test
+fun TestPlaintextCloseNotifyAndExcessiveCcsRejected(t: ^testing.Test) {
+	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	srvCfg.enablePostQuantum = false
+	let rootCert = match ParseX509Der(srvCfg.certChainDer[0]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	// Case 1: Plaintext close_notify alert injected after handshake MUST be rejected (not clean EOF)
+	var l1 = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port1 = l1.Port()
+	let srv1 = spawn {
+		let tcp = match l1.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var s = match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(v) => v
+			.Err(_) => return false
+		}
+		let req = match s.ReadString(64) {
+			.Ok(v) => v
+			.Err(_) => return false
+		}
+		if req != "ping" { return false }
+		// Inject unencrypted TLS alert record containing close_notify directly over TCP
+		let rawAlert = EncodePlaintextRecord(CONTENT_ALERT, 0x0303, [ALERT_WARNING, ALERT_CLOSE_NOTIFY])
+		match SendAllTcp(tcp, rawAlert) {
+			.Ok(_) => {}
+			.Err(_) => return false
+		}
+		// Keep TCP open until client rejects the plaintext alert and closes
+		match tcp.Recv(1) {
+			.Ok(_) => {}
+			.Err(_) => {}
+		}
+		var tc = tcp
+		tc.Close()
+		true
+	}
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.rootCas = [rootCert]
+	cliCfg.enablePostQuantum = false
+	var cli1 = match TlsClient.Connect("localhost", port1, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			l1.Close()
+			_ = srv1.Join()
+			t.Fail(e)
+			return
+		}
+	}
+	match cli1.WriteString("ping") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e)
+	}
+	match cli1.ReadString(64) {
+		.Ok(v) => t.Fail("plaintext close_notify must be rejected, got clean read: '" + v + "'")
+		.Err(e) => t.Assert(e.Contains("plaintext alert"), "expected plaintext alert error, got: " + e)
+	}
+	cli1.Close()
+	t.Assert(srv1.Join(), "plaintext close_notify server failed")
+	l1.Close()
+
+	// Case 2: <= 2 consecutive CCS records tolerated, encrypted close_notify still yields clean EOF
+	var l2 = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port2 = l2.Port()
+	let srv2 = spawn {
+		let tcp = match l2.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var s = match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(v) => v
+			.Err(_) => return false
+		}
+		let req = match s.ReadString(64) {
+			.Ok(v) => v
+			.Err(_) => return false
+		}
+		if req != "hello" { return false }
+		let ccsRec = EncodePlaintextRecord(CONTENT_CHANGE_CIPHER_SPEC, 0x0303, [1 as U8])
+		match SendAllTcp(tcp, ConcatBytes(ccsRec, ccsRec)) {
+			.Ok(_) => {}
+			.Err(_) => return false
+		}
+		match s.WriteString("world") {
+			.Ok(_) => {}
+			.Err(_) => return false
+		}
+		s.Close()
+		true
+	}
+	var cli2 = match TlsClient.Connect("localhost", port2, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			l2.Close()
+			_ = srv2.Join()
+			t.Fail(e)
+			return
+		}
+	}
+	match cli2.WriteString("hello") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e)
+	}
+	let resp2 = match cli2.ReadString(64) {
+		.Ok(v) => v
+		.Err(e) => {
+			cli2.Close()
+			l2.Close()
+			_ = srv2.Join()
+			t.Fail("expected data after 2 CCS records, got error: " + e)
+			return
+		}
+	}
+	t.Equal(resp2, "world")
+	let eof2 = match cli2.ReadString(64) {
+		.Ok(v) => v
+		.Err(e) => {
+			cli2.Close()
+			l2.Close()
+			_ = srv2.Join()
+			t.Fail("expected clean EOF on encrypted close_notify, got error: " + e)
+			return
+		}
+	}
+	t.Equal(eof2, "")
+	cli2.Close()
+	t.Assert(srv2.Join(), "encrypted close_notify server failed")
+	l2.Close()
+
+	// Case 3: > 2 consecutive plaintext CCS records MUST be rejected
+	var l3 = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port3 = l3.Port()
+	let srv3 = spawn {
+		let tcp = match l3.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var s = match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(v) => v
+			.Err(_) => return false
+		}
+		let req = match s.ReadString(64) {
+			.Ok(v) => v
+			.Err(_) => return false
+		}
+		if req != "ccs" { return false }
+		let ccsRec = EncodePlaintextRecord(CONTENT_CHANGE_CIPHER_SPEC, 0x0303, [1 as U8])
+		let threeCcs = ConcatBytes(ConcatBytes(ccsRec, ccsRec), ccsRec)
+		match SendAllTcp(tcp, threeCcs) {
+			.Ok(_) => {}
+			.Err(_) => return false
+		}
+		match tcp.Recv(1) {
+			.Ok(_) => {}
+			.Err(_) => {}
+		}
+		var tc = tcp
+		tc.Close()
+		true
+	}
+	var cli3 = match TlsClient.Connect("localhost", port3, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			l3.Close()
+			_ = srv3.Join()
+			t.Fail(e)
+			return
+		}
+	}
+	match cli3.WriteString("ccs") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e)
+	}
+	match cli3.ReadString(64) {
+		.Ok(v) => t.Fail("3 consecutive CCS records must be rejected, got: '" + v + "'")
+		.Err(e) => t.Assert(e.Contains("ChangeCipherSpec"), "expected ChangeCipherSpec error, got: " + e)
+	}
+	cli3.Close()
+	t.Assert(srv3.Join(), "CCS flood server failed")
+	l3.Close()
+}
+
+@Test
+fun TestX509UnknownCriticalExtensionRejected(t: ^testing.Test) {
+	let kp = match Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	// NameConstraints OID 2.5.29.30 -> 06 03 55 1D 1E
+	let ncOid: List[U8] = [0x06 as U8, 0x03 as U8, 0x55 as U8, 0x1D as U8, 0x1E as U8]
+	let critTrue: List[U8] = [0x01 as U8, 0x01 as U8, 0xFF as U8]
+	let critFalse: List[U8] = [0x01 as U8, 0x01 as U8, 0x00 as U8]
+	let ncVal = DerWrap(0x04 as U8, DerWrap(0x30 as U8, []))
+
+	// Critical NameConstraints extension MUST be rejected
+	let critExt = DerWrap(0x30 as U8, ConcatBytes(ConcatBytes(ncOid, critTrue), ncVal))
+	let critDer = match BuildCustomCertDerForTest(kp, "nc-crit.local", critExt, []) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	match ParseX509Der(critDer) {
+		.Ok(_) => t.Fail("unknown critical extension 2.5.29.30 must be rejected")
+		.Err(e) => t.Assert(e.Contains("2.5.29.30") && e.Contains("critical"), "expected critical extension error for 2.5.29.30, got: " + e)
+	}
+
+	// Non-critical NameConstraints (explicit critical = FALSE) MUST be accepted
+	let nonCritFalseExt = DerWrap(0x30 as U8, ConcatBytes(ConcatBytes(ncOid, critFalse), ncVal))
+	let nonCritFalseDer = match BuildCustomCertDerForTest(kp, "nc-false.local", nonCritFalseExt, []) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	match ParseX509Der(nonCritFalseDer) {
+		.Ok(c) => t.Equal(c.subjectCn, "nc-false.local")
+		.Err(e) => t.Fail("non-critical extension (critical=FALSE) should be accepted: " + e)
+	}
+
+	// Non-critical NameConstraints (critical omitted) MUST be accepted
+	let nonCritOmitExt = DerWrap(0x30 as U8, ConcatBytes(ncOid, ncVal))
+	let nonCritOmitDer = match BuildCustomCertDerForTest(kp, "nc-omit.local", nonCritOmitExt, []) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	match ParseX509Der(nonCritOmitDer) {
+		.Ok(c) => t.Equal(c.subjectCn, "nc-omit.local")
+		.Err(e) => t.Fail("non-critical extension (critical omitted) should be accepted: " + e)
+	}
+}
+
+@Test
+fun TestX509MismatchedTbsSigAlgRejected(t: ^testing.Test) {
+	let kp = match Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	// Different OID in outer signatureAlgorithm (ecdsa-with-SHA256 1.2.840.10045.4.3.2) vs TBS Ed25519
+	let ecdsaSha256Oid: List[U8] = [0x06 as U8, 0x08 as U8, 0x2A as U8, 0x86 as U8, 0x48 as U8, 0xCE as U8, 0x3D as U8, 0x04 as U8, 0x03 as U8, 0x02 as U8]
+	let outerEcdsaAlg = DerWrap(0x30 as U8, ecdsaSha256Oid)
+	let mismatchOidDer = match BuildCustomCertDerForTest(kp, "mismatch.local", [], outerEcdsaAlg) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	match ParseX509Der(mismatchOidDer) {
+		.Ok(_) => t.Fail("mismatched outer vs TBS signatureAlgorithm OID must be rejected")
+		.Err(e) => t.Assert(e.Contains("signatureAlgorithm"), "expected signatureAlgorithm mismatch error, got: " + e)
+	}
+
+	// Same OID (Ed25519) but different TLV parameters (extra ASN.1 NULL) in outer signatureAlgorithm
+	let edAlgWithNull = DerWrap(0x30 as U8, ConcatBytes(DerEncodeOidEd25519(), [0x05 as U8, 0x00 as U8]))
+	let mismatchParamDer = match BuildCustomCertDerForTest(kp, "mismatch-param.local", [], edAlgWithNull) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	match ParseX509Der(mismatchParamDer) {
+		.Ok(_) => t.Fail("mismatched outer vs TBS signatureAlgorithm TLV parameters must be rejected")
+		.Err(e) => t.Assert(e.Contains("signatureAlgorithm"), "expected signatureAlgorithm mismatch error, got: " + e)
+	}
+}
+
+@Test
+fun TestX509SanIpsOnlyDoesNotFallbackToSubjectCn(t: ^testing.Test) {
+	let kp = match Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	// Cert with CN="example.com" and SAN containing ONLY IP "127.0.0.1" (no DNS SANs)
+	let ipOnlyDer = match BuildSelfSignedEd25519CertDer(kp, "example.com", [], ["127.0.0.1"]) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let ipOnlyCert = match ParseX509Der(ipOnlyDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(ipOnlyCert.hasSan, "cert with sanIps must have hasSan == true")
+	t.Equal(ipOnlyCert.sanDns.Len(), 0)
+	t.Equal(ipOnlyCert.sanIps.Len(), 1)
+	t.Assert(VerifyHostname(ipOnlyCert, "127.0.0.1"), "IP SAN must match 127.0.0.1")
+	t.Assert(!VerifyHostname(ipOnlyCert, "example.com"), "cert with sanIps only must NOT fall back to subjectCn for DNS host")
+	match VerifyCertificateChain([ipOnlyCert], [ipOnlyCert], "example.com", 1750000000) {
+		.Ok(_) => t.Fail("chain verify must reject DNS hostname when only IP SAN is present")
+		.Err(e) => t.Assert(e.Contains("hostname"), "expected hostname error, got: " + e)
+	}
+
+	// Cert with NO SAN extension at all still allows subjectCn fallback
+	let noSanDer = match BuildSelfSignedEd25519CertDer(kp, "example.com", [], []) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let noSanCert = match ParseX509Der(noSanDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!noSanCert.hasSan, "cert without SAN extension must have hasSan == false")
+	t.Assert(VerifyHostname(noSanCert, "example.com"), "cert without SAN extension should match subjectCn")
+}
+
+// ============================================================================
 // Optional Env-Gated Live Interop Tests (OpenSSL 3 / Docker nginx:alpine)
 // ============================================================================
 
