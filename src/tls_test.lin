@@ -1070,13 +1070,31 @@ fun TestServerHelloUnofferedCipherSuiteRejected(t: ^testing.Test) {
 			.Ok(s) => s
 			.Err(_) => return false
 		}
+		// Drain the full ClientHello before replying. Closing with unread request
+		// bytes or before the client consumes the reply can emit a TCP RST on
+		// Windows that discards the ServerHello as a transport error.
+		var hsReader = HandshakeReader.New(WireReader.New(tcp))
+		let chMsg = match hsReader.NextMessage() {
+			.Ok(m) => m
+			.Err(_) => return false
+		}
+		match ParseClientHello(chMsg.body) {
+			.Ok(_) => {}
+			.Err(_) => return false
+		}
 		let rnd = ZeroBytes(32)
 		let sid = ZeroBytes(32)
 		let fakeSh = BuildServerHello(rnd, sid, .TlsAes256GcmSha384, .X25519, ZeroBytes(32))
 		let rec = EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0303, fakeSh)
-		match tcp.Send(BytesToString(rec)) {
+		match SendAllTcp(tcp, rec) {
 			.Ok(_) => {}
 			.Err(_) => return false
+		}
+		// Hold the connection open until the client validates the ServerHello,
+		// rejects the unoffered suite, and closes its side.
+		match tcp.Recv(1) {
+			.Ok(_) => {}
+			.Err(_) => {}
 		}
 		var tc = tcp
 		tc.Close()
