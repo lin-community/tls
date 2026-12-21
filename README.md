@@ -1,6 +1,6 @@
 # tls
 
-Pure-Lin **RFC 8446 TLS 1.3** client, server, X.509 v3 certificate verifier, **X25519MLKEM768** post-quantum hybrid key exchange, and native **HTTPS/1.1** client — cryptographic primitives are shared with `lin-community/crypto` 0.1.3, with zero `std.ffi`/`@Extern`/`@Link` (`[pure]`).
+Pure-Lin **RFC 8446 TLS 1.3** client, server, X.509 v3 certificate verifier, **X25519MLKEM768** post-quantum hybrid key exchange, and native **HTTPS/1.1** client — cryptographic primitives are shared with `lin-community/crypto` 0.1.3 and `lin-community/pqc` 0.1.0, with zero `std.ffi`/`@Extern`/`@Link` (`[pure]`).
 
 ## Features
 
@@ -66,7 +66,7 @@ try cli.WriteString("hello over TLS 1.3!")
 - **Server signing keys (TL-1)**: `TlsServer` currently signs `CertificateVerify` only with Ed25519 (`TlsServerConfig.ed25519Seed` / `FromEd25519Pem` / `SelfSignedEd25519`). ECDSA P-256 and RSA-PSS are supported for **client-side verification** of peer certificates and `CertificateVerify` messages, but the server does not yet expose RSA-PSS or ECDSA P-256 signing keys; public CA-issued RSA/ECDSA server certificates cannot yet be used with the built-in server. Use Ed25519 server certificates (or terminate TLS with a reverse proxy and use this package as a TLS 1.3 client).
 - **ALPN / HTTP**: ALPN protocol negotiation is implemented (`h2`, `http/1.1`, etc.), but the built-in `HttpsGet`/`HttpsPost` HTTP client speaks HTTP/1.1 only and does not implement HTTP/2 framing or HPACK.
 - **Session resumption**: No PSK / session ticket resumption, 0-RTT early data, post-handshake client authentication (`CertificateRequest`), or token binding.
-- **Shared primitives via `lin-community/crypto` 0.1.3**: SHA-256/384/512 (including streaming transcript hashing), HMAC-SHA256/384, HKDF-SHA256/384, AES-128/256-GCM (reusable `AesGcmCipher`), ChaCha20-Poly1305, X25519, and Ed25519 (strict verification) are imported from `lin-community/crypto` 0.1.3 instead of being duplicated here. TLS-specific pieces remain internal: P-256/RSA verification (`p256_rsa.lin`), SHA-3/Keccak for ML-KEM (`sha3.lin`), `BigUint` and endian/byte helpers (`bytes.lin`), and X25519MLKEM768 (`mlkem.lin`).
+- **Shared primitives via `lin-community/crypto` 0.1.3 and `lin-community/pqc` 0.1.0**: SHA-256/384/512 (including streaming transcript hashing), HMAC-SHA256/384, HKDF-SHA256/384, AES-128/256-GCM (reusable `AesGcmCipher`), ChaCha20-Poly1305, X25519, and Ed25519 (strict verification) delegate to `lin-community/crypto` 0.1.3. FIPS 202 SHA-3/SHAKE/Keccak sponge and FIPS 203 ML-KEM-512/768/1024 delegate to `lin-community/pqc` 0.1.0 through preserved public wrappers (`sha3_wrapper.lin`, `mlkem.lin`) so existing `tls.KeccakSponge`/`Sha3_*`/`Shake*`/`MlKem*` callers keep working. TLS-specific pieces remain internal: P-256/RSA verification (`p256_rsa.lin`), `BigUint` and endian/byte helpers (`bytes.lin`), and the X25519MLKEM768 hybrid glue (`mlkem.lin`) combining `pqc` ML-KEM-768 with local X25519.
 
 ## Interoperability & Testing
 

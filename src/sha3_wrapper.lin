@@ -1,0 +1,100 @@
+//! Public FIPS 202 SHA-3 / SHAKE / Keccak sponge API wrappers delegating to `lin-community/pqc` 0.1.0.
+
+import pqc
+
+/// Incremental FIPS 202 Keccak sponge supporting SHA-3 and SHAKE XOF absorb/squeeze streaming.
+pub struct KeccakSponge {
+	inner: pqc.KeccakSponge
+}
+
+def KeccakSponge {
+	/// Creates a new Keccak sponge with the given byte `rate` and domain-separation byte `delim`.
+	pub fun New(rate: I64, delim: U8) -> KeccakSponge {
+		KeccakSponge{ inner: pqc.KeccakSponge.New(rate, delim) }
+	}
+
+	/// Creates a SHA3-256 sponge (rate = 136 bytes, delim = 0x06).
+	pub fun NewSha3_256() -> KeccakSponge {
+		KeccakSponge{ inner: pqc.KeccakSponge.NewSha3_256() }
+	}
+
+	/// Creates a SHA3-512 sponge (rate = 72 bytes, delim = 0x06).
+	pub fun NewSha3_512() -> KeccakSponge {
+		KeccakSponge{ inner: pqc.KeccakSponge.NewSha3_512() }
+	}
+
+	/// Creates a SHAKE128 sponge (rate = 168 bytes, delim = 0x1F).
+	pub fun NewShake128() -> KeccakSponge {
+		KeccakSponge{ inner: pqc.KeccakSponge.NewShake128() }
+	}
+
+	/// Creates a SHAKE256 sponge (rate = 136 bytes, delim = 0x1F).
+	pub fun NewShake256() -> KeccakSponge {
+		KeccakSponge{ inner: pqc.KeccakSponge.NewShake256() }
+	}
+
+	/// Absorbs a single byte into the sponge.
+	pub fun AbsorbByte(var self, b: U8) {
+		self.inner.AbsorbByte(b)
+	}
+
+	/// Absorbs `data` into the sponge.
+	pub fun Absorb(var self, data: List[U8]) {
+		self.inner.Absorb(data)
+	}
+
+	/// Finalizes absorption with FIPS 202 pad10*1 padding and transitions to squeezing.
+	pub fun Finalize(var self) {
+		self.inner.Finalize()
+	}
+
+	/// Squeezes a single output byte from the sponge (auto-finalizes if not yet finalized).
+	pub fun SqueezeByte(var self) -> U8 {
+		self.inner.SqueezeByte()
+	}
+
+	/// Squeezes `outLen` bytes from the sponge (auto-finalizes if not yet finalized).
+	pub fun Squeeze(var self, outLen: I64) -> List[U8] {
+		self.inner.Squeeze(outLen)
+	}
+}
+
+/// Computes the FIPS 202 SHA3-256 digest (32 bytes) of `data`.
+pub fun Sha3_256(data: List[U8]) -> List[U8] {
+	pqc.Sha3_256(data)
+}
+
+/// Computes the FIPS 202 SHA3-256 digest of `data` as a 64-character lowercase hex string.
+pub fun Sha3_256Hex(data: List[U8]) -> String {
+	pqc.Sha3_256Hex(data)
+}
+
+/// Computes the FIPS 202 SHA3-512 digest (64 bytes) of `data`.
+pub fun Sha3_512(data: List[U8]) -> List[U8] {
+	pqc.Sha3_512(data)
+}
+
+/// Computes the FIPS 202 SHA3-512 digest of `data` as a 128-character lowercase hex string.
+pub fun Sha3_512Hex(data: List[U8]) -> String {
+	pqc.Sha3_512Hex(data)
+}
+
+/// Computes the FIPS 202 SHAKE128 extendable-output digest of length `outLen` bytes.
+pub fun Shake128(data: List[U8], outLen: I64) -> List[U8] {
+	pqc.Shake128(data, outLen)
+}
+
+/// Computes the FIPS 202 SHAKE128 digest of length `outLen` bytes as lowercase hex.
+pub fun Shake128Hex(data: List[U8], outLen: I64) -> String {
+	pqc.Shake128Hex(data, outLen)
+}
+
+/// Computes the FIPS 202 SHAKE256 extendable-output digest of length `outLen` bytes.
+pub fun Shake256(data: List[U8], outLen: I64) -> List[U8] {
+	pqc.Shake256(data, outLen)
+}
+
+/// Computes the FIPS 202 SHAKE256 digest of length `outLen` bytes as lowercase hex.
+pub fun Shake256Hex(data: List[U8], outLen: I64) -> String {
+	pqc.Shake256Hex(data, outLen)
+}

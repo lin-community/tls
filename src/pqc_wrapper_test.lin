@@ -1,0 +1,185 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun SeqBytesTls(start: I64, count: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < count {
+		out.Push((start + i) as U8)
+		i += 1
+	}
+	out
+}
+
+fun RepeatByteTls(b: U8, count: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < count {
+		out.Push(b)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestSha3ShakePublicWrapperVectors(t: ^testing.Test) {
+	let empty: List[U8] = []
+	t.Equal(Sha3_256Hex(empty), "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a")
+	t.Equal(Sha3_512Hex(empty), "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26")
+	t.Equal(Shake128Hex(empty, 64), "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef263cb1eea988004b93103cfb0aeefd2a686e01fa4a58e8a3639ca8a1e3f9ae57e2")
+	t.Equal(Shake256Hex(empty, 64), "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be")
+
+	let abc = StringToBytes("abc")
+	t.Equal(BytesToHex(Sha3_256(abc)), "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532")
+	t.Equal(BytesToHex(Sha3_512(abc)), "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0")
+	t.Equal(Shake128Hex(abc, 64), "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc844c50af32acd3f2cdd066568706f509bc1bdde58295dae3f891a9a0fca578378")
+	t.Equal(Shake256Hex(abc, 64), "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e4")
+	t.Equal(BytesToHex(Shake128(abc, 64)), Shake128Hex(abc, 64))
+	t.Equal(BytesToHex(Shake256(abc, 64)), Shake256Hex(abc, 64))
+
+	// Multi-block input crossing SHA-3 rates 72 / 136 / 168
+	let blk200 = RepeatByteTls(0xA3 as U8, 200)
+	t.Equal(Sha3_256Hex(blk200), "79f38adec5c20307a98ef76e8324afbfd46cfd81b22e3973c65fa1bd9de31787")
+	t.Equal(Sha3_512Hex(blk200), "e76dfad22084a8b1467fcf2ffa58361bec7628edf5f3fdc0e4805dc48caeeca81b7c13c30adf52a3659584739a2df46be589c51ca1a4a8416df6545a1ce8ba00")
+
+	// Incremental KeccakSponge wrapper: Absorb/AbsorbByte/Finalize/Squeeze/SqueezeByte
+	let msg = StringToBytes("post-quantum-lin")
+	let expected = Shake128(msg, 100)
+	var sp = KeccakSponge.NewShake128()
+	sp.Absorb(SliceBytes(msg, 0, 5))
+	sp.AbsorbByte(msg[5])
+	sp.Absorb(SliceBytes(msg, 6, msg.Len()))
+	sp.Finalize()
+	let streamed: List[U8] = []
+	for b in sp.Squeeze(40) {
+		streamed.Push(b)
+	}
+	var k: I64 = 0
+	for k < 10 {
+		streamed.Push(sp.SqueezeByte())
+		k += 1
+	}
+	for b in sp.Squeeze(50) {
+		streamed.Push(b)
+	}
+	t.Assert(ConstantTimeEqual(streamed, expected), "KeccakSponge wrapper streaming must equal one-shot Shake128")
+
+	// Generic New(rate, delim) and SHA3 sponge constructors
+	var generic = KeccakSponge.New(168, 0x1F as U8)
+	generic.Absorb(msg)
+	var sha3Sp = KeccakSponge.NewSha3_256()
+	sha3Sp.Absorb(msg)
+	t.Equal(BytesToHex(generic.Squeeze(64)), BytesToHex(Shake128(msg, 64)))
+	t.Equal(BytesToHex(sha3Sp.Squeeze(32)), BytesToHex(Sha3_256(msg)))
+	var sha3_512Sp = KeccakSponge.NewSha3_512()
+	sha3_512Sp.Absorb(abc)
+	t.Equal(BytesToHex(sha3_512Sp.Squeeze(64)), BytesToHex(Sha3_512(abc)))
+	var shake256Sp = KeccakSponge.NewShake256()
+	shake256Sp.Absorb(abc)
+	t.Equal(BytesToHex(shake256Sp.Squeeze(64)), Shake256Hex(abc, 64))
+}
+
+@Test
+fun TestMlKemPublicWrapperKatAndErrors(t: ^testing.Test) {
+	let p = MlKemParams.MlKem768()
+	t.Equal(p.name, "ML-KEM-768")
+	t.Equal(p.ekSize, 1184)
+	t.Equal(p.dkSize, 2400)
+	t.Equal(p.ctSize, 1088)
+	t.Equal(p.sharedSecretSize, 32)
+	t.Equal(MlKemParams.MlKem512().ekSize, 800)
+	t.Equal(MlKemParams.MlKem1024().ekSize, 1568)
+
+	// FIPS 203 ML-KEM-768 known-answer vector (cross-verified against Go crypto/mlkem)
+	let d = SeqBytesTls(0x00, 32)
+	let z = SeqBytesTls(0x20, 32)
+	let m = SeqBytesTls(0x40, 32)
+	let kp = match MlKemKeyGenInternal(p, d, z) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(kp.ek.Len(), 1184)
+	t.Equal(kp.dk.Len(), 2400)
+	t.Equal(Sha3_256Hex(kp.ek), "a24e16d8f8f9383a95b77050f4d9fd2f5733eec1d63ef3c23ebf9918173669a7")
+	t.Equal(Sha3_256Hex(kp.dk), "1149f17c3c4ac6ab1e3e2d9d8bd0171355ac0fa31bb8855c48ceade874c0864b")
+
+	let enc = match MlKemEncapsInternal(p, kp.ek, m) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(enc.ciphertext.Len(), 1088)
+	t.Equal(Sha3_256Hex(enc.ciphertext), "b4cfbd24cef67afd3764276c6980e0f88f8e9ca57f59b7f12fe1a9c1e72f4710")
+	t.Equal(BytesToHex(enc.sharedSecret), "9cddd089ffe70e3996e76f7c8d06746df34d07e8657bc0fcf2bb0e1c3084aea1")
+
+	let ss = match MlKemDecapsInternal(p, kp.dk, enc.ciphertext) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(ss), "9cddd089ffe70e3996e76f7c8d06746df34d07e8657bc0fcf2bb0e1c3084aea1")
+
+	let badCt = SliceBytes(enc.ciphertext, 0, enc.ciphertext.Len())
+	badCt.Set(0, badCt[0] ^ 0x01 as U8)
+	let ssRej = match MlKemDecapsInternal(p, kp.dk, badCt) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(ssRej), "dcfc80c6db46ff7028e3a4398651c063ae7a42c107a6dc8cb07141861698ab92")
+	t.Assert(!ConstantTimeEqual(ssRej, ss), "implicit rejection secret must differ from real shared secret")
+
+	// Randomized round-trips for all parameter sets through the public wrappers
+	for ps in [MlKemParams.MlKem512(), MlKemParams.MlKem768(), MlKemParams.MlKem1024()] {
+		let rkp = match MlKemKeyGen(ps) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		let renc = match MlKemEncaps(ps, rkp.ek) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		let rdec = match MlKemDecaps(ps, rkp.dk, renc.ciphertext) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		t.Assert(ConstantTimeEqual(renc.sharedSecret, rdec), "randomized ML-KEM round-trip failed")
+	}
+
+	// Preserve error strings/semantics from the original tls implementation
+	match MlKemKeyGenInternal(p, SeqBytesTls(0, 31), z) {
+		.Err(e) => t.Equal(e, "mlkem: seed d must be 32 bytes")
+		.Ok(_) => t.Fail("expected seed length error")
+	}
+	match MlKemEncaps(p, SliceBytes(kp.ek, 0, 100)) {
+		.Err(e) => t.Equal(e, "mlkem: invalid encapsulation key length")
+		.Ok(_) => t.Fail("expected invalid encapsulation key length error")
+	}
+	match MlKemDecaps(p, kp.dk, SliceBytes(enc.ciphertext, 0, 10)) {
+		.Err(e) => t.Equal(e, "mlkem: invalid ciphertext length")
+		.Ok(_) => t.Fail("expected invalid ciphertext length error")
+	}
+	match X25519MlKem768ServerEncaps(SeqBytesTls(0, 1215)) {
+		.Err(e) => t.Equal(e, "tls: X25519MLKEM768 client key_share must be 1216 bytes")
+		.Ok(_) => t.Fail("expected client share length error")
+	}
+}
