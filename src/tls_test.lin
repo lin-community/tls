@@ -1,6 +1,7 @@
 @file:When(BuildTarget.IS_TEST)
 
 import std.fs
+import std.io
 import std.net
 import std.os
 import std.testing
@@ -1738,4 +1739,354 @@ fun TestLiveInteropTlsServer(t: ^testing.Test) {
 	if let .Err(e) = conn.WriteString(resp) {
 		t.Fail("WriteString failed: " + e)
 	}
+}
+
+// ============================================================================
+// P-1: TlsIoStream adapter, HTTPS chunked safety & ALPN compatibility
+// ============================================================================
+
+@Test
+fun TestTlsIoStreamReaderWriterLoopback(t: ^testing.Test) {
+	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	srvCfg.alpnProtocols = ["http/1.1"]
+	let rootCert = match ParseX509Der(srvCfg.certChainDer[0]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port = listener.Port()
+
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		let stream = match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var srvIo = stream.IntoIo()
+		let got: List[U8] = []
+		match io.ReadExact(var srvIo, got, 65536) {
+			.Ok(_) => {}
+			.Err(_) => {
+				srvIo.Close()
+				return false
+			}
+		}
+		let gotText = String.FromBytes(got)
+		match io.WriteAll(var srvIo, gotText.Bytes()) {
+			.Ok(_) => {}
+			.Err(_) => {
+				srvIo.Close()
+				return false
+			}
+		}
+		srvIo.Close()
+		true
+	}
+
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.rootCas = [rootCert]
+	cliCfg.alpnProtocols = ["http/1.1"]
+	cliCfg.enablePostQuantum = false
+
+	var cli = match TlsClient.Connect("localhost", port, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("TlsClient.Connect failed: " + e)
+			return
+		}
+	}
+	var cliIo = cli.IntoIo()
+
+	let payload: List[U8] = []
+	var i: I64 = 0
+	for i < 65536 {
+		let mixed = i * 37 + 11
+		payload.Push((mixed & 0xFF) as U8)
+		i += 1
+	}
+	let payloadText = String.FromBytes(payload)
+
+	match io.WriteAll(var cliIo, payloadText.Bytes()) {
+		.Ok(_) => {}
+		.Err(e) => {
+			cliIo.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("io.WriteAll failed: " + e.ToString())
+			return
+		}
+	}
+	let echoed = match io.ReadAll(var cliIo) {
+		.Ok(b) => b
+		.Err(e) => {
+			cliIo.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("io.ReadAll failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(echoed.Len(), 65536)
+	t.Assert(ConstantTimeEqual(echoed, payload), "TlsIoStream loopback payload mismatch")
+	t.Equal(cliIo.NegotiatedAlpn(), "http/1.1")
+	t.Assert(cliIo.Inner().CipherSuite().Code() == cli.CipherSuite().Code(), "Inner() cipher suite mismatch")
+
+	cliIo.Close()
+	listener.Close()
+	t.Assert(srvTask.Join(), "TlsIoStream loopback server failed")
+}
+
+@Test
+fun TestHttpsChunkedEmbeddedTerminatorBytes(t: ^testing.Test) {
+	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	srvCfg.alpnProtocols = ["http/1.1"]
+	let rootCert = match ParseX509Der(srvCfg.certChainDer[0]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port = listener.Port()
+
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var conn = match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		let req = conn.ReadString(4096).Ok() ?? ""
+		if !req.StartsWith("GET /embedded HTTP/1.1\r\n") {
+			conn.Close()
+			return false
+		}
+		// Body is "before0\r\n\r\nafter" (16 bytes = 0x10) as one chunk. The embedded
+		// "0\r\n\r\n" arrives in the first TLS write before the rest of the chunk, so
+		// a terminator pre-scan would stop reading and truncate it.
+		let part1 = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\nbefore0\r\n\r\n"
+		let part2 = "after\r\n0\r\n\r\n"
+		match conn.WriteString(part1) {
+			.Ok(_) => {}
+			.Err(_) => {
+				conn.Close()
+				return false
+			}
+		}
+		match conn.WriteString(part2) {
+			.Ok(_) => {}
+			.Err(_) => {
+				conn.Close()
+				return false
+			}
+		}
+		conn.Close()
+		true
+	}
+
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.rootCas = [rootCert]
+
+	let resp = match HttpsGetWithConfig("https://localhost:" + I64ToString(port) + "/embedded", cliCfg) {
+		.Ok(r) => r
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("HttpsGetWithConfig failed on embedded terminator body: " + e)
+			return
+		}
+	}
+	t.Equal(resp.statusCode, 200)
+	t.Equal(resp.body.Len(), 16)
+	t.Equal(resp.BodyString(), "before0\r\n\r\nafter")
+
+	listener.Close()
+	t.Assert(srvTask.Join(), "HTTPS embedded-terminator server failed")
+}
+
+fun FakeAlpnServerHandshake(tcp: net.TcpStream, alpn: String) -> Bool {
+	var hsReader = HandshakeReader.New(WireReader.New(tcp))
+	let chMsg = match hsReader.NextMessage() {
+		.Ok(m) => m
+		.Err(_) => return false
+	}
+	let ch = match ParseClientHello(chMsg.body) {
+		.Ok(c) => c
+		.Err(_) => return false
+	}
+	let suite: CipherSuite = .TlsAes128GcmSha256
+	let alg = suite.Hash()
+	var transcript = Transcript.New()
+	transcript.Update(chMsg.raw)
+	let srvKp = match X25519GenerateKey() {
+		.Ok(k) => k
+		.Err(_) => return false
+	}
+	let clientShare = match FindKeyShare(ch.keyShares, NamedGroup.X25519.Code()) {
+		.Some(ke) => ke
+		.None => return false
+	}
+	let shared = match X25519SharedSecret(srvKp.privateKey, clientShare) {
+		.Ok(v) => v
+		.Err(_) => return false
+	}
+	let serverRandom = match TlsRandomBytes(32) {
+		.Ok(v) => v
+		.Err(_) => return false
+	}
+	let shMsg = BuildServerHello(serverRandom, ch.sessionId, suite, .X25519, srvKp.publicKey)
+	transcript.Update(shMsg)
+	match SendAllTcp(tcp, EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0303, shMsg)) {
+		.Ok(_) => {}
+		.Err(_) => return false
+	}
+	var ks = KeySchedule.New(suite)
+	match ks.DeriveHandshakeSecrets(shared, transcript.CurrentHash(alg)) {
+		.Ok(_) => {}
+		.Err(_) => return false
+	}
+	var serverHsCipher = match RecordCipher.FromTrafficSecret(suite, ks.serverHandshakeTrafficSecret) {
+		.Ok(c) => c
+		.Err(_) => return false
+	}
+	let eeMsg = BuildEncryptedExtensions(alpn)
+	let eeRec = match serverHsCipher.EncryptRecord(CONTENT_HANDSHAKE, eeMsg) {
+		.Ok(r) => r
+		.Err(_) => return false
+	}
+	match SendAllTcp(tcp, eeRec) {
+		.Ok(_) => {}
+		.Err(_) => return false
+	}
+	var tc = tcp
+	tc.Close()
+	true
+}
+
+@Test
+fun TestTlsClientAllowsServerWithoutAlpnAndRejectsUnofferedAlpn(t: ^testing.Test) {
+	// Part A: server with no ALPN configured omits the ALPN extension; client must accept.
+	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let emptyAlpn: List[String] = []
+	srvCfg.alpnProtocols = emptyAlpn
+	let rootCert = match ParseX509Der(srvCfg.certChainDer[0]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var conn = match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		conn.Close()
+		true
+	}
+
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.rootCas = [rootCert]
+	cliCfg.alpnProtocols = ["http/1.1"]
+	cliCfg.enablePostQuantum = false
+	var cli = match TlsClient.Connect("localhost", port, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("client must accept server without ALPN: " + e)
+			return
+		}
+	}
+	t.Equal(cli.NegotiatedAlpn(), "")
+	cli.Close()
+	listener.Close()
+	t.Assert(srvTask.Join(), "no-ALPN server task failed")
+
+	// Part B: server selecting an unoffered non-empty ALPN protocol must be rejected.
+	var listener2 = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port2 = listener2.Port()
+	let srvTask2 = spawn {
+		let tcp = match listener2.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		FakeAlpnServerHandshake(tcp, "h2")
+	}
+	var cliCfg2 = TlsClientConfig.Default()
+	cliCfg2.enablePostQuantum = false
+	cliCfg2.insecureSkipVerify = true
+	cliCfg2.alpnProtocols = ["http/1.1"]
+	match TlsClient.Connect("localhost", port2, cliCfg2) {
+		.Ok(s) => {
+			var sm = s
+			sm.Close()
+			t.Fail("server-selected unoffered ALPN must fail client handshake")
+		}
+		.Err(e) => t.Assert(e.Contains("ALPN"), "expected ALPN rejection error, got: " + e)
+	}
+	listener2.Close()
+	t.Assert(srvTask2.Join(), "fake h2 ALPN server failed")
 }

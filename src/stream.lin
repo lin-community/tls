@@ -4,6 +4,7 @@
 @file:When(BuildTarget.HAS_NET)
 
 import std.fs
+import std.io
 import std.net
 import std.time
 
@@ -203,8 +204,18 @@ pub struct TlsStream {
 	closedBox: List[Bool]
 }
 
+/// Adapter exposing a `TlsStream` as `std.io.Reader` and `std.io.Writer`.
+pub struct TlsIoStream {
+	inner: TlsStream
+}
+
 def TlsStream {
 	/// An established TLS 1.3 encrypted connection over `std.net.TcpStream`.
+
+	/// Wraps this `TlsStream` in a `std.io.Reader`/`std.io.Writer` adapter.
+	pub fun IntoIo(self) -> TlsIoStream {
+		TlsIoStream{ inner: self }
+	}
 
 	/// Returns the ALPN protocol negotiated during the handshake (or `""` if none).
 	pub fun NegotiatedAlpn(self) -> String {
@@ -390,6 +401,56 @@ def TlsStream {
 	}
 }
 
+def TlsIoStream {
+	/// Closes the underlying TLS stream (idempotent).
+	pub fun Close(var self) {
+		self.inner.Close()
+	}
+
+	/// Returns the ALPN protocol negotiated during the handshake (or `""` if none).
+	pub fun NegotiatedAlpn(self) -> String {
+		self.inner.NegotiatedAlpn()
+	}
+
+	/// Returns a copy of the wrapped `TlsStream`.
+	pub fun Inner(self) -> TlsStream {
+		self.inner
+	}
+}
+
+def TlsIoStream: io.Reader {
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max <= 0 { return .Ok(0) }
+		match self.inner.Read(max) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 { return .Ok(0) }
+				AppendBytes(buf, chunk)
+				.Ok(chunk.Len())
+			}
+			.Err(msg) => {
+				let kind: io.IoErrorKind = if msg.Contains("closed") { .BrokenPipe } else { .Other }
+				.Err(io.IoError.New(kind, msg))
+			}
+		}
+	}
+}
+
+def TlsIoStream: io.Writer {
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		if data.Len() == 0 { return .Ok(0) }
+		var tmp: List[U8] = []
+		var i: I64 = 0
+		for i < data.Len() {
+			tmp.Push(data[i])
+			i += 1
+		}
+		match self.inner.Write(tmp) {
+			.Ok(n) => .Ok(n)
+			.Err(msg) => .Err(io.IoError.New(.Other, msg))
+		}
+	}
+}
+
 pub struct TlsClient {}
 
 def TlsClient {
@@ -527,13 +588,10 @@ def TlsClient {
 			return .Err("tls: expected EncryptedExtensions")
 		}
 		let negotiatedAlpn = try ParseEncryptedExtensions(eeMsg.body)
-		if config.alpnProtocols.Len() > 0 {
-			if negotiatedAlpn.Len() == 0 {
-				return .Err("tls: server did not negotiate a requested ALPN protocol")
-			}
-			if !ListContainsString(config.alpnProtocols, negotiatedAlpn) {
-				return .Err("tls: server selected unoffered ALPN protocol: " + negotiatedAlpn)
-			}
+		// RFC 7301: an absent ALPN extension from the server means no ALPN was negotiated.
+		// Only reject a non-empty selection that the client never offered.
+		if negotiatedAlpn.Len() > 0 && !ListContainsString(config.alpnProtocols, negotiatedAlpn) {
+			return .Err("tls: server selected unoffered ALPN protocol: " + negotiatedAlpn)
 		}
 		transcript.Update(eeMsg.raw)
 
