@@ -2090,3 +2090,177 @@ fun TestTlsClientAllowsServerWithoutAlpnAndRejectsUnofferedAlpn(t: ^testing.Test
 	listener2.Close()
 	t.Assert(srvTask2.Join(), "fake h2 ALPN server failed")
 }
+
+@Test
+fun TestEcdsaP256FixedLimbVectorsAndEdgeCases(t: ^testing.Test) {
+	// Second P-256 key: SHA-384 and SHA-256 vectors plus repeated-call scratch reuse safety.
+	let pubKey = MustHex(t, "0457c90a990302eeb36529665b44ff800c1e84bf2bcbe922fbb3396b1d848f05195c796527d3181f33fad303c444179b4469bef236c1bcfeaeeeae9e99818f0e6a")
+	let msg384 = StringToBytes("lin-tls-p256-sha384-vector")
+	let sig384 = MustHex(t, "3045022100eaed68f990b8a2c40e3642548dae00ffa14033f3be9a704a0f7e370e12797fa40220797ae3b49a605eabb323a9f6556ade569e091b6b65b550be2a7f5ecad0a2ce4b")
+	t.Assert(EcdsaP256VerifySha384(pubKey, msg384, sig384), "ECDSA P-256 SHA-384 valid signature must verify")
+	t.Assert(!EcdsaP256VerifySha384(pubKey, StringToBytes("lin-tls-p256-sha384-tamper"), sig384), "ECDSA P-256 SHA-384 tampered message must fail")
+	let msg256 = StringToBytes("lin-tls-p256-sha256-vector-2")
+	let sig256 = MustHex(t, "3045022100e8e23a24bc5e1ca5ca8c33f04c32a631455a97208362109a9a160a03623bfc23022001281a5035fd5d7b056fe5af4f200f07381cb3544f530df8ee5d870fa3330b76")
+	t.Assert(EcdsaP256VerifySha256(pubKey, msg256, sig256), "ECDSA P-256 SHA-256 second vector must verify")
+	t.Assert(EcdsaP256VerifySha256(pubKey, msg256, sig256), "ECDSA P-256 repeated verify must remain stable")
+	t.Assert(EcdsaP256VerifySha384(pubKey, msg384, sig384), "ECDSA P-256 repeated SHA-384 verify must remain stable")
+
+	// Public key not on curve (flip one Y bit) must be rejected.
+	let badPub = CloneBytes(pubKey)
+	badPub.Set(64, badPub[64] ^ 1 as U8)
+	t.Assert(!EcdsaP256VerifySha256(badPub, msg256, sig256), "off-curve public key must be rejected")
+
+	// Malformed DER / zero r or s must be rejected.
+	t.Assert(!EcdsaP256VerifySha256(pubKey, msg256, MustHex(t, "3006020100020101")), "r=0 signature must be rejected")
+	t.Assert(!EcdsaP256VerifySha256(pubKey, msg256, MustHex(t, "3006020101020100")), "s=0 signature must be rejected")
+	t.Assert(!EcdsaP256VerifySha256(pubKey, msg256, SliceBytes(sig256, 0, sig256.Len() - 1)), "truncated DER signature must be rejected")
+	t.Assert(!EcdsaP256VerifySha256(SliceBytes(pubKey, 0, 64), msg256, sig256), "short public key must be rejected")
+}
+
+@Test
+fun TestBigUintModFixedLimbEdgeCases(t: ^testing.Test) {
+	let smallM = BigUint.FromU64(97 as U64)
+	let smallA = BigUint.FromU64(1000 as U64)
+	t.Equal(BytesToHex(BigUintMod(smallA, smallM).ToBeBytes(1)), "1e")
+	t.Equal(BytesToHex(BigUintMod(BigUint.FromU64(96 as U64), smallM).ToBeBytes(1)), "60")
+	t.Equal(BytesToHex(BigUintMod(BigUint.FromU64(97 as U64), smallM).ToBeBytes(1)), "00")
+	t.Equal(BytesToHex(BigUintMod(BigUint.FromU64(0 as U64), smallM).ToBeBytes(1)), "00")
+
+	// Multi-limb 512-bit dividend modulo 256-bit P-256 prime.
+	let modP = BigUint.FromBeBytes(MustHex(t, "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"))
+	let dividend = BigUint.FromBeBytes(MustHex(t, "123456789abcdef0fedcba9876543210deadbeefcafebabe0123456789abcdef112233445566778899aabbccddeeff00"))
+	let expected = "a810bb9655cdce1554320ffdf0123465c059f38d0257acf23344555640eb9530"
+	t.Equal(BytesToHex(BigUintMod(dividend, modP).ToBeBytes(32)), expected)
+	t.Equal(BytesToHex(BigUintMod(dividend, BigUint.Zero()).ToBeBytes(1)), "00")
+}
+
+@Test
+fun TestRecordLayerEmptyMaxSizeAndTrailingPadding(t: ^testing.Test) {
+	let secret = ZeroBytes(32)
+	secret.Set(0, 0x42 as U8)
+	var enc = match RecordCipher.FromTrafficSecret(.TlsAes128GcmSha256, secret) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var dec = match RecordCipher.FromTrafficSecret(.TlsAes128GcmSha256, secret) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	// Empty plaintext round-trip.
+	let empty: List[U8] = []
+	let recEmpty = match enc.EncryptRecord(CONTENT_APPLICATION_DATA, empty) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let decEmpty = match dec.DecryptRecord(SliceBytes(recEmpty, 0, 5), SliceBytes(recEmpty, 5, recEmpty.Len())) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(decEmpty.contentType == CONTENT_APPLICATION_DATA, "empty record inner type mismatch")
+	t.Assert(decEmpty.payload.Len() == 0, "empty record payload must be empty")
+
+	// Maximum 16384-byte plaintext round-trip.
+	let maxPt = List[U8].WithCapacity(MAX_TLS_PLAINTEXT_LEN)
+	var i: I64 = 0
+	for i < MAX_TLS_PLAINTEXT_LEN {
+		maxPt.Push((i * 13 + 7 & 0xFF) as U8)
+		i += 1
+	}
+	let recMax = match enc.EncryptRecord(CONTENT_APPLICATION_DATA, maxPt) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let decMax = match dec.DecryptRecord(SliceBytes(recMax, 0, 5), SliceBytes(recMax, 5, recMax.Len())) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(decMax.contentType == CONTENT_APPLICATION_DATA, "max record inner type mismatch")
+	t.Assert(ConstantTimeEqual(decMax.payload, maxPt), "max record payload mismatch")
+
+	// Oversized plaintext and malformed ciphertext length checks.
+	let tooBig = List[U8].WithCapacity(MAX_TLS_PLAINTEXT_LEN + 1)
+	i = 0
+	for i < MAX_TLS_PLAINTEXT_LEN + 1 {
+		tooBig.Push(0 as U8)
+		i += 1
+	}
+	if let .Ok(_) = enc.EncryptRecord(CONTENT_APPLICATION_DATA, tooBig) {
+		t.Fail("16385-byte plaintext must be rejected")
+	}
+	let badHdr: List[U8] = [CONTENT_APPLICATION_DATA, 0x03 as U8, 0x03 as U8, 0 as U8, 0 as U8]
+	if let .Ok(_) = dec.DecryptRecord(badHdr, ZeroBytes(16)) {
+		t.Fail("ciphertext shorter than 17 bytes must be rejected")
+	}
+	if let .Ok(_) = dec.DecryptRecord(badHdr, ZeroBytes(MAX_TLS_CIPHERTEXT_LEN + 1)) {
+		t.Fail("oversized ciphertext must be rejected")
+	}
+
+	// Trailing RFC 8446 §5.4 zero padding must be stripped by DecryptRecord.
+	let keys = match DeriveTrafficKeys(.TlsAes128GcmSha256, secret) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let aes = match AesGcmCipher.New(keys.key) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let inner = StringToBytes("padded")
+	inner.Push(CONTENT_APPLICATION_DATA)
+	inner.Push(0 as U8)
+	inner.Push(0 as U8)
+	inner.Push(0 as U8)
+	let hdr = List[U8].WithCapacity(5)
+	hdr.Push(CONTENT_APPLICATION_DATA)
+	hdr.Push(0x03 as U8)
+	hdr.Push(0x03 as U8)
+	PushBeU16(hdr, inner.Len() + 16)
+	let nonce = ComputeRecordNonce(keys.iv, 0 as U64)
+	let paddedCt = match aes.Seal(nonce, inner, hdr) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var paddedDec = match RecordCipher.FromTrafficSecret(.TlsAes128GcmSha256, secret) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let decPadded = match paddedDec.DecryptRecord(hdr, paddedCt) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(decPadded.contentType == CONTENT_APPLICATION_DATA, "padded record inner type mismatch")
+	t.Equal(BytesToString(decPadded.payload), "padded")
+}

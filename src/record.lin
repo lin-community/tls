@@ -73,10 +73,11 @@ pub struct DecryptedRecord {
 
 /// Encodes an unencrypted TLSPlaintext record (`5-byte header + payload`).
 pub fun EncodePlaintextRecord(contentType: U8, legacyVersion: I64, payload: List[U8]) -> List[U8] {
-	let out: List[U8] = [contentType]
+	let out = List[U8].WithCapacity(5 + payload.Len())
+	out.Push(contentType)
 	PushBeU16(out, legacyVersion)
 	PushBeU16(out, payload.Len())
-	AppendBytes(out, payload)
+	out.AppendAll(payload)
 	out
 }
 
@@ -150,31 +151,7 @@ def RecordCipher {
 	/// (5-byte header `[0x17, 0x03, 0x03, lenHi, lenLo]` + `ciphertext || tag`) and increments `seq`.
 
 	pub fun EncryptRecord(var self, innerType: U8, plaintext: List[U8]) -> List[U8] ! String {
-		if plaintext.Len() > MAX_TLS_PLAINTEXT_LEN {
-			return .Err("tls: record: plaintext exceeds 16384 bytes")
-		}
-		let seq = self.seqBox[0]
-		if seq == 0xFFFFFFFFFFFFFFFF as U64 {
-			return .Err("tls: record: sequence number overflow")
-		}
-		// TLSInnerPlaintext = content || ContentType
-		let inner = CloneBytes(plaintext)
-		inner.Push(innerType)
-
-		let ctLen = inner.Len() + 16
-		let aad: List[U8] = [CONTENT_APPLICATION_DATA, 0x03 as U8, 0x03 as U8]
-		PushBeU16(aad, ctLen)
-
-		let nonce = ComputeRecordNonce(self.iv, seq)
-		let ct = match self.suite {
-			.TlsChacha20Poly1305Sha256 => try ChaCha20Poly1305Seal(self.chachaKey, nonce, inner, aad)
-			_ => match self.aesCipher {
-				.Some(c) => try c.Seal(nonce, inner, aad)
-				.None => return .Err("tls: record: uninitialized AES cipher")
-			}
-		}
-		self.seqBox.Set(0, seq + 1 as U64)
-		.Ok(ConcatBytes(aad, ct))
+		EncryptRecordRange(self.suite, self.aesCipher, self.chachaKey, self.iv, self.seqBox, innerType, plaintext, 0, plaintext.Len())
 	}
 
 	/// Decrypts and authenticates a `TLSCiphertext` record using its 5-byte `recordHeader` as AAD,
@@ -213,6 +190,52 @@ def RecordCipher {
 		if end > MAX_TLS_PLAINTEXT_LEN {
 			return .Err("tls: record: inner plaintext exceeds 16384 bytes")
 		}
-		.Ok(DecryptedRecord{ contentType: contentType; payload: SliceBytes(inner, 0, end) })
+		// `inner` is a fresh owned buffer from AEAD Open; trim in place to avoid a payload copy.
+		for inner.Len() > end {
+			_ = inner.Pop()
+		}
+		.Ok(DecryptedRecord{ contentType: contentType; payload: inner })
 	}
+}
+
+/// Encrypts `plaintext[start..end]` with inner content type `innerType` into a complete `TLSCiphertext`
+/// record without materializing an intermediate slice copy (shared by `EncryptRecord` and `TlsStream.WriteAll`).
+fun EncryptRecordRange(suite: CipherSuite, aesCipher: ?AesGcmCipher, chachaKey: List[U8], iv: List[U8], seqBox: List[U64], innerType: U8, plaintext: List[U8], start: I64, end: I64) -> List[U8] ! String {
+	let from = if start < 0 { 0 } else { start }
+	let limit = if end > plaintext.Len() { plaintext.Len() } else { end }
+	let chunkLen = if limit > from { limit - from } else { 0 }
+	if chunkLen > MAX_TLS_PLAINTEXT_LEN {
+		return .Err("tls: record: plaintext exceeds 16384 bytes")
+	}
+	let seq = seqBox[0]
+	if seq == 0xFFFFFFFFFFFFFFFF as U64 {
+		return .Err("tls: record: sequence number overflow")
+	}
+	// TLSInnerPlaintext = content || ContentType
+	let inner = List[U8].WithCapacity(chunkLen + 1)
+	if chunkLen > 0 {
+		inner.AppendSlice(plaintext[from..limit])
+	}
+	inner.Push(innerType)
+
+	let ctLen = inner.Len() + 16
+	let aad = List[U8].WithCapacity(5)
+	aad.Push(CONTENT_APPLICATION_DATA)
+	aad.Push(0x03 as U8)
+	aad.Push(0x03 as U8)
+	PushBeU16(aad, ctLen)
+
+	let nonce = ComputeRecordNonce(iv, seq)
+	let ct = match suite {
+		.TlsChacha20Poly1305Sha256 => try ChaCha20Poly1305Seal(chachaKey, nonce, inner, aad)
+		_ => match aesCipher {
+			.Some(c) => try c.Seal(nonce, inner, aad)
+			.None => return .Err("tls: record: uninitialized AES cipher")
+		}
+	}
+	seqBox.Set(0, seq + 1 as U64)
+	let out = List[U8].WithCapacity(5 + ct.Len())
+	out.AppendAll(aad)
+	out.AppendAll(ct)
+	.Ok(out)
 }

@@ -36,7 +36,8 @@ pub fun ConstantTimeEqual(a: List[U8], b: List[U8]) -> Bool {
 }
 
 fun ZeroBytes(n: I64) -> List[U8] {
-	let out: List[U8] = []
+	let cap = if n > 0 { n } else { 0 }
+	let out = List[U8].WithCapacity(cap)
 	var i: I64 = 0
 	for i < n {
 		out.Push(0 as U8)
@@ -46,13 +47,14 @@ fun ZeroBytes(n: I64) -> List[U8] {
 }
 
 fun SliceBytes(src: List[U8], start: I64, end: I64) -> List[U8] {
-	let out: List[U8] = []
-	var i = if start < 0 { 0 } else { start }
+	let from = if start < 0 { 0 } else { start }
 	let limit = if end > src.Len() { src.Len() } else { end }
-	for i < limit {
-		out.Push(src[i])
-		i += 1
+	if from >= limit {
+		let empty: List[U8] = []
+		return empty
 	}
+	let out = List[U8].WithCapacity(limit - from)
+	out.AppendSlice(src[from..limit])
 	out
 }
 
@@ -61,19 +63,13 @@ fun CloneBytes(src: List[U8]) -> List[U8] {
 }
 
 fun AppendBytes(dst: List[U8], src: List[U8]) {
-	for b in src {
-		dst.Push(b)
-	}
+	dst.AppendAll(src)
 }
 
 fun ConcatBytes(a: List[U8], b: List[U8]) -> List[U8] {
-	let out: List[U8] = []
-	for x in a {
-		out.Push(x)
-	}
-	for y in b {
-		out.Push(y)
-	}
+	let out = List[U8].WithCapacity(a.Len() + b.Len())
+	out.AppendAll(a)
+	out.AppendAll(b)
 	out
 }
 
@@ -189,14 +185,15 @@ def BigUint {
 	/// Returns `1`.
 
 	pub fun One() -> BigUint {
-		let limbs: List[U32] = [1 as U32]
+		let limbs = List[U32].WithCapacity(1)
+		limbs.Push(1 as U32)
 		BigUint{ limbs: limbs }
 	}
 
 	/// Constructs a `BigUint` from a `U64`.
 
 	pub fun FromU64(v: U64) -> BigUint {
-		let limbs: List[U32] = []
+		let limbs = List[U32].WithCapacity(2)
 		if v != 0 as U64 {
 			limbs.Push((v & 0xFFFFFFFF as U64) as U32)
 			let hi = (v >> 32) as U32
@@ -211,7 +208,7 @@ def BigUint {
 
 	pub fun FromBeBytes(bytes: List[U8]) -> BigUint {
 		let n = bytes.Len()
-		let limbs: List[U32] = []
+		let limbs = List[U32].WithCapacity((n + 3) / 4)
 		var pos = n
 		for pos > 0 {
 			var word: U32 = 0 as U32
@@ -258,9 +255,9 @@ def BigUint {
 	/// Returns a deep copy of this `BigUint`.
 
 	pub fun Clone(self) -> BigUint {
-		let out: List[U32] = []
-		for w in self.limbs {
-			out.Push(w)
+		let out = List[U32].WithCapacity(self.limbs.Len())
+		if self.limbs.Len() > 0 {
+			out.AppendSlice(self.limbs[0..self.limbs.Len()])
 		}
 		BigUint{ limbs: out }
 	}
@@ -308,7 +305,7 @@ pub fun BigUintAdd(a: BigUint, b: BigUint) -> BigUint {
 	let na = a.limbs.Len()
 	let nb = b.limbs.Len()
 	let n = if na > nb { na } else { nb }
-	let out: List[U32] = []
+	let out = List[U32].WithCapacity(n + 1)
 	var carry: U64 = 0 as U64
 	var i: I64 = 0
 	for i < n {
@@ -371,7 +368,7 @@ fun BigUintShl(a: BigUint, bits: I64) -> BigUint {
 	if a.IsZero() || bits <= 0 { return a.Clone() }
 	let wordShift = bits / 32
 	let bitShift = bits % 32
-	let out: List[U32] = []
+	let out = List[U32].WithCapacity(wordShift + a.limbs.Len() + 1)
 	var i: I64 = 0
 	for i < wordShift {
 		out.Push(0 as U32)
@@ -407,7 +404,7 @@ pub fun BigUintMul(a: BigUint, b: BigUint) -> BigUint {
 	if a.IsZero() || b.IsZero() { return BigUint.Zero() }
 	let na = a.limbs.Len()
 	let nb = b.limbs.Len()
-	let out: List[U32] = []
+	let out = List[U32].WithCapacity(na + nb)
 	var i: I64 = 0
 	for i < na + nb {
 		out.Push(0 as U32)
@@ -432,24 +429,67 @@ pub fun BigUintMul(a: BigUint, b: BigUint) -> BigUint {
 	BigUint{ limbs: out }
 }
 
+fun BigUintCmpFixed(a: List[U32], b: List[U32], n: I64) -> I64 {
+	var i = n - 1
+	for i >= 0 {
+		let av = if i < a.Len() { a[i] } else { 0 as U32 }
+		let bv = if i < b.Len() { b[i] } else { 0 as U32 }
+		if av < bv { return -1 }
+		if av > bv { return 1 }
+		i -= 1
+	}
+	0
+}
+
+fun BigUintSubFixed(a: List[U32], b: List[U32]) {
+	var borrow: U64 = 0 as U64
+	let na = a.Len()
+	let nb = b.Len()
+	var i: I64 = 0
+	for i < na {
+		let av = a[i] as U64
+		let bv = (if i < nb { b[i] as U64 } else { 0 as U64 }) + borrow
+		if av >= bv {
+			a.Set(i, (av - bv) as U32)
+			borrow = 0 as U64
+		} else {
+			a.Set(i, (av + 0x100000000 as U64 - bv) as U32)
+			borrow = 1 as U64
+		}
+		i += 1
+	}
+}
+
 /// Computes `a mod m`. Returns `0` if `m == 0`.
 pub fun BigUintMod(a: BigUint, m: BigUint) -> BigUint {
 	if m.IsZero() { return BigUint.Zero() }
 	if BigUintCmp(a, m) < 0 { return a.Clone() }
-	let shift = a.BitLen() - m.BitLen()
-	let rem = a.Clone()
-	let div = BigUintShl(m, shift)
-	var step: I64 = 0
-	for step <= shift {
-		if BigUintCmp(rem, div) >= 0 {
-			BigUintSubInPlace(rem.limbs, div.limbs)
-		}
-		if step < shift {
-			BigUintShr1InPlace(div.limbs)
-		}
-		step += 1
+	let mlen = m.limbs.Len()
+	let rem = List[U32].WithCapacity(mlen + 1)
+	var j: I64 = 0
+	for j < mlen + 1 {
+		rem.Push(0 as U32)
+		j += 1
 	}
-	rem
+	let nbits = a.BitLen()
+	var bit = nbits - 1
+	for bit >= 0 {
+		var carry: U32 = if a.GetBit(bit) { 1 as U32 } else { 0 as U32 }
+		var k: I64 = 0
+		for k < mlen + 1 {
+			let v = rem[k]
+			let nextCarry = v >> 31
+			rem.Set(k, v << 1 | carry)
+			carry = nextCarry
+			k += 1
+		}
+		if rem[mlen] != 0 as U32 || BigUintCmpFixed(rem, m.limbs, mlen) >= 0 {
+			BigUintSubFixed(rem, m.limbs)
+		}
+		bit -= 1
+	}
+	TrimLimbs(rem)
+	BigUint{ limbs: rem }
 }
 
 /// Computes `(base ^ exp) mod modulus`.

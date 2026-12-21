@@ -132,6 +132,64 @@ fun BenchRsaPssVerifySha256(b: ^testing.Bench) {
 }
 
 @Bench
+fun BenchRecordRoundTrip_1KB(b: ^testing.Bench) {
+	let secret = ZeroBytes(32)
+	secret.Set(0, 0x42 as U8)
+	let enc0 = TlsBenchMust[RecordCipher](RecordCipher.FromTrafficSecret(.TlsAes128GcmSha256, secret), "record enc")
+	let dec0 = TlsBenchMust[RecordCipher](RecordCipher.FromTrafficSecret(.TlsAes128GcmSha256, secret), "record dec")
+	let encBox: List[RecordCipher] = [enc0]
+	let decBox: List[RecordCipher] = [dec0]
+	let pt = TlsBenchPayload(1024)
+	b.SetBytes(1024)
+	b.Iter(() => {
+		var enc = encBox[0]
+		let rec = TlsBenchMust[List[U8]](enc.EncryptRecord(CONTENT_APPLICATION_DATA, pt), "encrypt")
+		encBox.Set(0, enc)
+		let hdr = SliceBytes(rec, 0, 5)
+		let ct = SliceBytes(rec, 5, rec.Len())
+		var dec = decBox[0]
+		let decRec = TlsBenchMust[DecryptedRecord](dec.DecryptRecord(hdr, ct), "decrypt")
+		decBox.Set(0, dec)
+		if decRec.payload.Len() != 1024 {
+			panic "tls bench: record roundtrip length mismatch"
+		}
+		b.Keep(decRec.contentType)
+	})
+}
+
+@Bench
+fun BenchBuildClientHelloPq(b: ^testing.Bench) {
+	let random = TlsBenchPayload(32)
+	let sid = TlsBenchPayload(32)
+	let suites: List[CipherSuite] = [.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256]
+	let groups: List[NamedGroup] = [.X25519MlKem768, .X25519]
+	let alpn: List[String] = ["h2", "http/1.1"]
+	let entries: List[KeyShareEntry] = [KeyShareEntry{
+		group: NamedGroup.X25519MlKem768.Code()
+		keyExchange: TlsBenchPayload(1216)
+	}, KeyShareEntry{ group: NamedGroup.X25519.Code(); keyExchange: TlsBenchPayload(32) }]
+	let cookie: List[U8] = []
+	b.Iter(() => {
+		let ch = BuildClientHello(random, sid, suites, "api.example.com", alpn, groups, entries, cookie)
+		b.Keep(ch.Len())
+	})
+}
+
+@Bench
+fun BenchTranscriptUpdate(b: ^testing.Bench) {
+	let msg = TlsBenchPayload(4096)
+	let trBox: List[Transcript] = [Transcript.New()]
+	b.SetBytes(4096)
+	b.Iter(() => {
+		var transcript = trBox[0]
+		transcript.Update(msg)
+		let hLen = transcript.CurrentHash(.Sha256).Len()
+		trBox.Set(0, transcript)
+		b.Keep(hLen)
+	})
+}
+
+@Bench
 fun BenchRsaPkcs1v15VerifySha256(b: ^testing.Bench) {
 	let key = RsaPublicKey{
 		modulus: TlsBenchHex("c6802b9a70c57b2461bbe56936fa6e7fbbb6a6700ccfb516baeae779a8f1211748dc371adcec38ab6edc485c653b9b2f8174c06e0d9c681f0c706a6268f3bac8436fa7f8fb7215ca2b0955a44c2e55cbf53843d2448bd452852eec4a111fa0e0ed2dd12fd7c2c0ee113f693aded23738745372a4642041f0081645192d5f3203")

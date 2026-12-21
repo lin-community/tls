@@ -12,7 +12,7 @@ fun SendAllTcp(tcp: net.TcpStream, data: List[U8]) -> Unit ! String {
 	var off: I64 = 0
 	for off < data.Len() {
 		let chunkEnd = if off + 16384 < data.Len() { off + 16384 } else { data.Len() }
-		let chunk = BytesToString(SliceBytes(data, off, chunkEnd))
+		let chunk = String.FromBytes(data[off..chunkEnd])
 		let sent = try tcp.Send(chunk)
 		if sent <= 0 { return .Err("tls: tcp send returned 0 bytes") }
 		off += sent
@@ -55,11 +55,7 @@ def WireReader {
 			let req = if want > 16384 { want } else { 16384 }
 			let chunk = try self.tcp.Recv(req)
 			if chunk.Len() == 0 { return .Err("tls: unexpected EOF on TCP stream") }
-			var i: I64 = 0
-			for i < chunk.Len() {
-				self.buf.Push(chunk.ByteAt(i))
-				i += 1
-			}
+			self.buf.AppendSlice(chunk.Bytes())
 		}
 		let out = SliceBytes(self.buf, self.off, self.off + n)
 		self.off += n
@@ -373,8 +369,7 @@ def TlsStream {
 		var off: I64 = 0
 		for off < data.Len() {
 			let end = if off + MAX_TLS_PLAINTEXT_LEN < data.Len() { off + MAX_TLS_PLAINTEXT_LEN } else { data.Len() }
-			let chunk = SliceBytes(data, off, end)
-			let rec = try wc.EncryptRecord(CONTENT_APPLICATION_DATA, chunk)
+			let rec = try EncryptRecordRange(wc.suite, wc.aesCipher, wc.chachaKey, wc.iv, wc.seqBox, CONTENT_APPLICATION_DATA, data, off, end)
 			try SendAllTcp(self.wire.tcp, rec)
 			off = end
 		}
@@ -438,12 +433,8 @@ def TlsIoStream: io.Reader {
 def TlsIoStream: io.Writer {
 	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
 		if data.Len() == 0 { return .Ok(0) }
-		var tmp: List[U8] = []
-		var i: I64 = 0
-		for i < data.Len() {
-			tmp.Push(data[i])
-			i += 1
-		}
+		let tmp = List[U8].WithCapacity(data.Len())
+		tmp.AppendSlice(data)
 		match self.inner.Write(tmp) {
 			.Ok(n) => .Ok(n)
 			.Err(msg) => .Err(io.IoError.New(.Other, msg))

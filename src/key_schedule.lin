@@ -123,7 +123,8 @@ pub fun DeriveTrafficKeys(suite: CipherSuite, trafficSecret: List[U8]) -> Traffi
 
 /// Computes the 12-byte RFC 8446 §5.3 per-record AEAD nonce: `iv XOR pad12(seq)`.
 pub fun ComputeRecordNonce(iv: List[U8], seq: U64) -> List[U8] {
-	let nonce = CloneBytes(iv)
+	let nonce = List[U8].WithCapacity(iv.Len())
+	nonce.AppendAll(iv)
 	var i: I64 = 0
 	for i < 8 {
 		let shift = ((7 - i) * 8) as U64
@@ -180,8 +181,12 @@ def Transcript {
 
 	pub fun ReplaceWithMessageHash(var self, alg: HashAlg) {
 		let ch1Hash = self.CurrentHash(alg)
-		let synthetic: List[U8] = [0xFE as U8, 0x00 as U8, 0x00 as U8, ch1Hash.Len() as U8]
-		AppendBytes(synthetic, ch1Hash)
+		let synthetic = List[U8].WithCapacity(4 + ch1Hash.Len())
+		synthetic.Push(0xFE as U8)
+		synthetic.Push(0x00 as U8)
+		synthetic.Push(0x00 as U8)
+		synthetic.Push(ch1Hash.Len() as U8)
+		synthetic.AppendAll(ch1Hash)
 		self.sha256 = Sha256Hasher.New()
 		self.sha384 = Sha512Hasher.New384()
 		self.sha256.Write(synthetic)

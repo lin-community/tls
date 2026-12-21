@@ -10,122 +10,447 @@ pub struct RsaPublicKey {
 // NIST P-256 (secp256r1) Elliptic Curve & ECDSA Verification
 // ============================================================================
 
-struct P256Params {
-	p: BigUint
-	b: BigUint
-	n: BigUint
-	gx: BigUint
-	gy: BigUint
+fun ZeroFe() -> List[U32] {
+	let f: List[U32] = [0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32]
+	f
 }
 
-fun GetP256Params() -> P256Params {
-	let pBytes = HexToBytes("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff").Ok() ?? []
-	let bBytes = HexToBytes("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b").Ok() ?? []
-	let nBytes = HexToBytes("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551").Ok() ?? []
-	let gxBytes = HexToBytes("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296").Ok() ?? []
-	let gyBytes = HexToBytes("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5").Ok() ?? []
-	P256Params{
-		p: BigUint.FromBeBytes(pBytes)
-		b: BigUint.FromBeBytes(bBytes)
-		n: BigUint.FromBeBytes(nBytes)
-		gx: BigUint.FromBeBytes(gxBytes)
-		gy: BigUint.FromBeBytes(gyBytes)
+fun ZeroMulT() -> List[U32] {
+	let t: List[U32] = [0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32]
+	t
+}
+
+struct P256Ctx {
+	p: List[U32]
+	n: List[U32]
+	n0invP: U32
+	n0invN: U32
+	r2p: List[U32]
+	r2n: List[U32]
+	oneMontP: List[U32]
+	oneMontN: List[U32]
+	oneNormal: List[U32]
+	expP: List[U32]
+	expN: List[U32]
+	bMont: List[U32]
+	gxMont: List[U32]
+	gyMont: List[U32]
+}
+
+fun GetP256Ctx() -> P256Ctx {
+	let p: List[U32] = [0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0 as U32, 0 as U32, 1 as U32, 0xFFFFFFFF as U32]
+	let n: List[U32] = [0xFC632551 as U32, 0xF3B9CAC2 as U32, 0xA7179E84 as U32, 0xBCE6FAAD as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0xFFFFFFFF as U32]
+	let r2p: List[U32] = [0x3 as U32, 0 as U32, 0xFFFFFFFF as U32, 0xFFFFFFFB as U32, 0xFFFFFFFE as U32, 0xFFFFFFFF as U32, 0xFFFFFFFD as U32, 0x4 as U32]
+	let r2n: List[U32] = [0xBE79EEA2 as U32, 0x83244C95 as U32, 0x49BD6FA6 as U32, 0x4699799C as U32, 0x2B6BEC59 as U32, 0x2845B239 as U32, 0xF3D95620 as U32, 0x66E12D94 as U32]
+	let oneMontP: List[U32] = [0x1 as U32, 0 as U32, 0 as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0xFFFFFFFE as U32, 0 as U32]
+	let oneMontN: List[U32] = [0x039CDAAF as U32, 0x0C46353D as U32, 0x58E8617B as U32, 0x43190552 as U32, 0 as U32, 0 as U32, 0xFFFFFFFF as U32, 0 as U32]
+	let oneNormal: List[U32] = [1 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32]
+	let expP: List[U32] = [0xFFFFFFFD as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0 as U32, 0 as U32, 1 as U32, 0xFFFFFFFF as U32]
+	let expN: List[U32] = [0xFC63254F as U32, 0xF3B9CAC2 as U32, 0xA7179E84 as U32, 0xBCE6FAAD as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0xFFFFFFFF as U32]
+	let bMont: List[U32] = [0x29C4BDDF as U32, 0xD89CDF62 as U32, 0x78843090 as U32, 0xACF005CD as U32, 0xF7212ED6 as U32, 0xE5A220AB as U32, 0x04874834 as U32, 0xDC30061D as U32]
+	let gxMont: List[U32] = [0x18A9143C as U32, 0x79E730D4 as U32, 0x5FEDB601 as U32, 0x75BA95FC as U32, 0x77622510 as U32, 0x79FB732B as U32, 0xA53755C6 as U32, 0x18905F76 as U32]
+	let gyMont: List[U32] = [0xCE95560A as U32, 0xDDF25357 as U32, 0xBA19E45C as U32, 0x8B4AB8E4 as U32, 0xDD21F325 as U32, 0xD2E88688 as U32, 0x25885D85 as U32, 0x8571FF18 as U32]
+	P256Ctx{
+		p: p
+		n: n
+		n0invP: 1 as U32
+		n0invN: 0xEE00BC4F as U32
+		r2p: r2p
+		r2n: r2n
+		oneMontP: oneMontP
+		oneMontN: oneMontN
+		oneNormal: oneNormal
+		expP: expP
+		expN: expN
+		bMont: bMont
+		gxMont: gxMont
+		gyMont: gyMont
 	}
 }
 
-struct P256Point {
-	x: BigUint
-	y: BigUint
-	z: BigUint
+struct P256Scratch {
+	mulT: List[U32]
+	s0: List[U32]
+	s1: List[U32]
+	s2: List[U32]
+	s3: List[U32]
+	s4: List[U32]
+	s5: List[U32]
+	s6: List[U32]
+	s7: List[U32]
+	s8: List[U32]
+	s9: List[U32]
+	s10: List[U32]
+	s11: List[U32]
+	s12: List[U32]
+	s13: List[U32]
+	s14: List[U32]
+	s15: List[U32]
 }
 
-fun P256Infinity() -> P256Point {
-	P256Point{ x: BigUint.Zero(); y: BigUint.One(); z: BigUint.Zero() }
-}
-
-fun P256IsInfinity(pt: P256Point) -> Bool {
-	pt.z.IsZero()
-}
-
-fun P256Mod2(a: BigUint, p: BigUint) -> BigUint {
-	BigUintModAdd(a, a, p)
-}
-
-fun P256Mod3(a: BigUint, p: BigUint) -> BigUint {
-	BigUintModAdd(P256Mod2(a, p), a, p)
-}
-
-fun P256Mod4(a: BigUint, p: BigUint) -> BigUint {
-	P256Mod2(P256Mod2(a, p), p)
-}
-
-fun P256Mod8(a: BigUint, p: BigUint) -> BigUint {
-	P256Mod2(P256Mod4(a, p), p)
-}
-
-/// Jacobian doubling `2*pt` on P-256 (`a = -3 mod p`, Bernstein-Lange `dbl-2001-b`).
-fun P256Double(pt: P256Point, p: BigUint) -> P256Point {
-	if pt.z.IsZero() || pt.y.IsZero() { return P256Infinity() }
-	let delta = BigUintModMul(pt.z, pt.z, p)
-	let gamma = BigUintModMul(pt.y, pt.y, p)
-	let beta = BigUintModMul(pt.x, gamma, p)
-	let xMinusD = BigUintModSub(pt.x, delta, p)
-	let xPlusD = BigUintModAdd(pt.x, delta, p)
-	let alpha = P256Mod3(BigUintModMul(xMinusD, xPlusD, p), p)
-
-	let x3 = BigUintModSub(BigUintModMul(alpha, alpha, p), P256Mod8(beta, p), p)
-	let yPlusZ = BigUintModAdd(pt.y, pt.z, p)
-	let z3 = BigUintModSub(BigUintModSub(BigUintModMul(yPlusZ, yPlusZ, p), gamma, p), delta, p)
-	let beta4 = P256Mod4(beta, p)
-	let gammaSq8 = P256Mod8(BigUintModMul(gamma, gamma, p), p)
-	let y3 = BigUintModSub(BigUintModMul(alpha, BigUintModSub(beta4, x3, p), p), gammaSq8, p)
-	P256Point{ x: x3; y: y3; z: z3 }
-}
-
-/// Jacobian point addition `a + b` on P-256.
-fun P256Add(a: P256Point, b: P256Point, p: BigUint) -> P256Point {
-	if a.z.IsZero() { return b }
-	if b.z.IsZero() { return a }
-
-	let z1z1 = BigUintModMul(a.z, a.z, p)
-	let z2z2 = BigUintModMul(b.z, b.z, p)
-	let u1 = BigUintModMul(a.x, z2z2, p)
-	let u2 = BigUintModMul(b.x, z1z1, p)
-	let s1 = BigUintModMul(BigUintModMul(a.y, b.z, p), z2z2, p)
-	let s2 = BigUintModMul(BigUintModMul(b.y, a.z, p), z1z1, p)
-
-	if BigUintCmp(u1, u2) == 0 {
-		if BigUintCmp(s1, s2) == 0 { return P256Double(a, p) }
-		return P256Infinity()
+fun NewP256Scratch() -> P256Scratch {
+	P256Scratch{
+		mulT: ZeroMulT()
+		s0: ZeroFe()
+		s1: ZeroFe()
+		s2: ZeroFe()
+		s3: ZeroFe()
+		s4: ZeroFe()
+		s5: ZeroFe()
+		s6: ZeroFe()
+		s7: ZeroFe()
+		s8: ZeroFe()
+		s9: ZeroFe()
+		s10: ZeroFe()
+		s11: ZeroFe()
+		s12: ZeroFe()
+		s13: ZeroFe()
+		s14: ZeroFe()
+		s15: ZeroFe()
 	}
-
-	let h = BigUintModSub(u2, u1, p)
-	let r = BigUintModSub(s2, s1, p)
-	let hh = BigUintModMul(h, h, p)
-	let hhh = BigUintModMul(h, hh, p)
-	let v = BigUintModMul(u1, hh, p)
-
-	let x3 = BigUintModSub(BigUintModSub(BigUintModMul(r, r, p), hhh, p), P256Mod2(v, p), p)
-	let y3 = BigUintModSub(BigUintModMul(r, BigUintModSub(v, x3, p), p), BigUintModMul(s1, hhh, p), p)
-	let z3 = BigUintModMul(BigUintModMul(a.z, b.z, p), h, p)
-	P256Point{ x: x3; y: y3; z: z3 }
 }
 
-/// Shamir's trick: computes `u1 * g + u2 * q` on P-256.
-fun P256DoubleScalarMult(u1: BigUint, g: P256Point, u2: BigUint, q: P256Point, p: BigUint) -> P256Point {
-	let gPlusQ = P256Add(g, q, p)
-	var acc = P256Infinity()
+struct P256PointFixed {
+	x: List[U32]
+	y: List[U32]
+	z: List[U32]
+}
+
+fun FeCmp(a: List[U32], b: List[U32]) -> I64 {
+	var i: I64 = 7
+	for i >= 0 {
+		if a[i] < b[i] { return -1 }
+		if a[i] > b[i] { return 1 }
+		i -= 1
+	}
+	0
+}
+
+fun FeIsZero(a: List[U32]) -> Bool {
+	var i: I64 = 0
+	for i < 8 {
+		if a[i] != 0 as U32 { return false }
+		i += 1
+	}
+	true
+}
+
+fun FeCopy(out: List[U32], a: List[U32]) {
+	var i: I64 = 0
+	for i < 8 {
+		out.Set(i, a[i])
+		i += 1
+	}
+}
+
+fun FeZeroInPlace(a: List[U32]) {
+	var i: I64 = 0
+	for i < 8 {
+		a.Set(i, 0 as U32)
+		i += 1
+	}
+}
+
+fun FeGetBit(a: List[U32], bit: I64) -> Bool {
+	let limbIdx = bit / 32
+	if limbIdx < 0 || limbIdx >= 8 { return false }
+	let shift = (bit % 32) as U32
+	a[limbIdx] >> shift & 1 as U32 != 0 as U32
+}
+
+fun FeFromBeBytes(bytes: List[U8], start: I64, len: I64) -> List[U32] {
+	let out = ZeroFe()
+	if len <= 0 { return out }
+	var i: I64 = 0
+	for i < len {
+		let b = bytes[start + len - 1 - i] as U32
+		let limbIdx = i / 4
+		let shift = (i % 4 * 8) as U32
+		out.Set(limbIdx, out[limbIdx] | b << shift)
+		i += 1
+	}
+	out
+}
+
+fun FeSubRaw(a: List[U32], b: List[U32]) {
+	var borrow: U64 = 0 as U64
+	var i: I64 = 0
+	for i < 8 {
+		let av = a[i] as U64
+		let bv = b[i] as U64 + borrow
+		if av >= bv {
+			a.Set(i, (av - bv) as U32)
+			borrow = 0 as U64
+		} else {
+			a.Set(i, (av + 0x100000000 as U64 - bv) as U32)
+			borrow = 1 as U64
+		}
+		i += 1
+	}
+}
+
+fun FeAdd(out: List[U32], a: List[U32], b: List[U32], mod: List[U32]) {
+	var carry: U64 = 0 as U64
+	var i: I64 = 0
+	for i < 8 {
+		let s = a[i] as U64 + b[i] as U64 + carry
+		out.Set(i, (s & 0xFFFFFFFF as U64) as U32)
+		carry = s >> 32
+		i += 1
+	}
+	if carry != 0 as U64 || FeCmp(out, mod) >= 0 {
+		FeSubRaw(out, mod)
+	}
+}
+
+fun FeSub(out: List[U32], a: List[U32], b: List[U32], mod: List[U32]) {
+	var borrow: U64 = 0 as U64
+	var i: I64 = 0
+	for i < 8 {
+		let av = a[i] as U64
+		let bv = b[i] as U64 + borrow
+		if av >= bv {
+			out.Set(i, (av - bv) as U32)
+			borrow = 0 as U64
+		} else {
+			out.Set(i, (av + 0x100000000 as U64 - bv) as U32)
+			borrow = 1 as U64
+		}
+		i += 1
+	}
+	if borrow != 0 as U64 {
+		var carry: U64 = 0 as U64
+		i = 0
+		for i < 8 {
+			let s = out[i] as U64 + mod[i] as U64 + carry
+			out.Set(i, (s & 0xFFFFFFFF as U64) as U32)
+			carry = s >> 32
+			i += 1
+		}
+	}
+}
+
+/// Montgomery multiplication (CIOS) in base 2^32 for a fixed 8-limb odd modulus.
+fun FeMul(out: List[U32], a: List[U32], b: List[U32], mod: List[U32], n0inv: U32, t: List[U32]) {
+	var k: I64 = 0
+	for k < 10 {
+		t.Set(k, 0 as U32)
+		k += 1
+	}
+	let mask32 = 0xFFFFFFFF as U64
+	var i: I64 = 0
+	for i < 8 {
+		let ai = a[i] as U64
+		var carry: U64 = 0 as U64
+		var j: I64 = 0
+		for j < 8 {
+			let s = t[j] as U64 + ai * b[j] as U64 + carry
+			t.Set(j, (s & mask32) as U32)
+			carry = s >> 32
+			j += 1
+		}
+		let s8 = t[8] as U64 + carry
+		t.Set(8, (s8 & mask32) as U32)
+		t.Set(9, (t[9] as U64 + (s8 >> 32)) as U32)
+		let m = (t[0] as U64 * n0inv as U64 & mask32) as U64
+		carry = 0 as U64
+		j = 0
+		for j < 8 {
+			let s = t[j] as U64 + m * mod[j] as U64 + carry
+			t.Set(j, (s & mask32) as U32)
+			carry = s >> 32
+			j += 1
+		}
+		let s9 = t[8] as U64 + carry
+		t.Set(8, (s9 & mask32) as U32)
+		t.Set(9, (t[9] as U64 + (s9 >> 32)) as U32)
+		j = 0
+		for j < 9 {
+			t.Set(j, t[j + 1])
+			j += 1
+		}
+		t.Set(9, 0 as U32)
+		i += 1
+	}
+	i = 0
+	for i < 8 {
+		out.Set(i, t[i])
+		i += 1
+	}
+	if t[8] != 0 as U32 || FeCmp(out, mod) >= 0 {
+		var borrow: U64 = 0 as U64
+		i = 0
+		for i < 8 {
+			let av = out[i] as U64
+			let bv = mod[i] as U64 + borrow
+			if av >= bv {
+				out.Set(i, (av - bv) as U32)
+				borrow = 0 as U64
+			} else {
+				out.Set(i, (av + 0x100000000 as U64 - bv) as U32)
+				borrow = 1 as U64
+			}
+			i += 1
+		}
+	}
+}
+
+fun FeToMont(out: List[U32], normal: List[U32], r2: List[U32], mod: List[U32], n0inv: U32, t: List[U32]) {
+	FeMul(out, normal, r2, mod, n0inv, t)
+}
+
+fun FeFromMont(out: List[U32], mont: List[U32], oneNormal: List[U32], mod: List[U32], n0inv: U32, t: List[U32]) {
+	FeMul(out, mont, oneNormal, mod, n0inv, t)
+}
+
+/// Computes `a^exp` in Montgomery form (`out` and `base` are scratch buffers; `out` may alias `a`).
+fun FeInv(out: List[U32], a: List[U32], exp: List[U32], mod: List[U32], n0inv: U32, oneMont: List[U32], t: List[U32], base: List[U32]) {
+	FeCopy(out, oneMont)
+	FeCopy(base, a)
 	var bit: I64 = 255
 	for bit >= 0 {
-		acc = P256Double(acc, p)
-		let b1 = u1.GetBit(bit)
-		let b2 = u2.GetBit(bit)
+		FeMul(out, out, out, mod, n0inv, t)
+		let limbIdx = bit / 32
+		let shift = (bit % 32) as U32
+		if exp[limbIdx] >> shift & 1 as U32 != 0 as U32 {
+			FeMul(out, out, base, mod, n0inv, t)
+		}
+		bit -= 1
+	}
+}
+
+/// Jacobian doubling `2*pt` on P-256 (`a = -3 mod p`, Bernstein-Lange `dbl-2001-b`), fixed-limb Montgomery form.
+fun P256DoubleInto(outX: List[U32], outY: List[U32], outZ: List[U32], inX: List[U32], inY: List[U32], inZ: List[U32], ctx: P256Ctx, sc: P256Scratch) {
+	if FeIsZero(inZ) || FeIsZero(inY) {
+		FeZeroInPlace(outX)
+		FeCopy(outY, ctx.oneMontP)
+		FeZeroInPlace(outZ)
+		return
+	}
+	let p = ctx.p
+	let n0 = ctx.n0invP
+	let t = sc.mulT
+	// delta = z^2
+	FeMul(sc.s0, inZ, inZ, p, n0, t)
+	// gamma = y^2
+	FeMul(sc.s1, inY, inY, p, n0, t)
+	// beta = x * gamma
+	FeMul(sc.s2, inX, sc.s1, p, n0, t)
+	// xMinusD = x - delta, xPlusD = x + delta
+	FeSub(sc.s3, inX, sc.s0, p)
+	FeAdd(sc.s4, inX, sc.s0, p)
+	// alpha = 3 * (xMinusD * xPlusD)
+	FeMul(sc.s5, sc.s3, sc.s4, p, n0, t)
+	FeAdd(sc.s6, sc.s5, sc.s5, p)
+	FeAdd(sc.s6, sc.s6, sc.s5, p)
+	// x3 = alpha^2 - 8*beta
+	FeMul(sc.s7, sc.s6, sc.s6, p, n0, t)
+	FeAdd(sc.s8, sc.s2, sc.s2, p)
+	FeAdd(sc.s8, sc.s8, sc.s8, p)
+	FeAdd(sc.s8, sc.s8, sc.s8, p)
+	FeSub(sc.s9, sc.s7, sc.s8, p)
+	// z3 = (y + z)^2 - gamma - delta
+	FeAdd(sc.s10, inY, inZ, p)
+	FeMul(sc.s11, sc.s10, sc.s10, p, n0, t)
+	FeSub(sc.s12, sc.s11, sc.s1, p)
+	FeSub(sc.s12, sc.s12, sc.s0, p)
+	// beta4 = 4*beta
+	FeAdd(sc.s13, sc.s2, sc.s2, p)
+	FeAdd(sc.s13, sc.s13, sc.s13, p)
+	// gammaSq8 = 8 * gamma^2
+	FeMul(sc.s14, sc.s1, sc.s1, p, n0, t)
+	FeAdd(sc.s15, sc.s14, sc.s14, p)
+	FeAdd(sc.s15, sc.s15, sc.s15, p)
+	FeAdd(sc.s15, sc.s15, sc.s15, p)
+	// y3 = alpha * (beta4 - x3) - gammaSq8
+	FeSub(sc.s13, sc.s13, sc.s9, p)
+	FeMul(sc.s13, sc.s6, sc.s13, p, n0, t)
+	FeSub(sc.s13, sc.s13, sc.s15, p)
+	FeCopy(outX, sc.s9)
+	FeCopy(outY, sc.s13)
+	FeCopy(outZ, sc.s12)
+}
+
+/// Jacobian point addition `a + b` on P-256, fixed-limb Montgomery form.
+fun P256AddInto(outX: List[U32], outY: List[U32], outZ: List[U32], aX: List[U32], aY: List[U32], aZ: List[U32], bX: List[U32], bY: List[U32], bZ: List[U32], ctx: P256Ctx, sc: P256Scratch) {
+	if FeIsZero(aZ) {
+		FeCopy(outX, bX)
+		FeCopy(outY, bY)
+		FeCopy(outZ, bZ)
+		return
+	}
+	if FeIsZero(bZ) {
+		FeCopy(outX, aX)
+		FeCopy(outY, aY)
+		FeCopy(outZ, aZ)
+		return
+	}
+	let p = ctx.p
+	let n0 = ctx.n0invP
+	let t = sc.mulT
+	// z1z1 = a.z^2, z2z2 = b.z^2
+	FeMul(sc.s0, aZ, aZ, p, n0, t)
+	FeMul(sc.s1, bZ, bZ, p, n0, t)
+	// u1 = a.x * z2z2, u2 = b.x * z1z1
+	FeMul(sc.s2, aX, sc.s1, p, n0, t)
+	FeMul(sc.s3, bX, sc.s0, p, n0, t)
+	// s1 = a.y * b.z * z2z2, s2 = b.y * a.z * z1z1
+	FeMul(sc.s4, aY, bZ, p, n0, t)
+	FeMul(sc.s4, sc.s4, sc.s1, p, n0, t)
+	FeMul(sc.s5, bY, aZ, p, n0, t)
+	FeMul(sc.s5, sc.s5, sc.s0, p, n0, t)
+	if FeCmp(sc.s2, sc.s3) == 0 {
+		if FeCmp(sc.s4, sc.s5) == 0 {
+			P256DoubleInto(outX, outY, outZ, aX, aY, aZ, ctx, sc)
+		} else {
+			FeZeroInPlace(outX)
+			FeCopy(outY, ctx.oneMontP)
+			FeZeroInPlace(outZ)
+		}
+		return
+	}
+	// h = u2 - u1, r = s2 - s1
+	FeSub(sc.s6, sc.s3, sc.s2, p)
+	FeSub(sc.s7, sc.s5, sc.s4, p)
+	// hh = h^2, hhh = h * hh, v = u1 * hh
+	FeMul(sc.s8, sc.s6, sc.s6, p, n0, t)
+	FeMul(sc.s9, sc.s6, sc.s8, p, n0, t)
+	FeMul(sc.s10, sc.s2, sc.s8, p, n0, t)
+	// x3 = r^2 - hhh - 2v
+	FeMul(sc.s11, sc.s7, sc.s7, p, n0, t)
+	FeSub(sc.s11, sc.s11, sc.s9, p)
+	FeAdd(sc.s12, sc.s10, sc.s10, p)
+	FeSub(sc.s11, sc.s11, sc.s12, p)
+	// y3 = r * (v - x3) - s1 * hhh
+	FeSub(sc.s13, sc.s10, sc.s11, p)
+	FeMul(sc.s13, sc.s7, sc.s13, p, n0, t)
+	FeMul(sc.s14, sc.s4, sc.s9, p, n0, t)
+	FeSub(sc.s13, sc.s13, sc.s14, p)
+	// z3 = (a.z * b.z) * h
+	FeMul(sc.s15, aZ, bZ, p, n0, t)
+	FeMul(sc.s15, sc.s15, sc.s6, p, n0, t)
+	FeCopy(outX, sc.s11)
+	FeCopy(outY, sc.s13)
+	FeCopy(outZ, sc.s15)
+}
+
+/// Shamir's trick: computes `u1 * g + u2 * q` on P-256 using reusable fixed-limb point buffers.
+fun P256DoubleScalarMultFixed(u1: List[U32], g: P256PointFixed, u2: List[U32], q: P256PointFixed, ctx: P256Ctx, sc: P256Scratch) -> P256PointFixed {
+	let gPlusQ = P256PointFixed{ x: ZeroFe(); y: ZeroFe(); z: ZeroFe() }
+	P256AddInto(gPlusQ.x, gPlusQ.y, gPlusQ.z, g.x, g.y, g.z, q.x, q.y, q.z, ctx, sc)
+	let acc = P256PointFixed{ x: ZeroFe(); y: ZeroFe(); z: ZeroFe() }
+	FeCopy(acc.y, ctx.oneMontP)
+	var bit: I64 = 255
+	for bit >= 0 {
+		P256DoubleInto(acc.x, acc.y, acc.z, acc.x, acc.y, acc.z, ctx, sc)
+		let b1 = FeGetBit(u1, bit)
+		let b2 = FeGetBit(u2, bit)
 		if b1 && b2 {
-			acc = P256Add(acc, gPlusQ, p)
+			P256AddInto(acc.x, acc.y, acc.z, acc.x, acc.y, acc.z, gPlusQ.x, gPlusQ.y, gPlusQ.z, ctx, sc)
 		} else if b1 {
-			acc = P256Add(acc, g, p)
+			P256AddInto(acc.x, acc.y, acc.z, acc.x, acc.y, acc.z, g.x, g.y, g.z, ctx, sc)
 		} else if b2 {
-			acc = P256Add(acc, q, p)
+			P256AddInto(acc.x, acc.y, acc.z, acc.x, acc.y, acc.z, q.x, q.y, q.z, ctx, sc)
 		}
 		bit -= 1
 	}
@@ -133,34 +458,50 @@ fun P256DoubleScalarMult(u1: BigUint, g: P256Point, u2: BigUint, q: P256Point, p
 }
 
 /// Parses an uncompressed 65-byte SEC1 P-256 public key (`0x04 || X || Y`) and verifies it lies on the curve.
-fun P256ParsePublicKey(pubBytes: List[U8], params: P256Params) -> P256Point ! String {
+fun P256ParsePublicKeyFixed(pubBytes: List[U8], ctx: P256Ctx, sc: P256Scratch) -> P256PointFixed ! String {
 	if pubBytes.Len() != 65 || pubBytes[0] != 0x04 as U8 {
 		return .Err("tls: p256: expected 65-byte uncompressed public key")
 	}
-	let x = BigUint.FromBeBytes(SliceBytes(pubBytes, 1, 33))
-	let y = BigUint.FromBeBytes(SliceBytes(pubBytes, 33, 65))
-	if BigUintCmp(x, params.p) >= 0 || BigUintCmp(y, params.p) >= 0 {
+	let xNorm = FeFromBeBytes(pubBytes, 1, 32)
+	let yNorm = FeFromBeBytes(pubBytes, 33, 32)
+	if FeCmp(xNorm, ctx.p) >= 0 || FeCmp(yNorm, ctx.p) >= 0 {
 		return .Err("tls: p256: public key coordinate out of range")
 	}
+	let xMont = ZeroFe()
+	FeToMont(xMont, xNorm, ctx.r2p, ctx.p, ctx.n0invP, sc.mulT)
+	let yMont = ZeroFe()
+	FeToMont(yMont, yNorm, ctx.r2p, ctx.p, ctx.n0invP, sc.mulT)
 	// Verify y^2 == x^3 - 3x + b (mod p)
-	let lhs = BigUintModMul(y, y, params.p)
-	let x2 = BigUintModMul(x, x, params.p)
-	let x3 = BigUintModMul(x2, x, params.p)
-	let threeX = P256Mod3(x, params.p)
-	let rhs = BigUintModAdd(BigUintModSub(x3, threeX, params.p), params.b, params.p)
-	if BigUintCmp(lhs, rhs) != 0 {
+	FeMul(sc.s0, yMont, yMont, ctx.p, ctx.n0invP, sc.mulT)
+	FeMul(sc.s1, xMont, xMont, ctx.p, ctx.n0invP, sc.mulT)
+	FeMul(sc.s2, sc.s1, xMont, ctx.p, ctx.n0invP, sc.mulT)
+	FeAdd(sc.s3, xMont, xMont, ctx.p)
+	FeAdd(sc.s3, sc.s3, xMont, ctx.p)
+	FeSub(sc.s4, sc.s2, sc.s3, ctx.p)
+	FeAdd(sc.s4, sc.s4, ctx.bMont, ctx.p)
+	if FeCmp(sc.s0, sc.s4) != 0 {
 		return .Err("tls: p256: public key not on curve")
 	}
-	.Ok(P256Point{ x: x; y: y; z: BigUint.One() })
+	let z = ZeroFe()
+	FeCopy(z, ctx.oneMontP)
+	.Ok(P256PointFixed{ x: xMont; y: yMont; z: z })
 }
 
 struct EcdsaSigPair {
-	r: BigUint
-	s: BigUint
+	r: List[U32]
+	s: List[U32]
 }
 
-/// Parses an ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }` ECDSA signature.
-fun ParseEcdsaDerSignature(der: List[U8]) -> EcdsaSigPair ! String {
+fun SkipLeadingZeroIndex(bytes: List[U8], start: I64, end: I64) -> I64 {
+	var i = start
+	for i < end && bytes[i] == 0 as U8 {
+		i += 1
+	}
+	i
+}
+
+/// Parses an ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }` ECDSA signature into fixed 8-limb integers.
+fun ParseEcdsaDerSignatureFixed(der: List[U8]) -> EcdsaSigPair ! String {
 	let seq = try ReadDerTlv(der, 0, der.Len())
 	if seq.tag != 0x30 as U8 || seq.nextPos != der.Len() {
 		return .Err("tls: ecdsa: invalid DER SEQUENCE")
@@ -171,44 +512,73 @@ fun ParseEcdsaDerSignature(der: List[U8]) -> EcdsaSigPair ! String {
 	if sTlv.tag != 0x02 as U8 || sTlv.nextPos != seq.valueEnd {
 		return .Err("tls: ecdsa: expected INTEGER s")
 	}
-	let rBytes = StripLeadingZeroBytes(SliceBytes(der, rTlv.valueStart, rTlv.valueEnd))
-	let sBytes = StripLeadingZeroBytes(SliceBytes(der, sTlv.valueStart, sTlv.valueEnd))
-	if rBytes.Len() == 0 || sBytes.Len() == 0 {
-		return .Err("tls: ecdsa: empty r or s")
-	}
-	.Ok(EcdsaSigPair{ r: BigUint.FromBeBytes(rBytes); s: BigUint.FromBeBytes(sBytes) })
+	let rStart = SkipLeadingZeroIndex(der, rTlv.valueStart, rTlv.valueEnd)
+	let sStart = SkipLeadingZeroIndex(der, sTlv.valueStart, sTlv.valueEnd)
+	let rLen = rTlv.valueEnd - rStart
+	let sLen = sTlv.valueEnd - sStart
+	if rLen <= 0 || sLen <= 0 { return .Err("tls: ecdsa: empty r or s") }
+	if rLen > 32 || sLen > 32 { return .Err("tls: ecdsa: r or s exceeds 256 bits") }
+	.Ok(EcdsaSigPair{
+		r: FeFromBeBytes(der, rStart, rLen)
+		s: FeFromBeBytes(der, sStart, sLen)
+	})
 }
 
 /// Verifies an ASN.1 DER-encoded ECDSA P-256 signature over a precomputed `digest`
 /// (SHA-256 or SHA-384; truncated to leftmost 32 bytes per FIPS 186-4).
 pub fun EcdsaP256VerifyDigest(pubKey65: List[U8], digest: List[U8], sigDer: List[U8]) -> Bool {
-	let params = GetP256Params()
-	let q = match P256ParsePublicKey(pubKey65, params) {
+	let ctx = GetP256Ctx()
+	let sc = NewP256Scratch()
+	let q = match P256ParsePublicKeyFixed(pubKey65, ctx, sc) {
 		.Ok(pt) => pt
 		.Err(_) => return false
 	}
-	let sig = match ParseEcdsaDerSignature(sigDer) {
+	let sig = match ParseEcdsaDerSignatureFixed(sigDer) {
 		.Ok(pair) => pair
 		.Err(_) => return false
 	}
-	if sig.r.IsZero() || BigUintCmp(sig.r, params.n) >= 0 { return false }
-	if sig.s.IsZero() || BigUintCmp(sig.s, params.n) >= 0 { return false }
+	if FeIsZero(sig.r) || FeCmp(sig.r, ctx.n) >= 0 { return false }
+	if FeIsZero(sig.s) || FeCmp(sig.s, ctx.n) >= 0 { return false }
 
-	let zBytes = if digest.Len() > 32 { SliceBytes(digest, 0, 32) } else { digest }
-	let z = BigUint.FromBeBytes(zBytes)
-	let w = BigUintModInvPrime(sig.s, params.n)
-	let u1 = BigUintModMul(z, w, params.n)
-	let u2 = BigUintModMul(sig.r, w, params.n)
+	let zLen = if digest.Len() > 32 { 32 } else { digest.Len() }
+	let z = FeFromBeBytes(digest, 0, zLen)
+	if FeCmp(z, ctx.n) >= 0 {
+		FeSubRaw(z, ctx.n)
+	}
+	let zMont = ZeroFe()
+	FeToMont(zMont, z, ctx.r2n, ctx.n, ctx.n0invN, sc.mulT)
+	let sMont = ZeroFe()
+	FeToMont(sMont, sig.s, ctx.r2n, ctx.n, ctx.n0invN, sc.mulT)
+	let rMont = ZeroFe()
+	FeToMont(rMont, sig.r, ctx.r2n, ctx.n, ctx.n0invN, sc.mulT)
+	let wMont = ZeroFe()
+	FeInv(wMont, sMont, ctx.expN, ctx.n, ctx.n0invN, ctx.oneMontN, sc.mulT, sc.s0)
+	let u1Mont = ZeroFe()
+	FeMul(u1Mont, zMont, wMont, ctx.n, ctx.n0invN, sc.mulT)
+	let u2Mont = ZeroFe()
+	FeMul(u2Mont, rMont, wMont, ctx.n, ctx.n0invN, sc.mulT)
+	let u1 = ZeroFe()
+	FeFromMont(u1, u1Mont, ctx.oneNormal, ctx.n, ctx.n0invN, sc.mulT)
+	let u2 = ZeroFe()
+	FeFromMont(u2, u2Mont, ctx.oneNormal, ctx.n, ctx.n0invN, sc.mulT)
 
-	let g = P256Point{ x: params.gx; y: params.gy; z: BigUint.One() }
-	let pt = P256DoubleScalarMult(u1, g, u2, q, params.p)
-	if P256IsInfinity(pt) { return false }
+	let g = P256PointFixed{ x: ctx.gxMont; y: ctx.gyMont; z: ctx.oneMontP }
+	let pt = P256DoubleScalarMultFixed(u1, g, u2, q, ctx, sc)
+	if FeIsZero(pt.z) { return false }
 
-	let z2 = BigUintModMul(pt.z, pt.z, params.p)
-	let z2Inv = BigUintModInvPrime(z2, params.p)
-	let xAff = BigUintModMul(pt.x, z2Inv, params.p)
-	let v = BigUintMod(xAff, params.n)
-	BigUintCmp(v, sig.r) == 0
+	let z2 = ZeroFe()
+	FeMul(z2, pt.z, pt.z, ctx.p, ctx.n0invP, sc.mulT)
+	let z2Inv = ZeroFe()
+	FeInv(z2Inv, z2, ctx.expP, ctx.p, ctx.n0invP, ctx.oneMontP, sc.mulT, sc.s0)
+	let xAff = ZeroFe()
+	FeMul(xAff, pt.x, z2Inv, ctx.p, ctx.n0invP, sc.mulT)
+	FeFromMont(xAff, xAff, ctx.oneNormal, ctx.p, ctx.n0invP, sc.mulT)
+	let v = ZeroFe()
+	FeCopy(v, xAff)
+	if FeCmp(v, ctx.n) >= 0 {
+		FeSubRaw(v, ctx.n)
+	}
+	FeCmp(v, sig.r) == 0
 }
 
 /// Verifies an ASN.1 DER-encoded ECDSA P-256 signature with SHA-256 (`ecdsa_secp256r1_sha256`).
