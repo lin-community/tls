@@ -37,8 +37,11 @@ pub fun DecodePemBlocks(pem: String) -> List[PemBlock] ! String {
 		let endIdx = FindSubstrFrom(pem, endMarker, bodyStart)
 		if endIdx < 0 { return .Err("tls: pem: missing END footer for " + label) }
 		let b64Body = pem.Slice(bodyStart, endIdx)
-		let rawStr = try encoding.Base64Decode(b64Body)
-		blocks.Push(PemBlock{ label: label; der: StringToBytes(rawStr) })
+		let rawBytes = match encoding.Base64Decode(b64Body) {
+			.Ok(b) => b
+			.Err(e) => return .Err(e.message)
+		}
+		blocks.Push(PemBlock{ label: label; der: rawBytes })
 		pos = endIdx + endMarker.Len()
 	}
 	.Ok(blocks)
@@ -46,7 +49,7 @@ pub fun DecodePemBlocks(pem: String) -> List[PemBlock] ! String {
 
 /// Encodes `der` bytes as a standard 64-column PEM block with `label`.
 pub fun EncodePemBlock(label: String, der: List[U8]) -> String {
-	let b64 = encoding.Base64Encode(BytesToString(der))
+	let b64 = encoding.Base64Encode(der.AsSlice())
 	let sb = StringBuilder.New()
 	sb.Append("-----BEGIN ")
 	sb.Append(label)

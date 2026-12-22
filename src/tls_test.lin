@@ -377,15 +377,15 @@ fun TestLoopbackTls13HandshakeAllSuitesAndPostQuantum(t: ^testing.Test) {
 		let suite = testSuites[caseIdx]
 		let usePq = testPq[caseIdx]
 
-		var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 			.Ok(l) => l
 			.Err(e) => {
-				t.Fail(e)
+				t.Fail(e.message)
 				return
 			}
 		}
 
-		let port = listener.Port()
+		let port = listener.Port() as I64
 
 		var srvCfg = baseSrvCfg
 		srvCfg.cipherSuites = [suite]
@@ -509,15 +509,15 @@ fun TestLoopbackTls13HandshakeAllSuitesAndPostQuantum(t: ^testing.Test) {
 		}
 	}
 
-	var badListener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var badListener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.message)
 			return
 		}
 	}
 
-	let badPort = badListener.Port()
+	let badPort = badListener.Port() as I64
 	let badSrv = spawn {
 		if let .Ok(tcp) = badListener.Accept() {
 			if let .Ok(s) = TlsServer.Accept(tcp, baseSrvCfg) {
@@ -555,15 +555,15 @@ fun TestLoopbackHttpsGetAndPostChunkedAndContentLength(t: ^testing.Test) {
 		}
 	}
 
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.message)
 			return
 		}
 	}
 
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let srvTask = spawn {
 		// Connection 1: GET -> Transfer-Encoding: chunked response
@@ -836,14 +836,14 @@ fun TestLoopbackCloseNotifyCleanEof(t: ^testing.Test) {
 			return
 		}
 	}
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		let tcp = match listener.Accept() {
 			.Ok(s) => s
@@ -1005,14 +1005,14 @@ fun TestTruncatedConnectionReturnsError(t: ^testing.Test) {
 			return
 		}
 	}
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		let tcp = match listener.Accept() {
 			.Ok(s) => s
@@ -1058,14 +1058,14 @@ fun TestTruncatedConnectionReturnsError(t: ^testing.Test) {
 
 @Test
 fun TestServerHelloUnofferedCipherSuiteRejected(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		let tcp = match listener.Accept() {
 			.Ok(s) => s
@@ -1093,11 +1093,9 @@ fun TestServerHelloUnofferedCipherSuiteRejected(t: ^testing.Test) {
 		}
 		// Hold the connection open until the client validates the ServerHello,
 		// rejects the unoffered suite, and closes its side.
-		match tcp.Recv(1) {
-			.Ok(_) => {}
-			.Err(_) => {}
-		}
 		var tc = tcp
+		let drain: List[U8] = []
+		_ = tc.Read(drain, 1)
 		tc.Close()
 		true
 	}
@@ -1119,14 +1117,14 @@ fun TestServerHelloUnofferedCipherSuiteRejected(t: ^testing.Test) {
 
 @Test
 fun TestAlpnMismatchRejected(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		let tcp = match listener.Accept() {
 			.Ok(s) => s
@@ -1265,14 +1263,14 @@ fun TestPlaintextCloseNotifyAndExcessiveCcsRejected(t: ^testing.Test) {
 	}
 
 	// Case 1: Plaintext close_notify alert injected after handshake MUST be rejected (not clean EOF)
-	var l1 = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var l1 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.message)
 			return
 		}
 	}
-	let port1 = l1.Port()
+	let port1 = l1.Port() as I64
 	let srv1 = spawn {
 		let tcp = match l1.Accept() {
 			.Ok(s) => s
@@ -1294,11 +1292,9 @@ fun TestPlaintextCloseNotifyAndExcessiveCcsRejected(t: ^testing.Test) {
 			.Err(_) => return false
 		}
 		// Keep TCP open until client rejects the plaintext alert and closes
-		match tcp.Recv(1) {
-			.Ok(_) => {}
-			.Err(_) => {}
-		}
 		var tc = tcp
+		let drain: List[U8] = []
+		_ = tc.Read(drain, 1)
 		tc.Close()
 		true
 	}
@@ -1327,14 +1323,14 @@ fun TestPlaintextCloseNotifyAndExcessiveCcsRejected(t: ^testing.Test) {
 	l1.Close()
 
 	// Case 2: <= 2 consecutive CCS records tolerated, encrypted close_notify still yields clean EOF
-	var l2 = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var l2 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.message)
 			return
 		}
 	}
-	let port2 = l2.Port()
+	let port2 = l2.Port() as I64
 	let srv2 = spawn {
 		let tcp = match l2.Accept() {
 			.Ok(s) => s
@@ -1401,14 +1397,14 @@ fun TestPlaintextCloseNotifyAndExcessiveCcsRejected(t: ^testing.Test) {
 	l2.Close()
 
 	// Case 3: > 2 consecutive plaintext CCS records MUST be rejected
-	var l3 = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var l3 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.message)
 			return
 		}
 	}
-	let port3 = l3.Port()
+	let port3 = l3.Port() as I64
 	let srv3 = spawn {
 		let tcp = match l3.Accept() {
 			.Ok(s) => s
@@ -1429,11 +1425,9 @@ fun TestPlaintextCloseNotifyAndExcessiveCcsRejected(t: ^testing.Test) {
 			.Ok(_) => {}
 			.Err(_) => return false
 		}
-		match tcp.Recv(1) {
-			.Ok(_) => {}
-			.Err(_) => {}
-		}
 		var tc = tcp
+		let drain: List[U8] = []
+		_ = tc.Read(drain, 1)
 		tc.Close()
 		true
 	}
@@ -1689,10 +1683,10 @@ fun TestLiveInteropTlsServer(t: ^testing.Test) {
 		}
 	}
 
-	var listener = match net.TcpListener.Listen("127.0.0.1", port) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("Listen failed: " + e)
+			t.Fail("Listen failed: " + e.message)
 			return
 		}
 	}
@@ -1709,7 +1703,7 @@ fun TestLiveInteropTlsServer(t: ^testing.Test) {
 	let tcp = match listener.Accept() {
 		.Ok(s) => s
 		.Err(e) => {
-			t.Fail("Accept failed: " + e)
+			t.Fail("Accept failed: " + e.message)
 			return
 		}
 	}
@@ -1763,14 +1757,14 @@ fun TestTlsIoStreamReaderWriterLoopback(t: ^testing.Test) {
 		}
 	}
 
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let srvTask = spawn {
 		let tcp = match listener.Accept() {
@@ -1875,14 +1869,14 @@ fun TestHttpsChunkedEmbeddedTerminatorBytes(t: ^testing.Test) {
 		}
 	}
 
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let srvTask = spawn {
 		let tcp = match listener.Accept() {
@@ -2020,14 +2014,14 @@ fun TestTlsClientAllowsServerWithoutAlpnAndRejectsUnofferedAlpn(t: ^testing.Test
 		}
 	}
 
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.message)
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		let tcp = match listener.Accept() {
 			.Ok(s) => s
@@ -2060,14 +2054,14 @@ fun TestTlsClientAllowsServerWithoutAlpnAndRejectsUnofferedAlpn(t: ^testing.Test
 	t.Assert(srvTask.Join(), "no-ALPN server task failed")
 
 	// Part B: server selecting an unoffered non-empty ALPN protocol must be rejected.
-	var listener2 = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener2 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.message)
 			return
 		}
 	}
-	let port2 = listener2.Port()
+	let port2 = listener2.Port() as I64
 	let srvTask2 = spawn {
 		let tcp = match listener2.Accept() {
 			.Ok(s) => s

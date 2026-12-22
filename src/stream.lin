@@ -9,11 +9,14 @@ import std.net
 import std.time
 
 fun SendAllTcp(tcp: net.TcpStream, data: List[U8]) -> Unit ! String {
+	var tcpMut = tcp
 	var off: I64 = 0
 	for off < data.Len() {
 		let chunkEnd = if off + 16384 < data.Len() { off + 16384 } else { data.Len() }
-		let chunk = String.FromBytes(data[off..chunkEnd])
-		let sent = try tcp.Send(chunk)
+		let sent = match tcpMut.Write(data[off..chunkEnd]) {
+			.Ok(n) => n
+			.Err(e) => return .Err(e.message)
+		}
 		if sent <= 0 { return .Err("tls: tcp send returned 0 bytes") }
 		off += sent
 	}
@@ -53,9 +56,11 @@ def WireReader {
 			self.Compact()
 			let want = n - (self.buf.Len() - self.off)
 			let req = if want > 16384 { want } else { 16384 }
-			let chunk = try self.tcp.Recv(req)
-			if chunk.Len() == 0 { return .Err("tls: unexpected EOF on TCP stream") }
-			self.buf.AppendSlice(chunk.Bytes())
+			let got = match self.tcp.Read(self.buf, req) {
+				.Ok(k) => k
+				.Err(e) => return .Err(e.message)
+			}
+			if got == 0 { return .Err("tls: unexpected EOF on TCP stream") }
 		}
 		let out = SliceBytes(self.buf, self.off, self.off + n)
 		self.off += n
@@ -449,13 +454,23 @@ def TlsClient {
 
 	/// Resolves `host`, establishes a TCP connection to `host:port`, and completes a TLS 1.3 handshake.
 	pub fun Connect(host: String, port: I64, config: TlsClientConfig) -> TlsStream ! String {
-		let ip = try net.ResolveHost(host)
-		var tcp = try net.TcpStream.Connect(ip, port)
+		if port < 0 || port > 65535 {
+			return .Err("tls: invalid port: " + I64ToString(port))
+		}
+		let ips = match net.Resolve(host) {
+			.Ok(list) => list
+			.Err(e) => return .Err(e.message)
+		}
+		if ips.Len() == 0 { return .Err("tls: failed to resolve host: " + host) }
+		var tcp = match net.TcpStream.Connect(net.SocketAddr.New(ips[0], port as U16)) {
+			.Ok(s) => s
+			.Err(e) => return .Err(e.message)
+		}
 		if config.readTimeoutMs > 0 {
-			tcp.SetReadTimeoutMs(config.readTimeoutMs)
+			tcp.SetReadTimeout(time.Duration.FromMillis(config.readTimeoutMs))
 		}
 		if config.writeTimeoutMs > 0 {
-			tcp.SetWriteTimeoutMs(config.writeTimeoutMs)
+			tcp.SetWriteTimeout(time.Duration.FromMillis(config.writeTimeoutMs))
 		}
 		let verifyName = if config.serverName.Len() > 0 { config.serverName } else { host }
 		match TlsClient.Handshake(tcp, verifyName, config) {
@@ -700,10 +715,10 @@ def TlsServer {
 		}
 		var tcpMut = tcp
 		if config.readTimeoutMs > 0 {
-			tcpMut.SetReadTimeoutMs(config.readTimeoutMs)
+			tcpMut.SetReadTimeout(time.Duration.FromMillis(config.readTimeoutMs))
 		}
 		if config.writeTimeoutMs > 0 {
-			tcpMut.SetWriteTimeoutMs(config.writeTimeoutMs)
+			tcpMut.SetWriteTimeout(time.Duration.FromMillis(config.writeTimeoutMs))
 		}
 
 		var hsReader = HandshakeReader.New(WireReader.New(tcpMut))
