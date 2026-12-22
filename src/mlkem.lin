@@ -1,4 +1,4 @@
-//! NIST FIPS 203 ML-KEM public API wrappers delegating to `lin-community/pqc` 0.1.0,
+//! NIST FIPS 203 ML-KEM public API wrappers delegating to `lin-community/pqc` 0.1.1,
 //! plus TLS-specific `X25519MLKEM768` hybrid glue (IETF draft-ietf-tls-ecdhe-mlkem).
 
 import pqc

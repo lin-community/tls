@@ -1,6 +1,6 @@
 # tls
 
-Pure-Lin **RFC 8446 TLS 1.3** client, server, X.509 v3 certificate verifier, **X25519MLKEM768** post-quantum hybrid key exchange, and native **HTTPS/1.1** client — cryptographic primitives are shared with `lin-community/crypto` 0.1.3 and `lin-community/pqc` 0.1.0, with zero `std.ffi`/`@Extern`/`@Link` (`[pure]`).
+Pure-Lin **RFC 8446 TLS 1.3** client, server, X.509 v3 certificate verifier, **X25519MLKEM768** post-quantum hybrid key exchange, and native **HTTPS/1.1** client — cryptographic primitives are shared with `lin-community/crypto` 0.1.7 and `lin-community/pqc` 0.1.1, with zero `std.ffi`/`@Extern`/`@Link` (`[pure]`).
 
 ## Features
 
@@ -92,7 +92,7 @@ try cli.WriteString("hello over TLS 1.3!")
 - **EOF / truncation handling**: Only a TLS `close_notify` alert is treated as clean EOF (returning an empty read). An abrupt TCP close or truncated record returns an error to callers rather than silently looking like end-of-stream.
 - **System root stores (Windows)**: `LoadSystemRootCas` reads PEM bundles from common Unix/macOS paths. Windows CryptoAPI/registry certificate stores are not PEM files and are not auto-loaded; call `TlsClientConfig.AddRootCaPem` with an exported PEM bundle on Windows.
 - **Session resumption**: No PSK / session ticket resumption, 0-RTT early data, post-handshake client authentication (`CertificateRequest`), or token binding.
-- **Shared primitives via `lin-community/crypto` 0.1.3 and `lin-community/pqc` 0.1.0**: SHA-256, HMAC-SHA256, and HKDF-SHA256 use stack-allocated `std.hash` (`Array[U8, 32]`, zero intermediate heap allocation) for the TLS handshake/record-layer transcript and key schedule; SHA-384/512, HMAC-SHA384, HKDF-SHA384, AES-128/256-GCM (reusable `AesGcmCipher`), ChaCha20-Poly1305, X25519, and Ed25519 (strict verification) delegate to `lin-community/crypto` 0.1.3. FIPS 202 SHA-3/SHAKE/Keccak sponge and FIPS 203 ML-KEM-512/768/1024 delegate to `lin-community/pqc` 0.1.0 through preserved public wrappers (`sha3_wrapper.lin`, `mlkem.lin`) so existing `tls.KeccakSponge`/`Sha3_*`/`Shake*`/`MlKem*` callers keep working. TLS-specific pieces remain internal: P-256/RSA verification (`p256_rsa.lin`), `BigUint` and endian/byte helpers (`bytes.lin`), and the X25519MLKEM768 hybrid glue (`mlkem.lin`) combining `pqc` ML-KEM-768 with local X25519.
+- **Shared primitives via `lin-community/crypto` 0.1.7 and `lin-community/pqc` 0.1.1**: SHA-256, HMAC-SHA256, and HKDF-SHA256 use stack-allocated `std.hash` (`Array[U8, 32]`, zero intermediate heap allocation) for the TLS handshake/record-layer transcript and key schedule; SHA-384/512, HMAC-SHA384, HKDF-SHA384, AES-128/256-GCM (reusable `AesGcmCipher`), ChaCha20-Poly1305, X25519, and Ed25519 (strict verification) delegate to `lin-community/crypto` 0.1.7. FIPS 202 SHA-3/SHAKE/Keccak sponge and FIPS 203 ML-KEM-512/768/1024 delegate to `lin-community/pqc` 0.1.1 through preserved public wrappers (`sha3_wrapper.lin`, `mlkem.lin`) so existing `tls.KeccakSponge`/`Sha3_*`/`Shake*`/`MlKem*` callers keep working. TLS-specific pieces remain internal: P-256/RSA verification (`p256_rsa.lin`), `BigUint` and endian/byte helpers (`bytes.lin`), and the X25519MLKEM768 hybrid glue (`mlkem.lin`) combining `pqc` ML-KEM-768 with local X25519.
 
 ## Interoperability & Testing
 

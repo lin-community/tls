@@ -1,5 +1,5 @@
 //! Pure-Lin byte utilities, endian codecs, and `BigUint` arithmetic for RSA/ECDSA P-256.
-//! Common byte/hex and constant-time helpers delegate to `lin-community/crypto` 0.1.3.
+//! Common byte/hex and constant-time helpers delegate to `lin-community/crypto` 0.1.7.
 
 import core.bits
 import crypto

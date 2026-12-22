@@ -1,4 +1,4 @@
-//! TLS 1.3 X25519 (RFC 7748) and Ed25519 (RFC 8032) wrappers over `lin-community/crypto` 0.1.3.
+//! TLS 1.3 X25519 (RFC 7748) and Ed25519 (RFC 8032) wrappers over `lin-community/crypto` 0.1.7.
 
 import crypto
 

@@ -1,4 +1,4 @@
-//! Public FIPS 202 SHA-3 / SHAKE / Keccak sponge API wrappers delegating to `lin-community/pqc` 0.1.0.
+//! Public FIPS 202 SHA-3 / SHAKE / Keccak sponge API wrappers delegating to `lin-community/pqc` 0.1.1.
 
 import pqc
 

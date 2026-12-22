@@ -433,7 +433,7 @@ fun HttpsRequestWithLimitsSlice(method: String, url: String, headers: Map[String
 		sb.Append("\r\n")
 	}
 	if !hasUserAgent {
-		sb.Append("User-Agent: lin-tls/0.1.0\r\n")
+		sb.Append("User-Agent: lin-tls/0.2.0\r\n")
 	}
 	if !hasConnection {
 		sb.Append("Connection: close\r\n")
