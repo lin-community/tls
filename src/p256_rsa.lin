@@ -693,7 +693,7 @@ pub fun RsaPssVerify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U8], s
 	AppendBytes(mPrime, mHash)
 	AppendBytes(mPrime, salt)
 	let hPrime = RsaHashDigest(alg, mPrime)
-	ConstantTimeEqual(h, hPrime)
+	h.AsSlice() == hPrime.AsSlice()
 }
 
 /// Verifies an RFC 8017 RSASSA-PKCS1-v1_5 signature (used in X.509 certificate chains).
@@ -711,7 +711,10 @@ pub fun RsaPkcs1v15Verify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U
 		.Sha512 => "3051300d060960864801650304020305000440"
 	}
 
-	let prefix = HexToBytes(prefixHex).Ok() ?? []
+	let prefix = match HexToBytes(prefixHex) {
+		.Ok(v) => v
+		.Err(_) => return false
+	}
 	let mHash = RsaHashDigest(alg, message)
 	let tBytes = ConcatBytes(prefix, mHash)
 	if k < tBytes.Len() + 11 { return false }
@@ -728,5 +731,5 @@ pub fun RsaPkcs1v15Verify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U
 
 	let m = BigUintModPow(s, e, n)
 	let em = m.ToBeBytes(k)
-	ConstantTimeEqual(em, expected)
+	em.AsSlice() == expected.AsSlice()
 }

@@ -1,9 +1,10 @@
 @file:When(BuildTarget.IS_TEST)
 
+import std.net
 import std.testing
 
 fun TlsBenchPayload(n: I64) -> List[U8] {
-	let out: List[U8] = []
+	let out = List[U8].WithCapacity(n)
 	var i: I64 = 0
 	for i < n {
 		out.Push((i * 37 + 11 & 0xFF) as U8)
@@ -155,6 +156,158 @@ fun BenchRecordRoundTrip_1KB(b: ^testing.Bench) {
 		}
 		b.Keep(decRec.contentType)
 	})
+}
+
+@Bench
+fun BenchRecordRoundTrip_16KB(b: ^testing.Bench) {
+	let secret = ZeroBytes(32)
+	secret.Set(0, 0x42 as U8)
+	let enc0 = TlsBenchMust[RecordCipher](RecordCipher.FromTrafficSecret(.TlsAes128GcmSha256, secret), "record enc")
+	let dec0 = TlsBenchMust[RecordCipher](RecordCipher.FromTrafficSecret(.TlsAes128GcmSha256, secret), "record dec")
+	let encBox: List[RecordCipher] = [enc0]
+	let decBox: List[RecordCipher] = [dec0]
+	let pt = TlsBenchPayload(16384)
+	b.SetBytes(16384)
+	b.Iter(() => {
+		var enc = encBox[0]
+		let rec = TlsBenchMust[List[U8]](enc.EncryptRecord(CONTENT_APPLICATION_DATA, pt), "encrypt")
+		encBox.Set(0, enc)
+		let hdr = SliceBytes(rec, 0, 5)
+		let ct = SliceBytes(rec, 5, rec.Len())
+		var dec = decBox[0]
+		let decRec = TlsBenchMust[DecryptedRecord](dec.DecryptRecord(hdr, ct), "decrypt")
+		decBox.Set(0, dec)
+		if decRec.payload.Len() != 16384 {
+			panic "tls bench: 16KB record roundtrip length mismatch"
+		}
+		b.Keep(decRec.contentType)
+	})
+}
+
+@Bench
+fun BenchRecordEncrypt_16KB(b: ^testing.Bench) {
+	let secret = ZeroBytes(32)
+	secret.Set(0, 0x42 as U8)
+	let enc0 = TlsBenchMust[RecordCipher](RecordCipher.FromTrafficSecret(.TlsAes128GcmSha256, secret), "record enc")
+	let encBox: List[RecordCipher] = [enc0]
+	let pt = TlsBenchPayload(16384)
+	b.SetBytes(16384)
+	b.Iter(() => {
+		var enc = encBox[0]
+		let rec = TlsBenchMust[List[U8]](enc.EncryptRecord(CONTENT_APPLICATION_DATA, pt), "encrypt")
+		encBox.Set(0, enc)
+		b.Keep(rec.Len())
+	})
+}
+
+@Bench
+fun BenchHmacSha256_1KB(b: ^testing.Bench) {
+	let key = TlsBenchPayload(32)
+	let data = TlsBenchPayload(1024)
+	b.SetBytes(1024)
+	b.Iter(() => { b.Keep(HmacSha256(key, data).Len()) })
+}
+
+@Bench
+fun BenchHkdfExpandSha256_32B(b: ^testing.Bench) {
+	let prk = TlsBenchPayload(32)
+	let info: List[U8] = []
+	b.Iter(() => {
+		let okm = TlsBenchMust[List[U8]](HkdfSha256Expand(prk, info, 32), "hkdf")
+		b.Keep(okm.Len())
+	})
+}
+
+@Bench
+fun BenchLoopbackTls13Throughput1MB(b: ^testing.Bench) {
+	let srvCfg0 = TlsBenchMust[TlsServerConfig](TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]), "server cfg")
+	var srvCfg = srvCfg0
+	srvCfg.alpnProtocols = ["http/1.1"]
+	let rootCert = TlsBenchMust[X509Cert](ParseX509Der(srvCfg.certChainDer[0]), "root cert")
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => panic ("tls bench: loopback listen failed: " + e.ToString())
+	}
+	let port = listener.Port() as I64
+	let total: I64 = 1_048_576
+	let serverErrBox: List[String] = [""]
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				serverErrBox.Set(0, "accept: " + e.ToString())
+				return false
+			}
+		}
+		var srv = match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => s
+			.Err(e) => {
+				serverErrBox.Set(0, "tls accept: " + e)
+				return false
+			}
+		}
+		defer {
+			srv.Close()
+		}
+		let ack: List[U8] = [0x41 as U8]
+		var pending: I64 = 0
+		for true {
+			let part = match srv.Read(16384) {
+				.Ok(p) => p
+				.Err(e) => {
+					serverErrBox.Set(0, "tls read: " + e)
+					return false
+				}
+			}
+			if part.Len() == 0 { break }
+			pending += part.Len()
+			for pending >= total {
+				pending -= total
+				match srv.Write(ack) {
+					.Ok(_) => {}
+					.Err(e) => {
+						serverErrBox.Set(0, "tls ack write: " + e)
+						return false
+					}
+				}
+			}
+		}
+		true
+	}
+	var cfg = TlsClientConfig.Default()
+	cfg.rootCas = [rootCert]
+	cfg.alpnProtocols = ["http/1.1"]
+	cfg.enablePostQuantum = false
+	var cli0 = TlsBenchMust[TlsStream](TlsClient.Connect("127.0.0.1", port, cfg), "connect")
+	let cliBox: List[TlsStream] = [cli0]
+	let payload = TlsBenchPayload(total)
+	b.SetBytes(total)
+	b.Iter(() => {
+		var cli = cliBox[0]
+		match cli.WriteAll(payload) {
+			.Ok(_) => {}
+			.Err(e) => panic ("tls bench: loopback write failed: " + e)
+		}
+		var acked: I64 = 0
+		for acked < 1 {
+			let part = match cli.Read(16) {
+				.Ok(p) => p
+				.Err(e) => panic ("tls bench: loopback ack read failed: " + e)
+			}
+			if part.Len() == 0 {
+				panic "tls bench: loopback premature EOF"
+			}
+			acked += part.Len()
+		}
+		cliBox.Set(0, cli)
+		b.Keep(acked)
+	})
+	var cliEnd = cliBox[0]
+	cliEnd.Close()
+	listener.Close()
+	if !srvTask.Join() {
+		panic ("tls bench: loopback server failed: " + serverErrBox[0])
+	}
 }
 
 @Bench

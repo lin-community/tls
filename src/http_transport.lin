@@ -1,0 +1,185 @@
+//! Pluggable `std.http.Transport` adapter backed by the pure-Lin TLS 1.3 client.
+//! Supports explicit `http://` (plain TCP) and `https://` (TLS 1.3 with default
+//! certificate + hostname verification, or custom root CA PEM).
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.http
+import std.time
+
+/// Backward-compatible alias for the TLS client configuration.
+pub type TlsConfig = TlsClientConfig
+
+/// HTTP transport that routes `https://` through pure-Lin TLS 1.3 and `http://`
+/// through plain TCP. Never downgrades `https://` to plaintext.
+pub struct TlsHttpTransport {
+	pub opts: http.ClientOptions = http.ClientOptions{}
+	pub tlsConfig: TlsConfig = TlsClientConfig.Default()
+	pub rootCaPem: String = ""
+}
+
+def TlsHttpTransport {
+	/// Creates a transport with default HTTP and TLS options.
+	pub fun New() -> TlsHttpTransport {
+		TlsHttpTransport{}
+	}
+
+	/// Creates a transport with explicit `http.ClientOptions`.
+	pub fun WithOptions(opts: http.ClientOptions) -> TlsHttpTransport {
+		TlsHttpTransport{ opts: opts }
+	}
+
+	/// Creates a transport with explicit `TlsClientConfig`.
+	pub fun WithTlsConfig(tlsConfig: TlsClientConfig) -> TlsHttpTransport {
+		TlsHttpTransport{ tlsConfig: tlsConfig }
+	}
+
+	/// Creates a transport with explicit `http.ClientOptions` and `TlsClientConfig`.
+	pub fun WithOptionsAndTlsConfig(opts: http.ClientOptions, tlsConfig: TlsClientConfig) -> TlsHttpTransport {
+		TlsHttpTransport{ opts: opts; tlsConfig: tlsConfig }
+	}
+}
+
+@NoGC
+fun IsTokenCharTransport(b: U8) -> Bool {
+	if b >= b'a' && b <= b'z' { return true }
+	if b >= b'A' && b <= b'Z' { return true }
+	if b >= b'0' && b <= b'9' { return true }
+	b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\'' || b == b'*' || b == b'+' || b == b'-' || b == b'.' || b == b'^' || b == b'_' || b == b'`' || b == b'|' || b == b'~'
+}
+
+@NoGC
+fun IsValidTokenTransport(s: String) -> Bool {
+	if s.Len() == 0 { return false }
+	var i: I64 = 0
+	for i < s.Len() {
+		if !IsTokenCharTransport(s.ByteAt(i)) { return false }
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun IsValidHeaderValueTransport(s: String) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == 0u8 || b == b'\r' || b == b'\n' || b == 0x7Fu8 { return false }
+		if b < 0x20u8 && b != b'\t' { return false }
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun IsValidRequestTargetTransport(s: String) -> Bool {
+	if s.Len() == 0 { return false }
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b <= 0x20u8 || b == 0x7Fu8 { return false }
+		i += 1
+	}
+	true
+}
+
+fun ValidateTransportRequest(req: http.Request) -> Unit ! http.HttpError {
+	if !IsValidTokenTransport(req.method) {
+		return .Err(http.HttpError.New(.InvalidMethod, "tls: invalid HTTP method"))
+	}
+	for k, v in req.headers {
+		if !IsValidTokenTransport(k) {
+			return .Err(http.HttpError.New(.InvalidHeader, "tls: invalid header name: " + k))
+		}
+		if !IsValidHeaderValueTransport(v) {
+			return .Err(http.HttpError.New(.InvalidHeader, "tls: invalid header value for: " + k))
+		}
+	}
+	.Ok(.())
+}
+
+fun DurationToTimeoutMillisHt(d: time.Duration) -> I64 {
+	let ns = d.AsNanos()
+	if ns <= 0 { return 0 }
+	var ms = ns / 1_000_000
+	if ns % 1_000_000 != 0 {
+		ms += 1
+	}
+	ms
+}
+
+fun CapTransportLimit(value: I64, hardCap: I64) -> I64 {
+	if value <= 0 || value > hardCap { return hardCap }
+	value
+}
+
+def TlsHttpTransport: http.Transport {
+	/// Executes `req` over HTTP/1.1: `http://` uses plain TCP, `https://` uses TLS 1.3.
+	/// Certificate and hostname verification stay enabled by default; a bad certificate,
+	/// hostname mismatch, or plaintext server on an `https://` URL returns `.Err`.
+	pub fun RoundTrip(var self, req: http.Request) -> http.Response ! http.HttpError {
+		try ValidateTransportRequest(req)
+		let rawPath = req.path
+		if rawPath.StartsWith("http://") {
+			// Explicit plaintext scheme only: delegate to std.http's plain TCP transport.
+			return http.SendWith(req, self.opts)
+		}
+		var url = rawPath
+		if !rawPath.StartsWith("https://") {
+			if rawPath.Contains("://") {
+				return .Err(http.HttpError.New(.UnsupportedScheme, "tls: unsupported URL scheme (expected http:// or https://)"))
+			}
+			let hostHeader = match req.Header("Host") {
+				.Some(v) => v
+				.None => return .Err(http.HttpError.New(.InvalidUrl, "tls: relative request path requires full URL or Host header"))
+			}
+			if hostHeader.Len() == 0 || !IsValidHeaderValueTransport(hostHeader) {
+				return .Err(http.HttpError.New(.InvalidUrl, "tls: invalid Host header"))
+			}
+			let rel = if rawPath.Len() == 0 {
+				"/"
+			} else if rawPath.StartsWith("/") || rawPath.StartsWith("?") {
+				rawPath
+			} else {
+				"/" + rawPath
+			}
+			url = "https://" + hostHeader + rel
+		}
+		// Validate the URL strictly (including IPv6 brackets and port range).
+		let parsed = try http.ParseUrl(url)
+		if parsed.scheme != "https" {
+			return .Err(http.HttpError.New(.UnsupportedScheme, "tls: expected https URL"))
+		}
+		if !IsValidRequestTargetTransport(parsed.path) {
+			return .Err(http.HttpError.New(.InvalidUrl, "tls: invalid HTTP request target"))
+		}
+
+		var cfg = self.tlsConfig
+		if self.rootCaPem.Len() > 0 {
+			match cfg.AddRootCaPem(self.rootCaPem) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(http.HttpError.New(.Transport, e))
+			}
+		}
+		if cfg.alpnProtocols.Len() == 0 {
+			cfg.alpnProtocols = ["http/1.1"]
+		}
+		cfg.readTimeoutMs = DurationToTimeoutMillisHt(self.opts.readTimeout)
+		cfg.writeTimeoutMs = DurationToTimeoutMillisHt(self.opts.writeTimeout)
+
+		// Hard caps: response headers <= 64 KiB, response body <= opts.maxBodyBytes
+		// (clamped to the library's 64 MiB maximum). Never bypassed by caller options.
+		let maxHeaderBytes = CapTransportLimit(self.opts.maxHeaderBytes, DEFAULT_MAX_HEADER_BYTES)
+		let maxBodyBytes = CapTransportLimit(self.opts.maxBodyBytes, DEFAULT_MAX_BODY_BYTES)
+		let resp = match HttpsRequestWithLimitsSlice(req.method, url, req.headers, req.body.Bytes(), cfg, maxHeaderBytes, maxBodyBytes) {
+			.Ok(r) => r
+			.Err(e) => return .Err(http.HttpError.New(.Transport, e))
+		}
+		.Ok(http.Response{
+			status: resp.statusCode
+			statusText: resp.statusText
+			headers: resp.headers
+			body: resp.BodyString()
+		})
+	}
+}

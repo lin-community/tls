@@ -37,8 +37,11 @@ pub fun DecodePemBlocks(pem: String) -> List[PemBlock] ! String {
 		let endIdx = FindSubstrFrom(pem, endMarker, bodyStart)
 		if endIdx < 0 { return .Err("tls: pem: missing END footer for " + label) }
 		let b64Body = pem.Slice(bodyStart, endIdx)
-		let rawStr = try encoding.Base64Decode(b64Body)
-		blocks.Push(PemBlock{ label: label; der: StringToBytes(rawStr) })
+		let der = match encoding.Base64Decode(b64Body) {
+			.Ok(v) => v
+			.Err(e) => return .Err("tls: pem: invalid base64: " + e.ToString())
+		}
+		blocks.Push(PemBlock{ label: label; der: der })
 		pos = endIdx + endMarker.Len()
 	}
 	.Ok(blocks)
@@ -46,7 +49,7 @@ pub fun DecodePemBlocks(pem: String) -> List[PemBlock] ! String {
 
 /// Encodes `der` bytes as a standard 64-column PEM block with `label`.
 pub fun EncodePemBlock(label: String, der: List[U8]) -> String {
-	let b64 = encoding.Base64Encode(BytesToString(der))
+	let b64 = encoding.Base64Encode(der.AsSlice())
 	let sb = StringBuilder.New()
 	sb.Append("-----BEGIN ")
 	sb.Append(label)
@@ -292,29 +295,21 @@ fun ParseDerTime(buf: List[U8], tlv: DerTlv) -> I64 ! String {
 }
 
 /// Extracts the CommonName (`2.5.4.3`) string from an X.509 Name SEQUENCE.
-fun ExtractCommonName(buf: List[U8], start: I64, end: I64) -> String {
+fun ExtractCommonName(buf: List[U8], start: I64, end: I64) -> String ! String {
 	var pos = start
 	for pos < end {
-		let rdn = match ReadDerTlv(buf, pos, end) {
-			.Ok(t) => t
-			.Err(_) => return ""
-		}
+		let rdn = try ReadDerTlv(buf, pos, end)
 		if rdn.tag == 0x31 as U8 {
 			var setPos = rdn.valueStart
 			for setPos < rdn.valueEnd {
-				let atv = match ReadDerTlv(buf, setPos, rdn.valueEnd) {
-					.Ok(t) => t
-					.Err(_) => break
-				}
+				let atv = try ReadDerTlv(buf, setPos, rdn.valueEnd)
 				if atv.tag == 0x30 as U8 {
-					if let .Ok(oidTlv) = ReadDerTlv(buf, atv.valueStart, atv.valueEnd) {
-						if oidTlv.tag == 0x06 as U8 {
-							let oid = DecodeDerOid(buf, oidTlv.valueStart, oidTlv.valueEnd).Ok() ?? ""
-							if oid == "2.5.4.3" {
-								if let .Ok(valTlv) = ReadDerTlv(buf, oidTlv.nextPos, atv.valueEnd) {
-									return BytesToString(SliceBytes(buf, valTlv.valueStart, valTlv.valueEnd))
-								}
-							}
+					let oidTlv = try ReadDerTlv(buf, atv.valueStart, atv.valueEnd)
+					if oidTlv.tag == 0x06 as U8 {
+						let oid = try DecodeDerOid(buf, oidTlv.valueStart, oidTlv.valueEnd)
+						if oid == "2.5.4.3" {
+							let valTlv = try ReadDerTlv(buf, oidTlv.nextPos, atv.valueEnd)
+							return .Ok(BytesToString(SliceBytes(buf, valTlv.valueStart, valTlv.valueEnd)))
 						}
 					}
 				}
@@ -323,7 +318,7 @@ fun ExtractCommonName(buf: List[U8], start: I64, end: I64) -> String {
 		}
 		pos = rdn.nextPos
 	}
-	""
+	.Ok("")
 }
 
 fun ParsePkcs1RsaPublicKey(buf: List[U8], start: I64, end: I64) -> RsaPublicKey ! String {
@@ -415,10 +410,11 @@ fun ParseRsaPssHashParam(buf: List[U8], paramStart: I64, paramEnd: I64) -> RsaHa
 					if let .Ok(hashAlg) = ReadDerTlv(buf, ctx0.valueStart, ctx0.valueEnd) {
 						if let .Ok(oidTlv) = ReadDerTlv(buf, hashAlg.valueStart, hashAlg.valueEnd) {
 							if oidTlv.tag == 0x06 as U8 {
-								let oid = DecodeDerOid(buf, oidTlv.valueStart, oidTlv.valueEnd).Ok() ?? ""
-								if oid == "2.16.840.1.101.3.4.2.1" { return .Sha256 }
-								if oid == "2.16.840.1.101.3.4.2.2" { return .Sha384 }
-								if oid == "2.16.840.1.101.3.4.2.3" { return .Sha512 }
+								if let .Ok(oid) = DecodeDerOid(buf, oidTlv.valueStart, oidTlv.valueEnd) {
+									if oid == "2.16.840.1.101.3.4.2.1" { return .Sha256 }
+									if oid == "2.16.840.1.101.3.4.2.2" { return .Sha384 }
+									if oid == "2.16.840.1.101.3.4.2.3" { return .Sha512 }
+								}
 							}
 						}
 					}
@@ -501,7 +497,7 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 		return .Err("tls: x509: expected tbsCertificate signature SEQUENCE")
 	}
 	let tbsSigAlgRaw = SliceBytes(der, tbsSigAlg.tlvStart, tbsSigAlg.nextPos)
-	if !ConstantTimeEqual(tbsSigAlgRaw, sigAlgRaw) {
+	if !(tbsSigAlgRaw.AsSlice() == sigAlgRaw.AsSlice()) {
 		return .Err("tls: x509: tbsCertificate signatureAlgorithm does not match outer signatureAlgorithm")
 	}
 	pos = tbsSigAlg.nextPos
@@ -512,7 +508,7 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 		return .Err("tls: x509: expected issuer SEQUENCE")
 	}
 	let issuerRaw = SliceBytes(der, issuerTlv.tlvStart, issuerTlv.nextPos)
-	let issuerCn = ExtractCommonName(der, issuerTlv.valueStart, issuerTlv.valueEnd)
+	let issuerCn = try ExtractCommonName(der, issuerTlv.valueStart, issuerTlv.valueEnd)
 	pos = issuerTlv.nextPos
 
 	// validity SEQUENCE { notBefore, notAfter }
@@ -532,7 +528,7 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 		return .Err("tls: x509: expected subject SEQUENCE")
 	}
 	let subjectRaw = SliceBytes(der, subjectTlv.tlvStart, subjectTlv.nextPos)
-	let subjectCn = ExtractCommonName(der, subjectTlv.valueStart, subjectTlv.valueEnd)
+	let subjectCn = try ExtractCommonName(der, subjectTlv.valueStart, subjectTlv.valueEnd)
 	pos = subjectTlv.nextPos
 
 	// subjectPublicKeyInfo
@@ -566,7 +562,10 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 					let ext = try ReadDerTlv(der, ePos, extsSeq.valueEnd)
 					if ext.tag == 0x30 as U8 {
 						let eOidTlv = try ReadDerTlv(der, ext.valueStart, ext.valueEnd)
-						let eOid = DecodeDerOid(der, eOidTlv.valueStart, eOidTlv.valueEnd).Ok() ?? ""
+						let eOid = match DecodeDerOid(der, eOidTlv.valueStart, eOidTlv.valueEnd) {
+							.Ok(v) => v
+							.Err(e) => return .Err("tls: x509: invalid extension OID: " + e)
+						}
 						var next = eOidTlv.nextPos
 						var valTlv = try ReadDerTlv(der, next, ext.valueEnd)
 						var isCritical = false
@@ -654,7 +653,10 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 												.Err(_) => break
 											}
 											if oidTlv.tag == 0x06 as U8 {
-												let oid = DecodeDerOid(der, oidTlv.valueStart, oidTlv.valueEnd).Ok() ?? ""
+												let oid = match DecodeDerOid(der, oidTlv.valueStart, oidTlv.valueEnd) {
+													.Ok(v) => v
+													.Err(e) => return .Err("tls: x509: invalid extended key usage OID: " + e)
+												}
 												if oid == "1.3.6.1.5.5.7.3.1" {
 													extKeyUsageServerAuth = true
 												}
@@ -968,7 +970,7 @@ pub fun VerifyCertificateChainWithOptions(chain: List[X509Cert], roots: List[X50
 
 	// Check if leaf itself is directly pinned in roots
 	for root in roots {
-		if ConstantTimeEqual(leaf.rawDer, root.rawDer) { return .Ok(.()) }
+		if leaf.rawDer.AsSlice() == root.rawDer.AsSlice() { return .Ok(.()) }
 	}
 
 	// Walk chain from leaf upward until a trusted root verifies the current cert
@@ -980,7 +982,7 @@ pub fun VerifyCertificateChainWithOptions(chain: List[X509Cert], roots: List[X50
 		}
 		// Check if any trusted root signed `cur`
 		for root in roots {
-			if ConstantTimeEqual(cur.issuerRaw, root.subjectRaw) && CheckValidity(root, nowUnix) {
+			if cur.issuerRaw.AsSlice() == root.subjectRaw.AsSlice() && CheckValidity(root, nowUnix) {
 				try CheckIssuerUsage(root, opts)
 				if root.hasPathLen && idx > root.pathLen {
 					return .Err("tls: x509: pathLenConstraint exceeded")
@@ -1000,7 +1002,7 @@ pub fun VerifyCertificateChainWithOptions(chain: List[X509Cert], roots: List[X50
 		if parent.hasPathLen && idx > parent.pathLen {
 			return .Err("tls: x509: pathLenConstraint exceeded")
 		}
-		if !ConstantTimeEqual(cur.issuerRaw, parent.subjectRaw) {
+		if !(cur.issuerRaw.AsSlice() == parent.subjectRaw.AsSlice()) {
 			return .Err("tls: x509: issuer/subject mismatch in certificate chain")
 		}
 		if !VerifyCertSignature(cur, parent) {

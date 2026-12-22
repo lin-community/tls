@@ -6,18 +6,15 @@
 import std.fs
 import std.io
 import std.net
+import std.strings
 import std.time
 
 fun SendAllTcp(tcp: net.TcpStream, data: List[U8]) -> Unit ! String {
-	var off: I64 = 0
-	for off < data.Len() {
-		let chunkEnd = if off + 16384 < data.Len() { off + 16384 } else { data.Len() }
-		let chunk = String.FromBytes(data[off..chunkEnd])
-		let sent = try tcp.Send(chunk)
-		if sent <= 0 { return .Err("tls: tcp send returned 0 bytes") }
-		off += sent
+	var conn = tcp
+	match io.WriteAll[net.TcpStream](var conn, data.AsSlice()) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err("tls: tcp write failed: " + e.ToString())
 	}
-	.Ok(.())
 }
 
 struct WireReader {
@@ -49,13 +46,21 @@ def WireReader {
 	}
 
 	fun ReadExact(var self, n: I64) -> List[U8] ! String {
-		for self.buf.Len() - self.off < n {
+		if n < 0 { return .Err("tls: negative wire read length") }
+		let target = self.off + n
+		for self.buf.Len() < target {
 			self.Compact()
-			let want = n - (self.buf.Len() - self.off)
-			let req = if want > 16384 { want } else { 16384 }
-			let chunk = try self.tcp.Recv(req)
-			if chunk.Len() == 0 { return .Err("tls: unexpected EOF on TCP stream") }
-			self.buf.AppendSlice(chunk.Bytes())
+			let need = target - self.buf.Len()
+			// Single-read cap is bounded by the record/header size so an idle
+			// buffer cannot grow without bound; tcp.Read appends directly into
+			// self.buf (zero intermediate chunk copy).
+			let maxRead = if need > 16384 { need } else { 16384 }
+			var tcp = self.tcp
+			let got = match tcp.Read(self.buf, maxRead) {
+				.Ok(n2) => n2
+				.Err(e) => return .Err("tls: tcp read failed: " + e.ToString())
+			}
+			if got == 0 { return .Err("tls: unexpected EOF on TCP stream") }
 		}
 		let out = SliceBytes(self.buf, self.off, self.off + n)
 		self.off += n
@@ -105,8 +110,23 @@ def HandshakeReader {
 		self.cipher = .Some(cipher)
 	}
 
+	fun CompactHandshakeBuf(var self) {
+		if self.hsOff == 0 { return }
+		if self.hsOff >= self.hsBuf.Len() {
+			let empty: List[U8] = []
+			self.hsBuf = empty
+			self.hsOff = 0
+			return
+		}
+		if self.hsOff >= 4096 {
+			self.hsBuf = SliceBytes(self.hsBuf, self.hsOff, self.hsBuf.Len())
+			self.hsOff = 0
+		}
+	}
+
 	fun FillHandshakeBytes(var self, needed: I64) -> Unit ! String {
 		for self.hsBuf.Len() - self.hsOff < needed {
+			self.CompactHandshakeBuf()
 			let rec = try self.wire.ReadRawRecord()
 			// RFC 8446 Appendix D.4: ignore middlebox ChangeCipherSpec records
 			if rec.contentType == CONTENT_CHANGE_CIPHER_SPEC { continue }
@@ -196,6 +216,7 @@ pub struct TlsStream {
 	appBuf: List[U8]
 	appOff: I64
 	hsBuf: List[U8]
+	hsOff: I64
 	eof: Bool
 	closedBox: List[Bool]
 }
@@ -244,8 +265,8 @@ def TlsStream {
 	}
 
 	fun ProcessPostHandshake(var self, data: List[U8]) -> Unit ! String {
-		AppendBytes(self.hsBuf, data)
-		var pos: I64 = 0
+		self.hsBuf.AppendSlice(data.AsSlice())
+		var pos = self.hsOff
 		for pos + 4 <= self.hsBuf.Len() {
 			let msgType = self.hsBuf[pos]
 			let bodyLen = ReadBeU24(self.hsBuf, pos + 1)
@@ -276,8 +297,14 @@ def TlsStream {
 				}
 			}
 		}
-		if pos > 0 {
-			self.hsBuf = SliceBytes(self.hsBuf, pos, self.hsBuf.Len())
+		self.hsOff = pos
+		if self.hsOff >= self.hsBuf.Len() {
+			let empty: List[U8] = []
+			self.hsBuf = empty
+			self.hsOff = 0
+		} else if self.hsOff >= 4096 {
+			self.hsBuf = SliceBytes(self.hsBuf, self.hsOff, self.hsBuf.Len())
+			self.hsOff = 0
 		}
 		.Ok(.())
 	}
@@ -337,6 +364,14 @@ def TlsStream {
 
 		let avail = self.appBuf.Len() - self.appOff
 		let take = if maxBytes < avail { maxBytes } else { avail }
+		if self.appOff == 0 && take == self.appBuf.Len() {
+			// Whole decrypted record consumed: hand off the owned buffer without copying.
+			let owned = self.appBuf
+			let empty: List[U8] = []
+			self.appBuf = empty
+			self.appOff = 0
+			return .Ok(owned)
+		}
 		let out = SliceBytes(self.appBuf, self.appOff, self.appOff + take)
 		self.appOff += take
 		if self.appOff >= self.appBuf.Len() {
@@ -364,14 +399,42 @@ def TlsStream {
 	/// Encrypts and writes all bytes of `data`, automatically fragmenting payloads > 16384 bytes.
 
 	pub fun WriteAll(var self, data: List[U8]) -> Unit ! String {
+		self.WriteAllSlice(data.AsSlice())
+	}
+
+	fun WriteAllSlice(var self, data: Slice[U8]) -> Unit ! String {
+		let empty: List[U8] = []
+		self.WriteAllParts(data, empty.AsSlice())
+	}
+
+	// Writes two adjacent byte sequences as one logical stream, preserving the
+	// previous single-record framing for small payloads (e.g. HTTP headers+body)
+	// while fragmenting >16 KiB at exact record boundaries without copying both
+	// parts into an intermediate List.
+	fun WriteAllParts(var self, first: Slice[U8], second: Slice[U8]) -> Unit ! String {
 		if self.closedBox[0] { return .Err("tls: stream is closed") }
 		var wc = self.writeCipherBox[0]
-		var off: I64 = 0
-		for off < data.Len() {
-			let end = if off + MAX_TLS_PLAINTEXT_LEN < data.Len() { off + MAX_TLS_PLAINTEXT_LEN } else { data.Len() }
-			let rec = try EncryptRecordRange(wc.suite, wc.aesCipher, wc.chachaKey, wc.iv, wc.seqBox, CONTENT_APPLICATION_DATA, data, off, end)
+		var off1: I64 = 0
+		var off2: I64 = 0
+		for off1 < first.Len() || off2 < second.Len() {
+			let inner = List[U8].WithCapacity(MAX_TLS_PLAINTEXT_LEN + 1)
+			var room = MAX_TLS_PLAINTEXT_LEN
+			if off1 < first.Len() && room > 0 {
+				let remain = first.Len() - off1
+				let take = if remain < room { remain } else { room }
+				inner.AppendSlice(first[off1..off1 + take])
+				off1 += take
+				room -= take
+			}
+			if off2 < second.Len() && room > 0 {
+				let remain = second.Len() - off2
+				let take = if remain < room { remain } else { room }
+				inner.AppendSlice(second[off2..off2 + take])
+				off2 += take
+			}
+			inner.Push(CONTENT_APPLICATION_DATA)
+			let rec = try SealInnerRecord(wc.suite, wc.aesCipher, wc.chachaKey, wc.iv, wc.seqBox, inner)
 			try SendAllTcp(self.wire.tcp, rec)
-			off = end
 		}
 		.Ok(.())
 	}
@@ -379,7 +442,7 @@ def TlsStream {
 	/// Encrypts and writes all bytes of `s`.
 
 	pub fun WriteString(var self, s: String) -> Unit ! String {
-		self.WriteAll(StringToBytes(s))
+		self.WriteAllSlice(s.Bytes())
 	}
 
 	/// Sends an encrypted TLS 1.3 `close_notify` alert and closes the underlying TCP connection (idempotent).
@@ -419,7 +482,7 @@ def TlsIoStream: io.Reader {
 		match self.inner.Read(max) {
 			.Ok(chunk) => {
 				if chunk.Len() == 0 { return .Ok(0) }
-				AppendBytes(buf, chunk)
+				buf.AppendSlice(chunk.AsSlice())
 				.Ok(chunk.Len())
 			}
 			.Err(msg) => {
@@ -433,10 +496,8 @@ def TlsIoStream: io.Reader {
 def TlsIoStream: io.Writer {
 	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
 		if data.Len() == 0 { return .Ok(0) }
-		let tmp = List[U8].WithCapacity(data.Len())
-		tmp.AppendSlice(data)
-		match self.inner.Write(tmp) {
-			.Ok(n) => .Ok(n)
+		match self.inner.WriteAllSlice(data) {
+			.Ok(_) => .Ok(data.Len())
 			.Err(msg) => .Err(io.IoError.New(.Other, msg))
 		}
 	}
@@ -449,22 +510,56 @@ def TlsClient {
 
 	/// Resolves `host`, establishes a TCP connection to `host:port`, and completes a TLS 1.3 handshake.
 	pub fun Connect(host: String, port: I64, config: TlsClientConfig) -> TlsStream ! String {
-		let ip = try net.ResolveHost(host)
-		var tcp = try net.TcpStream.Connect(ip, port)
-		if config.readTimeoutMs > 0 {
-			tcp.SetReadTimeoutMs(config.readTimeoutMs)
+		if port <= 0 || port > 65535 {
+			return .Err("tls: invalid port: " + I64ToString(port))
 		}
-		if config.writeTimeoutMs > 0 {
-			tcp.SetWriteTimeoutMs(config.writeTimeoutMs)
-		}
-		let verifyName = if config.serverName.Len() > 0 { config.serverName } else { host }
-		match TlsClient.Handshake(tcp, verifyName, config) {
-			.Ok(stream) => .Ok(stream)
+		let addrs = match net.Resolve(host) {
+			.Ok(xs) => xs
 			.Err(e) => {
-				tcp.Close()
-				.Err(e)
+				// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-047 (macOS getaddrinfo layout bug makes Resolve("localhost") fail)
+				if host.ToAsciiLower() == "localhost" {
+					let loopback: List[net.IpAddr] = [net.IpAddr.LocalhostV4(), net.IpAddr.LocalhostV6()]
+					loopback
+				} else {
+					return .Err("tls: resolve failed for " + host + ": " + e.ToString())
+				}
 			}
 		}
+		if addrs.Len() == 0 { return .Err("tls: no addresses resolved for " + host) }
+		let connectTimeoutMs = if config.readTimeoutMs > 0 { config.readTimeoutMs } else { 30000 }
+		let connectOpts = net.ConnectOptions{
+			timeout: time.Duration.FromMillis(connectTimeoutMs)
+			noDelay: true
+			keepAlive: false
+		}
+		var lastErr = ""
+		for ip in addrs {
+			let addr = net.SocketAddr.New(ip, port as U16)
+			match net.TcpStream.ConnectWith(addr, connectOpts) {
+				.Ok(s) => {
+					var tcp = s
+					if config.readTimeoutMs > 0 {
+						tcp.SetReadTimeout(time.Duration.FromMillis(config.readTimeoutMs))
+					}
+					if config.writeTimeoutMs > 0 {
+						tcp.SetWriteTimeout(time.Duration.FromMillis(config.writeTimeoutMs))
+					}
+					_ = tcp.SetNoDelay(true)
+					let verifyName = if config.serverName.Len() > 0 { config.serverName } else { host }
+					match TlsClient.Handshake(tcp, verifyName, config) {
+						.Ok(stream) => return .Ok(stream)
+						.Err(e) => {
+							tcp.Close()
+							return .Err(e)
+						}
+					}
+				}
+				.Err(e) => {
+					lastErr = e.ToString()
+				}
+			}
+		}
+		.Err("tls: connect failed for " + host + ":" + I64ToString(port) + ": " + lastErr)
 	}
 
 	/// Performs a TLS 1.3 client handshake over an already-connected `TcpStream`.
@@ -654,6 +749,7 @@ def TlsClient {
 			appBuf: emptyApp
 			appOff: 0
 			hsBuf: emptyHs
+			hsOff: 0
 			eof: false
 			closedBox: [false]
 		})
@@ -700,10 +796,10 @@ def TlsServer {
 		}
 		var tcpMut = tcp
 		if config.readTimeoutMs > 0 {
-			tcpMut.SetReadTimeoutMs(config.readTimeoutMs)
+			tcpMut.SetReadTimeout(time.Duration.FromMillis(config.readTimeoutMs))
 		}
 		if config.writeTimeoutMs > 0 {
-			tcpMut.SetWriteTimeoutMs(config.writeTimeoutMs)
+			tcpMut.SetWriteTimeout(time.Duration.FromMillis(config.writeTimeoutMs))
 		}
 
 		var hsReader = HandshakeReader.New(WireReader.New(tcpMut))
@@ -892,6 +988,7 @@ def TlsServer {
 			appBuf: emptyApp
 			appOff: 0
 			hsBuf: emptyHs
+			hsOff: 0
 			eof: false
 			closedBox: [false]
 		})

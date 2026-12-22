@@ -1,16 +1,19 @@
 //! Pure-Lin byte utilities, endian codecs, and `BigUint` arithmetic for RSA/ECDSA P-256.
 //! Common byte/hex and constant-time helpers delegate to `lin-community/crypto` 0.1.3.
 
+import core.bits
 import crypto
 
 /// Converts the raw bytes of `s` into a `List[U8]`.
 pub fun StringToBytes(s: String) -> List[U8] {
-	crypto.StringToBytes(s)
+	let out = List[U8].WithCapacity(s.Len())
+	out.AppendSlice(s.Bytes())
+	out
 }
 
 /// Converts raw `bytes` into a `String`.
 pub fun BytesToString(bytes: List[U8]) -> String {
-	crypto.BytesToString(bytes)
+	String.FromBytes(bytes.AsSlice())
 }
 
 /// Encodes `bytes` as a lowercase hexadecimal string.
@@ -32,7 +35,16 @@ pub fun HexToBytes(hex: String) -> List[U8] ! String {
 
 /// Compares two byte lists in constant time with respect to their contents.
 pub fun ConstantTimeEqual(a: List[U8], b: List[U8]) -> Bool {
-	crypto.ConstantTimeEqual(a, b)
+	let sa = a.AsSlice()
+	let sb = b.AsSlice()
+	if sa.Len() != sb.Len() { return false }
+	var diff: U8 = 0 as U8
+	var i: I64 = 0
+	for i < sa.Len() {
+		diff = diff | sa[i] ^ sb[i]
+		i += 1
+	}
+	diff == 0 as U8
 }
 
 fun ZeroBytes(n: I64) -> List[U8] {
@@ -74,7 +86,10 @@ fun ConcatBytes(a: List[U8], b: List[U8]) -> List[U8] {
 }
 
 fun ReadBeU16(buf: List[U8], off: I64) -> I64 {
-	buf[off] as I64 << 8 | buf[off + 1] as I64
+	match bits.ReadU16BE(buf.AsSlice(), off) {
+		.Some(v) => v as I64
+		.None => panic "tls: ReadBeU16 out of bounds"
+	}
 }
 
 fun PushBeU16(out: List[U8], v: I64) {
@@ -83,7 +98,15 @@ fun PushBeU16(out: List[U8], v: I64) {
 }
 
 fun ReadBeU24(buf: List[U8], off: I64) -> I64 {
-	buf[off] as I64 << 16 | buf[off + 1] as I64 << 8 | buf[off + 2] as I64
+	if off < 0 || off + 3 > buf.Len() {
+		panic "tls: ReadBeU24 out of bounds"
+	}
+	let hi = match bits.ReadU16BE(buf.AsSlice(), off) {
+		.Some(v) => v as I64
+		.None => panic "tls: ReadBeU24 out of bounds"
+	}
+	let b2 = buf[off + 2] as I64
+	hi << 8 | b2
 }
 
 fun PushBeU24(out: List[U8], v: I64) {
@@ -93,11 +116,10 @@ fun PushBeU24(out: List[U8], v: I64) {
 }
 
 fun ReadBeU32(buf: List[U8], off: I64) -> U32 {
-	let b0 = buf[off] as U32
-	let b1 = buf[off + 1] as U32
-	let b2 = buf[off + 2] as U32
-	let b3 = buf[off + 3] as U32
-	b0 << 24 | b1 << 16 | b2 << 8 | b3
+	match bits.ReadU32BE(buf.AsSlice(), off) {
+		.Some(v) => v
+		.None => panic "tls: ReadBeU32 out of bounds"
+	}
 }
 
 fun PushBeU32(out: List[U8], v: U32) {
@@ -108,11 +130,10 @@ fun PushBeU32(out: List[U8], v: U32) {
 }
 
 fun ReadLeU32(buf: List[U8], off: I64) -> U32 {
-	let b0 = buf[off] as U32
-	let b1 = buf[off + 1] as U32
-	let b2 = buf[off + 2] as U32
-	let b3 = buf[off + 3] as U32
-	b0 | b1 << 8 | b2 << 16 | b3 << 24
+	match bits.ReadU32LE(buf.AsSlice(), off) {
+		.Some(v) => v
+		.None => panic "tls: ReadLeU32 out of bounds"
+	}
 }
 
 fun PushLeU32(out: List[U8], v: U32) {
@@ -123,9 +144,10 @@ fun PushLeU32(out: List[U8], v: U32) {
 }
 
 fun ReadBeU64(buf: List[U8], off: I64) -> U64 {
-	let hi = ReadBeU32(buf, off) as U64
-	let lo = ReadBeU32(buf, off + 4) as U64
-	hi << 32 | lo
+	match bits.ReadU64BE(buf.AsSlice(), off) {
+		.Some(v) => v
+		.None => panic "tls: ReadBeU64 out of bounds"
+	}
 }
 
 fun PushBeU64(out: List[U8], v: U64) {
@@ -134,9 +156,10 @@ fun PushBeU64(out: List[U8], v: U64) {
 }
 
 fun ReadLeU64(buf: List[U8], off: I64) -> U64 {
-	let lo = ReadLeU32(buf, off) as U64
-	let hi = ReadLeU32(buf, off + 4) as U64
-	lo | hi << 32
+	match bits.ReadU64LE(buf.AsSlice(), off) {
+		.Some(v) => v
+		.None => panic "tls: ReadLeU64 out of bounds"
+	}
 }
 
 fun PushLeU64(out: List[U8], v: U64) {
