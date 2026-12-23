@@ -3412,26 +3412,28 @@ fun TestTlsStreamLiveWriteTimeoutSetterLoopback(t: ^testing.Test) {
 	t.Assert(rawElapsedMs < 2000, "write timeout was not bounded: " + I64ToString(rawElapsedMs) + "ms iter=" + I64ToString(iter))
 
 	// The TLS write path also propagates the timed-out write as a TLS error.
-	// A tiny record may briefly fit in residual kernel buffer space, so retry a bounded number of times.
+	// The raw loop above stops at the first timed-out 64 KiB write, leaving up to 64 KiB of
+	// residual send-buffer space; write 64 KiB TLS records so even maximal residual space is
+	// exhausted (Linux/Windows autotuned windows may hold more small records than macOS).
 	let tlsStart = time.Instant.Now()
 	var tlsTimedOut = false
 	var tlsErrMsg = ""
 	var tries: I64 = 0
-	for tries < 64 && !tlsTimedOut {
-		match cli.WriteString("x") {
+	for tries < 8 && !tlsTimedOut {
+		match cli.WriteAll(chunk) {
 			.Ok(_) => {}
 			.Err(e) => {
 				tlsErrMsg = e
 				if e.Contains("timed out") || e.Contains("TimedOut") {
 					tlsTimedOut = true
 				} else {
-					tries = 64
+					tries = 8
 				}
 			}
 		}
 		tries += 1
 	}
-	t.Assert(tlsTimedOut, "expected TlsStream.WriteString to time out after send buffer is full, got: " + tlsErrMsg)
+	t.Assert(tlsTimedOut, "expected TlsStream.WriteAll to time out after send buffer is full, got: " + tlsErrMsg + " iter=" + I64ToString(tries))
 	let tlsElapsedMs = tlsStart.Elapsed().AsMillis()
 	t.Assert(tlsElapsedMs < 2000, "TLS write timeout was not bounded: " + I64ToString(tlsElapsedMs) + "ms")
 	cli.Close()
