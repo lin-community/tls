@@ -21,6 +21,9 @@ Pure-Lin **RFC 8446 TLS 1.3** client, server, X.509 v3 certificate verifier, **X
 - **Pure-Lin HTTPS/1.1 Client**:
   - `HttpsGet`, `HttpsGetWithConfig`, `HttpsPost`, `HttpsPostWithConfig`, `HttpsRequest`
   - `Content-Length` and `Transfer-Encoding: chunked` decoding, custom headers, ALPN negotiation, zero subprocesses
+- **Live Stream Timeouts (`TlsStream`)**:
+  - `SetReadTimeout(timeout: time.Duration)` and `SetWriteTimeout(timeout: time.Duration)` update the underlying TCP socket immediately after connect/handshake (no reconnect required) and persist the requested value on the stream for future reconnect/upgrade flows
+  - `Duration.Zero()` or a negative duration disables the timeout (same semantics as `std.net.TcpStream`); a timed-out read returns `.Err` without closing the stream, while a timed-out write may leave a TLS record partially sent and should be followed by `Close()` and reconnect
 - **Pluggable `std.http.Transport` Adapter (`TlsHttpTransport`)**:
   - Implements `http.Transport.RoundTrip(var self, req: http.Request) -> http.Response ! http.HttpError`
   - Supports explicit `http://` (plain TCP) and `https://` (pure-Lin TLS 1.3 with default certificate + hostname verification, custom CA PEM via `tlsConfig.AddRootCaPem` or `rootCaPem`)
@@ -84,11 +87,26 @@ defer { cli.Close() }
 try cli.WriteString("hello over TLS 1.3!")
 ```
 
+### Live Stream Timeouts
+
+```lin
+import std.time
+
+var stream = try tls.TlsClient.Connect("localhost", 8443, cfg)
+stream.SetReadTimeout(time.Duration.FromMillis(250))
+stream.SetWriteTimeout(time.Duration.FromSeconds(5))
+// Disable timeouts again:
+stream.SetReadTimeout(time.Duration.Zero())
+```
+
+`SetReadTimeout`/`SetWriteTimeout` apply per underlying TCP read/write operation. Positive durations impose a per-operation timeout; zero or negative values disable it. Values are normalized to nanoseconds on the stream (`<= 0` stored as `0`), applied live to the established socket, and retained for reconnect/upgrade flows. After `Close()` the setters remain safe and only update the stored value without performing I/O.
+
 ## Known Limitations
 
 - **TLS 1.3 only**: TLS 1.2 and earlier protocol versions, renegotiation, and legacy cipher suites are not supported.
 - **Server signing keys (TL-1)**: `TlsServer` currently signs `CertificateVerify` only with Ed25519 (`TlsServerConfig.ed25519Seed` / `FromEd25519Pem` / `SelfSignedEd25519`). ECDSA P-256 and RSA-PSS are supported for **client-side verification** of peer certificates and `CertificateVerify` messages, but the server does not yet expose RSA-PSS or ECDSA P-256 signing keys; public CA-issued RSA/ECDSA server certificates cannot yet be used with the built-in server. Use Ed25519 server certificates (or terminate TLS with a reverse proxy and use this package as a TLS 1.3 client).
 - **ALPN / HTTP**: ALPN protocol negotiation is implemented (`h2`, `http/1.1`, etc.), but the built-in `HttpsGet`/`HttpsPost` HTTP client speaks HTTP/1.1 only and does not implement HTTP/2 framing or HPACK. The client rejects a ServerHello selecting a cipher suite it did not offer (downgrade detection) and rejects any EncryptedExtensions ALPN selection that was not offered (an absent ALPN extension is accepted as `""`).
+- **Live timeout semantics**: `TlsClientConfig.readTimeoutMs`/`writeTimeoutMs` remain the per-connection defaults applied before the handshake; `SetReadTimeout`/`SetWriteTimeout` override them live on the established stream. Timeouts apply per TCP read/write operation (not as a whole-operation deadline across multi-record reads/writes). A read timeout returns `.Err("tls: tcp read failed: ...")` without closing the stream, so subsequent reads can continue once data arrives; a write timeout may leave a TLS record partially written, so callers should close and reconnect after a write timeout.
 - **EOF / truncation handling**: Only a TLS `close_notify` alert is treated as clean EOF (returning an empty read). An abrupt TCP close or truncated record returns an error to callers rather than silently looking like end-of-stream.
 - **System root stores (Windows)**: `LoadSystemRootCas` reads PEM bundles from common Unix/macOS paths. Windows CryptoAPI/registry certificate stores are not PEM files and are not auto-loaded; call `TlsClientConfig.AddRootCaPem` with an exported PEM bundle on Windows.
 - **Session resumption**: No PSK / session ticket resumption, 0-RTT early data, post-handshake client authentication (`CertificateRequest`), or token binding.
@@ -107,6 +125,33 @@ lin bench . --samples 5 --time 200ms
 ```
 
 Optional live interop tests against external TLS 1.3 peers (OpenSSL 3, nginx, etc.) are guarded by environment variables (`LIN_TLS_TEST_HOST`, `LIN_TLS_TEST_PORT`, `LIN_TLS_TEST_SNI`, `LIN_TLS_TEST_CA`, `LIN_TLS_SERVER_PORT`).
+
+## Performance Baselines
+
+Measured with Lin 0.20.2 on `aarch64-macos` via `lin bench . --samples 5 --time 200ms`:
+
+| Benchmark | Median | allocs/op |
+| --- | ---: | ---: |
+| `BenchAes128GcmSeal_1KB` | 537.5 us | 47 |
+| `BenchAes256GcmSeal_1KB` | 698.3 us | 47 |
+| `BenchChaCha20Poly1305Seal_1KB` | 236.2 us | 47 |
+| `BenchSha256_64KB` | 8.6 ms | 0 |
+| `BenchSha384_64KB` | 7.3 ms | 0 |
+| `BenchX25519Base` | 1.2 ms | 17 |
+| `BenchEd25519Sign` | 4.4 ms | 46 |
+| `BenchEcdsaP256VerifySha256` | 33.1 ms | 1 |
+| `BenchRsaPssVerifySha256` | 22.7 ms | 1 |
+| `BenchRecordRoundTrip_1KB` | 1.2 ms | 98 |
+| `BenchRecordRoundTrip_16KB` | 17.4 ms | 114 |
+| `BenchRecordEncrypt_16KB` | 10.2 ms | 54 |
+| `BenchHmacSha256_1KB` | 202.3 us | 2 |
+| `BenchHkdfExpandSha256_32B` | 56.0 us | 2 |
+| `BenchLoopbackTls13Throughput1MB` | 1.06 s | 7622 |
+| `BenchBuildClientHelloPq` | 9.9 us | 6 |
+| `BenchTranscriptUpdate` | 1.7 ms | 2 |
+| `BenchRsaPkcs1v15VerifySha256` | 30.3 ms | 151 |
+
+> Shared-host loopback throughput varies with scheduler load; values are representative medians, not hard targets.
 
 ## License
 

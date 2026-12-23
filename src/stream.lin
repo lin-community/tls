@@ -17,6 +17,20 @@ fun SendAllTcp(tcp: net.TcpStream, data: List[U8]) -> Unit ! String {
 	}
 }
 
+fun NormalizeTimeoutNanos(d: time.Duration) -> I64 {
+	let ns = d.AsNanos()
+	if ns > 0 {
+		ns
+	} else {
+		0
+	}
+}
+
+fun TimeoutMsToNanos(ms: I64) -> I64 {
+	if ms <= 0 { return 0 }
+	NormalizeTimeoutNanos(time.Duration.FromMillis(ms))
+}
+
 struct WireReader {
 	tcp: net.TcpStream
 	buf: List[U8]
@@ -219,6 +233,8 @@ pub struct TlsStream {
 	hsOff: I64
 	eof: Bool
 	closedBox: List[Bool]
+	readTimeoutNsBox: List[I64]
+	writeTimeoutNsBox: List[I64]
 }
 
 /// Adapter exposing a `TlsStream` as `std.io.Reader` and `std.io.Writer`.
@@ -307,6 +323,35 @@ def TlsStream {
 			self.hsOff = 0
 		}
 		.Ok(.())
+	}
+
+	/// Sets the receive timeout for subsequent TLS reads (`Duration.Zero()` or negative disables it).
+	///
+	/// Updates the underlying TCP socket immediately and stores the requested timeout on the stream.
+	/// Semantics match `std.net.TcpStream.SetReadTimeout`: zero or negative means no timeout.
+	/// Safe to call after `Close` (updates only the stored value, performs no I/O, never panics).
+	pub fun SetReadTimeout(var self, timeout: time.Duration) {
+		let ns = NormalizeTimeoutNanos(timeout)
+		self.readTimeoutNsBox.Set(0, ns)
+		if !self.closedBox[0] {
+			var tcp = self.wire.tcp
+			tcp.SetReadTimeout(time.Duration.FromNanos(ns))
+		}
+	}
+
+	/// Sets the send timeout for subsequent TLS writes (`Duration.Zero()` or negative disables it).
+	///
+	/// Updates the underlying TCP socket immediately and stores the requested timeout on the stream.
+	/// Semantics match `std.net.TcpStream.SetWriteTimeout`: zero or negative means no timeout.
+	/// A timed-out write may leave a TLS record partially sent; close and reconnect after write timeouts.
+	/// Safe to call after `Close` (updates only the stored value, performs no I/O, never panics).
+	pub fun SetWriteTimeout(var self, timeout: time.Duration) {
+		let ns = NormalizeTimeoutNanos(timeout)
+		self.writeTimeoutNsBox.Set(0, ns)
+		if !self.closedBox[0] {
+			var tcp = self.wire.tcp
+			tcp.SetWriteTimeout(time.Duration.FromNanos(ns))
+		}
 	}
 
 	/// Reads up to `maxBytes` of decrypted application data (returns empty list on clean EOF).
@@ -565,6 +610,13 @@ def TlsClient {
 	/// Performs a TLS 1.3 client handshake over an already-connected `TcpStream`.
 
 	pub fun Handshake(tcp: net.TcpStream, serverName: String, config: TlsClientConfig) -> TlsStream ! String {
+		var tcpTimeouts = tcp
+		if config.readTimeoutMs > 0 {
+			tcpTimeouts.SetReadTimeout(time.Duration.FromMillis(config.readTimeoutMs))
+		}
+		if config.writeTimeoutMs > 0 {
+			tcpTimeouts.SetWriteTimeout(time.Duration.FromMillis(config.writeTimeoutMs))
+		}
 		let suites = if config.cipherSuites.Len() > 0 {
 			config.cipherSuites
 		} else {
@@ -752,6 +804,8 @@ def TlsClient {
 			hsOff: 0
 			eof: false
 			closedBox: [false]
+			readTimeoutNsBox: [TimeoutMsToNanos(config.readTimeoutMs)]
+			writeTimeoutNsBox: [TimeoutMsToNanos(config.writeTimeoutMs)]
 		})
 	}
 }
@@ -991,6 +1045,8 @@ def TlsServer {
 			hsOff: 0
 			eof: false
 			closedBox: [false]
+			readTimeoutNsBox: [TimeoutMsToNanos(config.readTimeoutMs)]
+			writeTimeoutNsBox: [TimeoutMsToNanos(config.writeTimeoutMs)]
 		})
 	}
 }

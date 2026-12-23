@@ -190,8 +190,13 @@ def RecordCipher {
 		if end > MAX_TLS_PLAINTEXT_LEN {
 			return .Err("tls: record: inner plaintext exceeds 16384 bytes")
 		}
-		// `inner` is a fresh owned buffer from AEAD Open; trim in place to avoid a payload copy.
-		unsafe inner.SetLen(end)
+		// `inner` is a fresh owned buffer from AEAD Open; pop trailing tag/padding bytes in place
+		// to avoid a payload copy (one Pop in the common no-padding case).
+		var trim = inner.Len() - end
+		for trim > 0 {
+			_ = inner.Pop()
+			trim -= 1
+		}
 		.Ok(DecryptedRecord{ contentType: contentType; payload: inner })
 	}
 }

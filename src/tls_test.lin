@@ -6,6 +6,7 @@ import std.io
 import std.net
 import std.os
 import std.testing
+import std.time
 
 fun MustHex(t: ^testing.Test, s: String) -> List[U8] {
 	match HexToBytes(s) {
@@ -3176,4 +3177,265 @@ fun TestLoopbackTls13Fragmented256KiBIntegrity(t: ^testing.Test) {
 	cli.Close()
 	listener.Close()
 	t.Assert(srvTask.Join(), "256 KiB loopback server failed")
+}
+
+// ============================================================================
+// P-2: Live timeout setters on established TlsStream (0.2.1)
+// ============================================================================
+
+@Test
+fun TestTlsStreamLiveReadTimeoutSetterLoopback(t: ^testing.Test) {
+	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	srvCfg.alpnProtocols = ["http/1.1"]
+	srvCfg.enablePostQuantum = false
+	let rootCert = match ParseX509Der(srvCfg.certChainDer[0]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var listener = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let srvTask = spawn {
+		var ok = false
+		match listener.Accept() {
+			.Ok(tcp) => {
+				match TlsServer.Accept(tcp, srvCfg) {
+					.Ok(s) => {
+						var conn = s
+						defer {
+							conn.Close()
+						}
+						match conn.ReadString(1024) {
+							.Ok(req) => {
+								if req == "ping" {
+									match conn.WriteString("pong-after-timeout") {
+										.Ok(_) => {
+											ok = true
+										}
+										.Err(_) => {}
+									}
+								}
+							}
+							.Err(_) => {}
+						}
+					}
+					.Err(_) => {}
+				}
+			}
+			.Err(_) => {}
+		}
+		ok
+	}
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.rootCas = [rootCert]
+	cliCfg.alpnProtocols = ["http/1.1"]
+	cliCfg.enablePostQuantum = false
+	var cli = match TlsClient.Connect("127.0.0.1", port, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("TlsClient.Connect failed: " + e)
+			return
+		}
+	}
+
+	// Short live read timeout on an idle TLS 1.3 peer must fail promptly.
+	cli.SetReadTimeout(time.Duration.FromMillis(100))
+	t.Equal(cli.readTimeoutNsBox[0], 100_000_000)
+	let started = time.Instant.Now()
+	let idle: List[U8] = []
+	match cli.Read(64) {
+		.Ok(_) => {
+			cli.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("expected read timeout on idle TLS peer")
+			return
+		}
+		.Err(e) => {
+			t.Assert(e.Contains("timed out") || e.Contains("TimedOut"), "expected timeout error, got: " + e)
+		}
+	}
+	let elapsedMs = started.Elapsed().AsMillis()
+	t.Assert(elapsedMs >= 40, "read timeout fired too early: " + I64ToString(elapsedMs) + "ms")
+	t.Assert(elapsedMs < 2000, "read timeout was not bounded: " + I64ToString(elapsedMs) + "ms")
+
+	// Stream remains usable after a timeout: restore timeout, exchange data.
+	cli.SetReadTimeout(time.Duration.FromMillis(2000))
+	t.Equal(cli.readTimeoutNsBox[0], 2_000_000_000)
+	if let .Err(e) = cli.WriteString("ping") {
+		cli.Close()
+		listener.Close()
+		_ = srvTask.Join()
+		t.Fail("WriteString after timeout failed: " + e)
+		return
+	}
+	let reply = match cli.ReadString(1024) {
+		.Ok(s) => s
+		.Err(e) => {
+			cli.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("ReadString after timeout failed: " + e)
+			return
+		}
+	}
+	t.Equal(reply, "pong-after-timeout")
+
+	// Zero and negative durations disable the timeout (normalized to 0ns) like std.net.
+	cli.SetReadTimeout(time.Duration.Zero())
+	t.Equal(cli.readTimeoutNsBox[0], 0)
+	cli.SetReadTimeout(time.Duration.FromMillis(-5))
+	t.Equal(cli.readTimeoutNsBox[0], 0)
+	cli.SetWriteTimeout(time.Duration.FromMillis(250))
+	t.Equal(cli.writeTimeoutNsBox[0], 250_000_000)
+
+	// Setters stay safe after Close and update stored values only.
+	cli.Close()
+	cli.SetReadTimeout(time.Duration.FromMillis(123))
+	cli.SetWriteTimeout(time.Duration.FromMillis(-7))
+	t.Equal(cli.readTimeoutNsBox[0], 123_000_000)
+	t.Equal(cli.writeTimeoutNsBox[0], 0)
+	listener.Close()
+	t.Assert(srvTask.Join(), "live read timeout loopback server failed")
+}
+
+@Test
+fun TestTlsStreamLiveWriteTimeoutSetterLoopback(t: ^testing.Test) {
+	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	srvCfg.alpnProtocols = ["http/1.1"]
+	srvCfg.enablePostQuantum = false
+	let rootCert = match ParseX509Der(srvCfg.certChainDer[0]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var listener = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let holdCh = Channel[Bool].New(1)
+	let srvTask = spawn {
+		var ok = false
+		match listener.Accept() {
+			.Ok(tcp) => {
+				match TlsServer.Accept(tcp, srvCfg) {
+					.Ok(s) => {
+						var conn = s
+						ok = true
+						_ = <-holdCh
+						conn.Close()
+					}
+					.Err(_) => {}
+				}
+			}
+			.Err(_) => {}
+		}
+		ok
+	}
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.rootCas = [rootCert]
+	cliCfg.alpnProtocols = ["http/1.1"]
+	cliCfg.enablePostQuantum = false
+	var cli = match TlsClient.Connect("127.0.0.1", port, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			listener.Close()
+			_ = holdCh <- true
+			_ = srvTask.Join()
+			t.Fail("TlsClient.Connect failed: " + e)
+			return
+		}
+	}
+
+	// Server never reads. Fill the shared socket send buffer with raw writes over the
+	// TlsStream's underlying TcpStream (same shared socket inner as live TLS writes),
+	// proving SetWriteTimeout updated the effective socket timeout live.
+	cli.SetWriteTimeout(time.Duration.FromMillis(100))
+	t.Equal(cli.writeTimeoutNsBox[0], 100_000_000)
+	var rawConn = cli.wire.tcp
+	let chunk: List[U8] = []
+	var j: I64 = 0
+	for j < 65536 {
+		chunk.Push((j * 13 + 7 & 0xFF) as U8)
+		j += 1
+	}
+	let started = time.Instant.Now()
+	var rawTimedOut = false
+	var rawErr = ""
+	var iter: I64 = 0
+	for iter < 256 && !rawTimedOut {
+		match rawConn.Write(chunk.AsSlice()) {
+			.Ok(n) => {
+				if n <= 0 {
+					rawErr = "raw write returned " + I64ToString(n)
+					break
+				}
+			}
+			.Err(e) => {
+				rawTimedOut = e.kind == .TimedOut
+				rawErr = e.ToString()
+			}
+		}
+		iter += 1
+	}
+	let rawElapsedMs = started.Elapsed().AsMillis()
+	t.Assert(rawTimedOut, "expected live write timeout on idle peer, got: " + rawErr + " iter=" + I64ToString(iter))
+	t.Assert(rawElapsedMs >= 40, "write timeout fired too early: " + I64ToString(rawElapsedMs) + "ms")
+	t.Assert(rawElapsedMs < 2000, "write timeout was not bounded: " + I64ToString(rawElapsedMs) + "ms iter=" + I64ToString(iter))
+
+	// The TLS write path also propagates the timed-out write as a TLS error.
+	// A tiny record may briefly fit in residual kernel buffer space, so retry a bounded number of times.
+	let tlsStart = time.Instant.Now()
+	var tlsTimedOut = false
+	var tlsErrMsg = ""
+	var tries: I64 = 0
+	for tries < 64 && !tlsTimedOut {
+		match cli.WriteString("x") {
+			.Ok(_) => {}
+			.Err(e) => {
+				tlsErrMsg = e
+				if e.Contains("timed out") || e.Contains("TimedOut") {
+					tlsTimedOut = true
+				} else {
+					tries = 64
+				}
+			}
+		}
+		tries += 1
+	}
+	t.Assert(tlsTimedOut, "expected TlsStream.WriteString to time out after send buffer is full, got: " + tlsErrMsg)
+	let tlsElapsedMs = tlsStart.Elapsed().AsMillis()
+	t.Assert(tlsElapsedMs < 2000, "TLS write timeout was not bounded: " + I64ToString(tlsElapsedMs) + "ms")
+	cli.Close()
+	_ = holdCh <- true
+	listener.Close()
+	t.Assert(srvTask.Join(), "live write timeout loopback server failed")
 }

@@ -13,14 +13,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      LIN_VERSION: "0.20.2"
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Lin (Unix)
         if: runner.os != 'Windows'
         shell: bash
-        env:
-          LIN_VERSION: "0.20.0"
         run: |
           curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
           echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
@@ -28,8 +28,6 @@ jobs:
       - name: Install Lin (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          LIN_VERSION: "0.20.0"
         run: |
           irm https://linlang-dev.github.io/lin/install.ps1 | iex
           "$env:USERPROFILE\.lin\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
@@ -37,11 +35,31 @@ jobs:
       - name: Verify toolchain
         run: lin --version
 
+      - name: Fetch dependencies
+        run: lin fetch .
+
       - name: Format check
-        run: lin fmt --check
+        run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings
+        run: lin check --deny-warnings .
 
       - name: Run tests
-        run: lin test --no-cache
+        run: lin test --no-cache .
+
+      - name: Run race tests (Linux)
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --race .
+
+      - name: Pure Lin boundary scan (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if grep -rnE 'std\.ffi|core\.ffi|@Extern|@Link|curl|stty|unsafe' src --include='*.lin' --exclude='*_test.lin'; then
+            echo "ERROR: non-test source contains forbidden pure-boundary or unsafe construct"
+            exit 1
+          fi
+          if grep -rnE '^\s*pure\s*=' lin.toml; then
+            echo "ERROR: lin.toml must not hand-write pure"
+            exit 1
+          fi
