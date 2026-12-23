@@ -442,7 +442,7 @@ fun TestLoopbackTls13HandshakeAllSuitesAndPostQuantum(t: ^testing.Test) {
 				AppendBytes(received, chunk)
 			}
 			if received.Len() != 20000 { return false }
-			if let .Err(_) = tlsConn.WriteString("ACK:" + I64ToString(received.Len())) {
+			if let .Err(_) = tlsConn.WriteString("ACK:" + received.Len().ToString()) {
 				return false
 			}
 			true
@@ -463,7 +463,7 @@ fun TestLoopbackTls13HandshakeAllSuitesAndPostQuantum(t: ^testing.Test) {
 			.Err(e) => {
 				listener.Close()
 				_ = srvTask.Join()
-				t.Fail("TlsClient.Connect failed for case " + I64ToString(caseIdx) + ": " + e)
+				t.Fail("TlsClient.Connect failed for case " + caseIdx.ToString() + ": " + e)
 				return
 			}
 		}
@@ -506,7 +506,7 @@ fun TestLoopbackTls13HandshakeAllSuitesAndPostQuantum(t: ^testing.Test) {
 		t.Equal(reply, "ACK:20000")
 		cli.Close()
 		listener.Close()
-		t.Assert(srvTask.Join(), "server coroutine failed in case " + I64ToString(caseIdx))
+		t.Assert(srvTask.Join(), "server coroutine failed in case " + caseIdx.ToString())
 
 		caseIdx += 1
 	}
@@ -624,7 +624,7 @@ fun TestLoopbackHttpsGetAndPostChunkedAndContentLength(t: ^testing.Test) {
 			return false
 		}
 		let respBody = "echo:{\"ok\":true}"
-		let resp2 = "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: " + I64ToString(respBody.Len()) + "\r\nConnection: close\r\n\r\n" + respBody
+		let resp2 = "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: " + respBody.Len().ToString() + "\r\nConnection: close\r\n\r\n" + respBody
 		_ = s2.WriteString(resp2)
 		s2.Close()
 		true
@@ -633,7 +633,7 @@ fun TestLoopbackHttpsGetAndPostChunkedAndContentLength(t: ^testing.Test) {
 	var cliCfg = TlsClientConfig.Default()
 	cliCfg.rootCas = [rootCert]
 
-	let r1 = match HttpsGetWithConfig("https://localhost:" + I64ToString(port) + "/chunked", cliCfg) {
+	let r1 = match HttpsGetWithConfig("https://localhost:" + port.ToString() + "/chunked", cliCfg) {
 		.Ok(r) => r
 		.Err(e) => {
 			listener.Close()
@@ -648,7 +648,7 @@ fun TestLoopbackHttpsGetAndPostChunkedAndContentLength(t: ^testing.Test) {
 	t.Equal(r1.alpn, "http/1.1")
 	t.Assert(r1.negotiatedGroup.Code() == NamedGroup.X25519MlKem768.Code(), "expected PQ hybrid over HTTPS")
 
-	let r2 = match HttpsPostWithConfig("https://localhost:" + I64ToString(port) + "/echo", "application/json", StringToBytes("{\"ok\":true}"), cliCfg) {
+	let r2 = match HttpsPostWithConfig("https://localhost:" + port.ToString() + "/echo", "application/json", StringToBytes("{\"ok\":true}"), cliCfg) {
 		.Ok(r) => r
 		.Err(e) => {
 			listener.Close()
@@ -1664,7 +1664,7 @@ fun TestLiveInteropTlsClient(t: ^testing.Test) {
 		}
 	}
 
-	let url = "https://" + host + ":" + I64ToString(port) + reqPath
+	let url = "https://" + host + ":" + port.ToString() + reqPath
 	let resp = match HttpsGetWithConfig(url, cfg) {
 		.Ok(r) => r
 		.Err(e) => {
@@ -1672,7 +1672,7 @@ fun TestLiveInteropTlsClient(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Assert(resp.statusCode >= 200 && resp.statusCode < 400, "unexpected HTTP status: " + I64ToString(resp.statusCode))
+	t.Assert(resp.statusCode >= 200 && resp.statusCode < 400, "unexpected HTTP status: " + resp.statusCode.ToString())
 	t.Assert(resp.body.Len() > 0, "expected non-empty live HTTPS response body")
 }
 
@@ -1940,7 +1940,7 @@ fun TestHttpsChunkedEmbeddedTerminatorBytes(t: ^testing.Test) {
 	var cliCfg = TlsClientConfig.Default()
 	cliCfg.rootCas = [rootCert]
 
-	let resp = match HttpsGetWithConfig("https://localhost:" + I64ToString(port) + "/embedded", cliCfg) {
+	let resp = match HttpsGetWithConfig("https://localhost:" + port.ToString() + "/embedded", cliCfg) {
 		.Ok(r) => r
 		.Err(e) => {
 			listener.Close()
@@ -2535,7 +2535,7 @@ fun TestTlsHttpTransportHttpsLoopbackSelfSignedEd25519(t: ^testing.Test) {
 			.Err(_) => return false
 		}
 		if !req.StartsWith("POST /transport?x=1 HTTP/1.1\r\n") { return false }
-		if !req.Contains("Host: localhost:" + I64ToString(port)) { return false }
+		if !req.Contains("Host: localhost:" + port.ToString()) { return false }
 		if !req.Contains("X-Test: 1") { return false }
 		if !req.Contains("Content-Length: 5") { return false }
 		if !req.Contains("\r\n\r\nhello") { return false }
@@ -2550,7 +2550,7 @@ fun TestTlsHttpTransportHttpsLoopbackSelfSignedEd25519(t: ^testing.Test) {
 	cfg.rootCas = [rootCert]
 	cfg.enablePostQuantum = false
 	var tr = TlsHttpTransport{ tlsConfig: cfg }
-	var req = http.Request.New("POST", "https://localhost:" + I64ToString(port) + "/transport?x=1")
+	var req = http.Request.New("POST", "https://localhost:" + port.ToString() + "/transport?x=1")
 	req.SetBody("hello")
 	if let .Err(e) = req.SetHeader("X-Test", "1") {
 		listener.Close()
@@ -2620,7 +2620,7 @@ fun TestTlsHttpTransportHttpsLoopbackCustomCaPem(t: ^testing.Test) {
 		true
 	}
 	var tr = TlsHttpTransport{ opts: http.ClientOptions{}; rootCaPem: pem }
-	let resp = match tr.RoundTrip(http.Request.New("GET", "https://127.0.0.1:" + I64ToString(port) + "/ca")) {
+	let resp = match tr.RoundTrip(http.Request.New("GET", "https://127.0.0.1:" + port.ToString() + "/ca")) {
 		.Ok(r) => r
 		.Err(e) => {
 			listener.Close()
@@ -2677,7 +2677,7 @@ fun TestTlsHttpTransportIpv6LoopbackHttps(t: ^testing.Test) {
 			.Err(_) => return false
 		}
 		if !req.StartsWith("GET /v6 HTTP/1.1\r\n") { return false }
-		if !req.Contains("Host: [::1]:" + I64ToString(port)) { return false }
+		if !req.Contains("Host: [::1]:" + port.ToString()) { return false }
 		let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nipv6"
 		match conn.WriteString(resp) {
 			.Ok(_) => {}
@@ -2690,7 +2690,7 @@ fun TestTlsHttpTransportIpv6LoopbackHttps(t: ^testing.Test) {
 	cfg.enablePostQuantum = false
 	cfg.serverName = "localhost"
 	var tr = TlsHttpTransport{ tlsConfig: cfg }
-	let resp = match tr.RoundTrip(http.Request.New("GET", "https://[::1]:" + I64ToString(port) + "/v6")) {
+	let resp = match tr.RoundTrip(http.Request.New("GET", "https://[::1]:" + port.ToString() + "/v6")) {
 		.Ok(r) => r
 		.Err(e) => {
 			listener.Close()
@@ -2732,7 +2732,7 @@ fun TestTlsHttpTransportHttpSchemeLoopback(t: ^testing.Test) {
 		if got <= 0 { return false }
 		let text = String.FromBytes(buf.AsSlice())
 		if !text.StartsWith("GET /plain HTTP/1.1\r\n") { return false }
-		if !text.Contains("Host: 127.0.0.1:" + I64ToString(port)) { return false }
+		if !text.Contains("Host: 127.0.0.1:" + port.ToString()) { return false }
 		let resp = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nplain!"
 		match io.WriteAll[net.TcpStream](var conn, resp.Bytes()) {
 			.Ok(_) => {}
@@ -2741,7 +2741,7 @@ fun TestTlsHttpTransportHttpSchemeLoopback(t: ^testing.Test) {
 		true
 	}
 	var tr = TlsHttpTransport{}
-	let resp = match tr.RoundTrip(http.Request.New("GET", "http://127.0.0.1:" + I64ToString(port) + "/plain")) {
+	let resp = match tr.RoundTrip(http.Request.New("GET", "http://127.0.0.1:" + port.ToString() + "/plain")) {
 		.Ok(r) => r
 		.Err(e) => {
 			listener.Close()
@@ -2811,10 +2811,10 @@ fun TestTlsHttpTransportRejectsBadCertAndHostnameMismatch(t: ^testing.Test) {
 	badCfg.rootCas = [wrongRoot]
 	badCfg.enablePostQuantum = false
 	var badTr = TlsHttpTransport{ tlsConfig: badCfg }
-	if let .Ok(resp) = badTr.RoundTrip(http.Request.New("GET", "https://localhost:" + I64ToString(portA) + "/")) {
+	if let .Ok(resp) = badTr.RoundTrip(http.Request.New("GET", "https://localhost:" + portA.ToString() + "/")) {
 		listenerA.Close()
 		_ = srvTaskA.Join()
-		t.Fail("transport must reject untrusted certificate, got status " + I64ToString(resp.status))
+		t.Fail("transport must reject untrusted certificate, got status " + resp.status.ToString())
 		return
 	}
 	listenerA.Close()
@@ -2859,7 +2859,7 @@ fun TestTlsHttpTransportRejectsBadCertAndHostnameMismatch(t: ^testing.Test) {
 	hostCfg.rootCas = [rootCertB]
 	hostCfg.enablePostQuantum = false
 	var hostTr = TlsHttpTransport{ tlsConfig: hostCfg }
-	match hostTr.RoundTrip(http.Request.New("GET", "https://localhost:" + I64ToString(portB) + "/")) {
+	match hostTr.RoundTrip(http.Request.New("GET", "https://localhost:" + portB.ToString() + "/")) {
 		.Ok(_) => {
 			listenerB.Close()
 			_ = srvTaskB.Join()
@@ -2892,7 +2892,7 @@ fun TestTlsHttpTransportRejectsBadCertAndHostnameMismatch(t: ^testing.Test) {
 		true
 	}
 	var defaultTr = TlsHttpTransport{}
-	if let .Ok(_) = defaultTr.RoundTrip(http.Request.New("GET", "https://localhost:" + I64ToString(portC) + "/")) {
+	if let .Ok(_) = defaultTr.RoundTrip(http.Request.New("GET", "https://localhost:" + portC.ToString() + "/")) {
 		listenerC.Close()
 		_ = srvTaskC.Join()
 		t.Fail("default transport must reject self-signed server")
@@ -2931,10 +2931,10 @@ fun TestTlsHttpTransportNeverDowngradesHttpsToPlaintext(t: ^testing.Test) {
 	var cfg = TlsClientConfig.Default()
 	cfg.insecureSkipVerify = true
 	var tr = TlsHttpTransport{ tlsConfig: cfg }
-	if let .Ok(resp) = tr.RoundTrip(http.Request.New("GET", "https://localhost:" + I64ToString(port) + "/")) {
+	if let .Ok(resp) = tr.RoundTrip(http.Request.New("GET", "https://localhost:" + port.ToString() + "/")) {
 		listener.Close()
 		_ = srvTask.Join()
-		t.Fail("https:// must never downgrade to plaintext, got status " + I64ToString(resp.status))
+		t.Fail("https:// must never downgrade to plaintext, got status " + resp.status.ToString())
 		return
 	}
 	listener.Close()
@@ -3005,7 +3005,7 @@ fun TestTlsHttpTransportEnforcesHeaderAndBodyHardCaps(t: ^testing.Test) {
 	var optsA = http.ClientOptions{}
 	optsA.maxHeaderBytes = 200_000
 	var trA = TlsHttpTransport{ opts: optsA; tlsConfig: cfgA }
-	match trA.RoundTrip(http.Request.New("GET", "https://localhost:" + I64ToString(portA) + "/big-hdr")) {
+	match trA.RoundTrip(http.Request.New("GET", "https://localhost:" + portA.ToString() + "/big-hdr")) {
 		.Ok(_) => {
 			listenerA.Close()
 			_ = srvTaskA.Join()
@@ -3062,7 +3062,7 @@ fun TestTlsHttpTransportEnforcesHeaderAndBodyHardCaps(t: ^testing.Test) {
 	var optsB = http.ClientOptions{}
 	optsB.maxBodyBytes = 64
 	var trB = TlsHttpTransport{ opts: optsB; tlsConfig: cfgB }
-	match trB.RoundTrip(http.Request.New("GET", "https://localhost:" + I64ToString(portB) + "/big-body")) {
+	match trB.RoundTrip(http.Request.New("GET", "https://localhost:" + portB.ToString() + "/big-body")) {
 		.Ok(_) => {
 			listenerB.Close()
 			_ = srvTaskB.Join()
@@ -3272,8 +3272,8 @@ fun TestTlsStreamLiveReadTimeoutSetterLoopback(t: ^testing.Test) {
 		}
 	}
 	let elapsedMs = started.Elapsed().AsMillis()
-	t.Assert(elapsedMs >= 40, "read timeout fired too early: " + I64ToString(elapsedMs) + "ms")
-	t.Assert(elapsedMs < 2000, "read timeout was not bounded: " + I64ToString(elapsedMs) + "ms")
+	t.Assert(elapsedMs >= 40, "read timeout fired too early: " + elapsedMs.ToString() + "ms")
+	t.Assert(elapsedMs < 2000, "read timeout was not bounded: " + elapsedMs.ToString() + "ms")
 
 	// Stream remains usable after a timeout: restore timeout, exchange data.
 	cli.SetReadTimeout(time.Duration.FromMillis(2000))
@@ -3395,7 +3395,7 @@ fun TestTlsStreamLiveWriteTimeoutSetterLoopback(t: ^testing.Test) {
 		match rawConn.Write(chunk.AsSlice()) {
 			.Ok(n) => {
 				if n <= 0 {
-					rawErr = "raw write returned " + I64ToString(n)
+					rawErr = "raw write returned " + n.ToString()
 					break
 				}
 			}
@@ -3407,9 +3407,9 @@ fun TestTlsStreamLiveWriteTimeoutSetterLoopback(t: ^testing.Test) {
 		iter += 1
 	}
 	let rawElapsedMs = started.Elapsed().AsMillis()
-	t.Assert(rawTimedOut, "expected live write timeout on idle peer, got: " + rawErr + " iter=" + I64ToString(iter))
-	t.Assert(rawElapsedMs >= 40, "write timeout fired too early: " + I64ToString(rawElapsedMs) + "ms")
-	t.Assert(rawElapsedMs < 2000, "write timeout was not bounded: " + I64ToString(rawElapsedMs) + "ms iter=" + I64ToString(iter))
+	t.Assert(rawTimedOut, "expected live write timeout on idle peer, got: " + rawErr + " iter=" + iter.ToString())
+	t.Assert(rawElapsedMs >= 40, "write timeout fired too early: " + rawElapsedMs.ToString() + "ms")
+	t.Assert(rawElapsedMs < 2000, "write timeout was not bounded: " + rawElapsedMs.ToString() + "ms iter=" + iter.ToString())
 
 	// The TLS write path also propagates the timed-out write as a TLS error.
 	// The raw loop above stops at the first timed-out 64 KiB write, leaving up to 64 KiB of
@@ -3433,9 +3433,9 @@ fun TestTlsStreamLiveWriteTimeoutSetterLoopback(t: ^testing.Test) {
 		}
 		tries += 1
 	}
-	t.Assert(tlsTimedOut, "expected TlsStream.WriteAll to time out after send buffer is full, got: " + tlsErrMsg + " iter=" + I64ToString(tries))
+	t.Assert(tlsTimedOut, "expected TlsStream.WriteAll to time out after send buffer is full, got: " + tlsErrMsg + " iter=" + tries.ToString())
 	let tlsElapsedMs = tlsStart.Elapsed().AsMillis()
-	t.Assert(tlsElapsedMs < 2000, "TLS write timeout was not bounded: " + I64ToString(tlsElapsedMs) + "ms")
+	t.Assert(tlsElapsedMs < 2000, "TLS write timeout was not bounded: " + tlsElapsedMs.ToString() + "ms")
 	cli.Close()
 	_ = holdCh <- true
 	listener.Close()

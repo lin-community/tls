@@ -54,7 +54,7 @@ pub fun AlertDescriptionName(code: U8) -> String {
 	if c == 112 { return "unrecognized_name" }
 	if c == 116 { return "certificate_required" }
 	if c == 120 { return "no_application_protocol" }
-	"alert(" + I64ToString(c) + ")"
+	"alert(" + c.ToString() + ")"
 }
 
 /// A parsed raw TLS wire record (`5-byte header + payload`).

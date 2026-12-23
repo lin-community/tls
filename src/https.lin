@@ -126,7 +126,7 @@ pub fun ParseHttpsUrl(url: String) -> HttpsUrl ! String {
 	}
 	if host.Len() == 0 { return .Err("tls: https: empty host in URL") }
 	let bracketHost = if host.Contains(":") { "[" + host + "]" } else { host }
-	let hostHeader = if port == 443 { bracketHost } else { bracketHost + ":" + I64ToString(port) }
+	let hostHeader = if port == 443 { bracketHost } else { bracketHost + ":" + port.ToString() }
 	.Ok(HttpsUrl{
 		host: host
 		port: port
@@ -440,7 +440,7 @@ fun HttpsRequestWithLimitsSlice(method: String, url: String, headers: Map[String
 	}
 	if !hasContentLength && (body.Len() > 0 || method == "POST" || method == "PUT" || method == "PATCH") {
 		sb.Append("Content-Length: ")
-		sb.Append(I64ToString(body.Len()))
+		sb.Append(body.Len().ToString())
 		sb.Append("\r\n")
 	}
 	sb.Append("\r\n")

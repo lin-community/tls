@@ -88,7 +88,7 @@ def WireReader {
 		let legacyVersion = ReadBeU16(hdr, 1)
 		let recLen = ReadBeU16(hdr, 3)
 		if recLen > MAX_TLS_CIPHERTEXT_LEN {
-			return .Err("tls: record_overflow (record length " + I64ToString(recLen) + ")")
+			return .Err("tls: record_overflow (record length " + recLen.ToString() + ")")
 		}
 		let payload = try self.ReadExact(recLen)
 		.Ok(RawTlsRecord{
@@ -153,7 +153,7 @@ def HandshakeReader {
 			match self.cipher {
 				.None => {
 					if rec.contentType != CONTENT_HANDSHAKE {
-						return .Err("tls: expected plaintext Handshake record, got type " + I64ToString(rec.contentType as I64))
+						return .Err("tls: expected plaintext Handshake record, got type " + (rec.contentType as I64).ToString())
 					}
 					AppendBytes(self.hsBuf, rec.payload)
 				}
@@ -171,7 +171,7 @@ def HandshakeReader {
 						return .Err("tls: received malformed encrypted alert")
 					}
 					if dec.contentType != CONTENT_HANDSHAKE {
-						return .Err("tls: unexpected inner content type during handshake: " + I64ToString(dec.contentType as I64))
+						return .Err("tls: unexpected inner content type during handshake: " + (dec.contentType as I64).ToString())
 					}
 					AppendBytes(self.hsBuf, dec.payload)
 				}
@@ -382,7 +382,7 @@ def TlsStream {
 				return .Err("tls: unexpected_message: plaintext alert received after handshake")
 			}
 			if rec.contentType != CONTENT_APPLICATION_DATA {
-				return .Err("tls: unexpected record type " + I64ToString(rec.contentType as I64))
+				return .Err("tls: unexpected record type " + (rec.contentType as I64).ToString())
 			}
 			let dec = try self.readCipher.DecryptRecord(rec.header, rec.payload)
 			if dec.contentType == CONTENT_APPLICATION_DATA {
@@ -403,7 +403,7 @@ def TlsStream {
 				}
 				return .Err("tls: peer sent encrypted alert")
 			} else {
-				return .Err("tls: unexpected inner content type " + I64ToString(dec.contentType as I64))
+				return .Err("tls: unexpected inner content type " + (dec.contentType as I64).ToString())
 			}
 		}
 
@@ -556,7 +556,7 @@ def TlsClient {
 	/// Resolves `host`, establishes a TCP connection to `host:port`, and completes a TLS 1.3 handshake.
 	pub fun Connect(host: String, port: I64, config: TlsClientConfig) -> TlsStream ! String {
 		if port <= 0 || port > 65535 {
-			return .Err("tls: invalid port: " + I64ToString(port))
+			return .Err("tls: invalid port: " + port.ToString())
 		}
 		let addrs = match net.Resolve(host) {
 			.Ok(xs) => xs
@@ -604,7 +604,7 @@ def TlsClient {
 				}
 			}
 		}
-		.Err("tls: connect failed for " + host + ":" + I64ToString(port) + ": " + lastErr)
+		.Err("tls: connect failed for " + host + ":" + port.ToString() + ": " + lastErr)
 	}
 
 	/// Performs a TLS 1.3 client handshake over an already-connected `TcpStream`.
@@ -638,7 +638,7 @@ def TlsClient {
 		var hsReader = HandshakeReader.New(WireReader.New(tcp))
 		let shMsg1 = try hsReader.NextMessage()
 		if shMsg1.msgType != HS_SERVER_HELLO {
-			return .Err("tls: expected ServerHello, got handshake type " + I64ToString(shMsg1.msgType as I64))
+			return .Err("tls: expected ServerHello, got handshake type " + (shMsg1.msgType as I64).ToString())
 		}
 		var sh = try ParseServerHello(shMsg1.body)
 		try ValidateServerHelloSuite(sh.cipherSuite, suites)
@@ -736,7 +736,7 @@ def TlsClient {
 		// 2. Certificate (note: CertificateRequest not supported yet; skip if none)
 		let certMsg = try hsReader.NextMessage()
 		if certMsg.msgType != HS_CERTIFICATE {
-			return .Err("tls: expected Certificate message, got type " + I64ToString(certMsg.msgType as I64))
+			return .Err("tls: expected Certificate message, got type " + (certMsg.msgType as I64).ToString())
 		}
 		let peerCerts = try ParseCertificateMessage(certMsg.body)
 		if peerCerts.Len() == 0 {

@@ -132,9 +132,9 @@ fun DecodeDerOid(buf: List[U8], start: I64, end: I64) -> String ! String {
 	}
 	let c1 = first - c0 * 40
 	let sb = StringBuilder.New()
-	sb.Append(I64ToString(c0))
+	sb.Append(c0.ToString())
 	sb.Append(".")
-	sb.Append(I64ToString(c1))
+	sb.Append(c1.ToString())
 	var pos = start + 1
 	for pos < end {
 		var val: I64 = 0
@@ -147,7 +147,7 @@ fun DecodeDerOid(buf: List[U8], start: I64, end: I64) -> String ! String {
 			more = b & 0x80 != 0
 		}
 		sb.Append(".")
-		sb.Append(I64ToString(val))
+		sb.Append(val.ToString())
 	}
 	.Ok(sb.Build())
 }
@@ -398,7 +398,7 @@ fun ParseSpki(buf: List[U8], spki: DerTlv) -> PublicKey ! String {
 }
 
 fun FormatIpv4Bytes(buf: List[U8], off: I64) -> String {
-	I64ToString(buf[off] as I64) + "." + I64ToString(buf[off + 1] as I64) + "." + I64ToString(buf[off + 2] as I64) + "." + I64ToString(buf[off + 3] as I64)
+	(buf[off] as I64).ToString() + "." + (buf[off + 1] as I64).ToString() + "." + (buf[off + 2] as I64).ToString() + "." + (buf[off + 3] as I64).ToString()
 }
 
 fun ParseRsaPssHashParam(buf: List[U8], paramStart: I64, paramEnd: I64) -> RsaHashAlg {
