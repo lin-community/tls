@@ -1,8 +1,9 @@
 //! Pure-Lin byte utilities, endian codecs, and `BigUint` arithmetic for RSA/ECDSA P-256.
-//! Common byte/hex and constant-time helpers delegate to `lin-community/crypto` 0.1.7.
+//! Constant-time comparison delegates to `std.crypto`; hex codecs delegate to `lin-community/crypto` 0.1.7.
 
 import core.bits
 import crypto
+import std.crypto as stdcrypto
 
 /// Converts the raw bytes of `s` into a `List[U8]`.
 pub fun StringToBytes(s: String) -> List[U8] {
@@ -35,16 +36,48 @@ pub fun HexToBytes(hex: String) -> List[U8] ! String {
 
 /// Compares two byte lists in constant time with respect to their contents.
 pub fun ConstantTimeEqual(a: List[U8], b: List[U8]) -> Bool {
-	let sa = a.AsSlice()
-	let sb = b.AsSlice()
-	if sa.Len() != sb.Len() { return false }
-	var diff: U8 = 0 as U8
+	stdcrypto.ConstantTimeEq(a.AsSlice(), b.AsSlice())
+}
+
+fun Array32ToList(a: Array[U8, 32]) -> List[U8] {
+	let out = List[U8].WithCapacity(32)
 	var i: I64 = 0
-	for i < sa.Len() {
-		diff = diff | sa[i] ^ sb[i]
+	for i < 32 {
+		out.Push(a[i])
 		i += 1
 	}
-	diff == 0 as U8
+	out
+}
+
+fun Array48ToList(a: Array[U8, 48]) -> List[U8] {
+	let out = List[U8].WithCapacity(48)
+	var i: I64 = 0
+	for i < 48 {
+		out.Push(a[i])
+		i += 1
+	}
+	out
+}
+
+fun Array64ToList(a: Array[U8, 64]) -> List[U8] {
+	let out = List[U8].WithCapacity(64)
+	var i: I64 = 0
+	for i < 64 {
+		out.Push(a[i])
+		i += 1
+	}
+	out
+}
+
+fun ListToArray32(xs: List[U8]) -> ?Array[U8, 32] {
+	if xs.Len() != 32 { return .None }
+	var out: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		out[i] = xs[i]
+		i += 1
+	}
+	.Some(out)
 }
 
 fun ZeroBytes(n: I64) -> List[U8] {

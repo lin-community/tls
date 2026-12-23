@@ -1,29 +1,57 @@
-//! TLS 1.3 AEAD wrappers over `lin-community/crypto` 0.1.7:
-//! - Reusable NIST AES-128/256-GCM context (`AesGcmCipher`)
-//! - RFC 8439 ChaCha20-Poly1305
+//! TLS 1.3 AEAD wrappers over hardware-accelerated `std.crypto` (AES-128/256-GCM
+//! with 12-byte nonces and RFC 8439 ChaCha20-Poly1305), with `lin-community/crypto`
+//! fallback for AES-192, non-12-byte GCM nonces, and `AesSboxByte`.
 
 import crypto
+import std.crypto as stdcrypto
 
-/// Reusable AES-128/192/256-GCM AEAD context (wraps `crypto.AesGcmCipher`).
+/// Reusable AES-128/192/256-GCM AEAD context.
+/// Uses hardware-accelerated `std.crypto.AesGcm` for AES-128/256 with 12-byte nonces,
+/// falling back to `crypto.AesGcmCipher` for AES-192 keys or non-12-byte nonces.
 pub struct AesGcmCipher {
-	inner: crypto.AesGcmCipher
+	stdInner: ?stdcrypto.AesGcm
+	fallback: crypto.AesGcmCipher
 }
 
 def AesGcmCipher {
-	/// Initializes an AES-128-GCM (16-byte key) or AES-256-GCM (32-byte key) cipher instance.
+	/// Initializes an AES-128/192/256-GCM cipher instance.
 	pub fun New(key: List[U8]) -> AesGcmCipher ! String {
-		let inner = try crypto.AesGcmCipher.New(key)
-		.Ok(AesGcmCipher{ inner: inner })
+		let fallback = try crypto.AesGcmCipher.New(key)
+		let stdInner: ?stdcrypto.AesGcm = if key.Len() == 16 || key.Len() == 32 {
+			match stdcrypto.AesGcm.New(key.AsSlice()) {
+				.Ok(c) => .Some(c)
+				.Err(e) => return .Err(e.message)
+			}
+		} else {
+			.None
+		}
+		.Ok(AesGcmCipher{ stdInner: stdInner; fallback: fallback })
 	}
 
 	/// Encrypts and authenticates `plaintext`, returning `ciphertext || tag` (16-byte tag).
 	pub fun Seal(self, nonce: List[U8], plaintext: List[U8], aad: List[U8]) -> List[U8] ! String {
-		self.inner.Seal(nonce, plaintext, aad)
+		if nonce.Len() == 12 {
+			if let .Some(c) = self.stdInner {
+				return match c.Seal(nonce.AsSlice(), plaintext.AsSlice(), aad.AsSlice()) {
+					.Ok(v) => .Ok(v)
+					.Err(e) => .Err(e.message)
+				}
+			}
+		}
+		self.fallback.Seal(nonce, plaintext, aad)
 	}
 
 	/// Verifies the 16-byte authentication tag in constant time and decrypts `ciphertextWithTag`.
 	pub fun Open(self, nonce: List[U8], ciphertextWithTag: List[U8], aad: List[U8]) -> List[U8] ! String {
-		self.inner.Open(nonce, ciphertextWithTag, aad)
+		if nonce.Len() == 12 {
+			if let .Some(c) = self.stdInner {
+				return match c.Open(nonce.AsSlice(), ciphertextWithTag.AsSlice(), aad.AsSlice()) {
+					.Ok(v) => .Ok(v)
+					.Err(e) => .Err(e.message)
+				}
+			}
+		}
+		self.fallback.Open(nonce, ciphertextWithTag, aad)
 	}
 }
 
@@ -34,20 +62,66 @@ pub fun AesSboxByte(x: U8) -> U8 {
 
 /// One-shot AES-GCM seal (`ciphertext || tag`).
 pub fun AesGcmSeal(key: List[U8], nonce: List[U8], plaintext: List[U8], aad: List[U8]) -> List[U8] ! String {
+	if (key.Len() == 16 || key.Len() == 32) && nonce.Len() == 12 {
+		var cipher = match stdcrypto.AesGcm.New(key.AsSlice()) {
+			.Ok(c) => c
+			.Err(e) => return .Err(e.message)
+		}
+		defer {
+			cipher.Zeroize()
+		}
+		return match cipher.Seal(nonce.AsSlice(), plaintext.AsSlice(), aad.AsSlice()) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(e.message)
+		}
+	}
 	crypto.AesGcmSeal(key, nonce, plaintext, aad)
 }
 
 /// One-shot AES-GCM open.
 pub fun AesGcmOpen(key: List[U8], nonce: List[U8], ciphertextWithTag: List[U8], aad: List[U8]) -> List[U8] ! String {
+	if (key.Len() == 16 || key.Len() == 32) && nonce.Len() == 12 {
+		var cipher = match stdcrypto.AesGcm.New(key.AsSlice()) {
+			.Ok(c) => c
+			.Err(e) => return .Err(e.message)
+		}
+		defer {
+			cipher.Zeroize()
+		}
+		return match cipher.Open(nonce.AsSlice(), ciphertextWithTag.AsSlice(), aad.AsSlice()) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(e.message)
+		}
+	}
 	crypto.AesGcmOpen(key, nonce, ciphertextWithTag, aad)
 }
 
 /// Encrypts and authenticates `plaintext` under RFC 8439 ChaCha20-Poly1305 (`ciphertext || tag`).
 pub fun ChaCha20Poly1305Seal(key: List[U8], nonce: List[U8], plaintext: List[U8], aad: List[U8]) -> List[U8] ! String {
-	crypto.ChaCha20Poly1305Seal(key, nonce, plaintext, aad)
+	var cipher = match stdcrypto.ChaCha20Poly1305.New(key.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => return .Err(e.message)
+	}
+	defer {
+		cipher.Zeroize()
+	}
+	match cipher.Seal(nonce.AsSlice(), plaintext.AsSlice(), aad.AsSlice()) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(e.message)
+	}
 }
 
 /// Verifies the 16-byte Poly1305 tag in constant time and decrypts RFC 8439 ChaCha20-Poly1305 `ciphertextWithTag`.
 pub fun ChaCha20Poly1305Open(key: List[U8], nonce: List[U8], ciphertextWithTag: List[U8], aad: List[U8]) -> List[U8] ! String {
-	crypto.ChaCha20Poly1305Open(key, nonce, ciphertextWithTag, aad)
+	var cipher = match stdcrypto.ChaCha20Poly1305.New(key.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => return .Err(e.message)
+	}
+	defer {
+		cipher.Zeroize()
+	}
+	match cipher.Open(nonce.AsSlice(), ciphertextWithTag.AsSlice(), aad.AsSlice()) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(e.message)
+	}
 }

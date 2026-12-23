@@ -14,7 +14,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
-      LIN_VERSION: "0.20.2"
+      LIN_VERSION: "0.21.0"
     steps:
       - uses: actions/checkout@v4
 
@@ -45,7 +45,7 @@ jobs:
         run: lin check --deny-warnings .
 
       - name: Run tests
-        run: lin test --no-cache .
+        run: lin test --no-cache -v .
 
       - name: Run race tests (Linux)
         if: runner.os == 'Linux'

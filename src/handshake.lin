@@ -22,21 +22,11 @@ pub const EXT_SUPPORTED_VERSIONS: I64 = 0x002b
 pub const EXT_COOKIE: I64 = 0x002c
 pub const EXT_KEY_SHARE: I64 = 0x0033
 
-// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-051 (const Array symbol unresolved in native backend)
-fun HrrRandomBytes() -> Array[U8, 32] {
-	[0xcfu8, 0x21u8, 0xadu8, 0x74u8, 0xe5u8, 0x9au8, 0x61u8, 0x11u8, 0xbeu8, 0x1du8, 0x8cu8, 0x02u8, 0x1eu8, 0x65u8, 0xb8u8, 0x91u8, 0xc2u8, 0xa2u8, 0x11u8, 0x16u8, 0x7au8, 0xbbu8, 0x8cu8, 0x5eu8, 0x07u8, 0x9eu8, 0x09u8, 0xe2u8, 0xc8u8, 0xa8u8, 0x33u8, 0x9cu8]
-}
+const HRR_RANDOM: Array[U8, 32] = [0xcfu8, 0x21u8, 0xadu8, 0x74u8, 0xe5u8, 0x9au8, 0x61u8, 0x11u8, 0xbeu8, 0x1du8, 0x8cu8, 0x02u8, 0x1eu8, 0x65u8, 0xb8u8, 0x91u8, 0xc2u8, 0xa2u8, 0x11u8, 0x16u8, 0x7au8, 0xbbu8, 0x8cu8, 0x5eu8, 0x07u8, 0x9eu8, 0x09u8, 0xe2u8, 0xc8u8, 0xa8u8, 0x33u8, 0x9cu8]
 
 /// Returns the 32-byte RFC 8446 §4.1.3 HelloRetryRequest sentinel random.
 pub fun HelloRetryRequestRandom() -> List[U8] {
-	let bytes = HrrRandomBytes()
-	let out = List[U8].WithCapacity(32)
-	var i: I64 = 0
-	for i < 32 {
-		out.Push(bytes[i])
-		i += 1
-	}
-	out
+	Array32ToList(HRR_RANDOM)
 }
 
 /// Configuration for a TLS 1.3 client connection.
@@ -501,7 +491,7 @@ pub fun ParseServerHello(body: List[U8]) -> ParsedServerHello ! String {
 	}
 	pos += 1
 
-	let hrrRandom = HrrRandomBytes()
+	let hrrRandom = HRR_RANDOM
 	let isHrr = random.AsSlice() == hrrRandom.AsSlice()
 	var selectedVersion: I64 = 0
 	var selectedGroup: I64 = 0

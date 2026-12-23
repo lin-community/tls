@@ -561,7 +561,7 @@ def TlsClient {
 		let addrs = match net.Resolve(host) {
 			.Ok(xs) => xs
 			.Err(e) => {
-				// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-047 (macOS getaddrinfo layout bug makes Resolve("localhost") fail)
+				// Defensive loopback fallback if system DNS omits localhost.
 				if host.ToAsciiLower() == "localhost" {
 					let loopback: List[net.IpAddr] = [net.IpAddr.LocalhostV4(), net.IpAddr.LocalhostV6()]
 					loopback

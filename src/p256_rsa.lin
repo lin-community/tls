@@ -1,4 +1,7 @@
 //! Pure-Lin NIST P-256 (secp256r1) ECDSA verification & RSA-PSS / RSA-PKCS#1 v1.5 verification.
+//! SHA-256 ECDSA P-256 and SHA-256/SHA-384 RSA verification delegate to `std.crypto`.
+
+import std.crypto as stdcrypto
 
 /// Parsed RSA public key consisting of unsigned big-endian `modulus` (`n`) and `exponent` (`e`).
 pub struct RsaPublicKey {
@@ -583,7 +586,7 @@ pub fun EcdsaP256VerifyDigest(pubKey65: List[U8], digest: List[U8], sigDer: List
 
 /// Verifies an ASN.1 DER-encoded ECDSA P-256 signature with SHA-256 (`ecdsa_secp256r1_sha256`).
 pub fun EcdsaP256VerifySha256(pubKey65: List[U8], message: List[U8], sigDer: List[U8]) -> Bool {
-	EcdsaP256VerifyDigest(pubKey65, Sha256(message), sigDer)
+	stdcrypto.EcdsaP256VerifySha256(pubKey65.AsSlice(), message.AsSlice(), sigDer.AsSlice())
 }
 
 /// Verifies an ASN.1 DER-encoded ECDSA P-256 signature with SHA-384.
@@ -637,6 +640,17 @@ fun Mgf1(alg: RsaHashAlg, seed: List[U8], maskLen: I64) -> List[U8] {
 
 /// Verifies an RFC 8017 RSASSA-PSS signature (`sLen == hLen`, matching RFC 8446 §4.2.3).
 pub fun RsaPssVerify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U8], signature: List[U8]) -> Bool {
+	match alg {
+		.Sha256 => {
+			let sk = stdcrypto.RsaPublicKey{ n: pubKey.modulus; e: pubKey.exponent }
+			return stdcrypto.RsaVerifyPssSha256(sk, message.AsSlice(), signature.AsSlice())
+		}
+		.Sha384 => {
+			let sk = stdcrypto.RsaPublicKey{ n: pubKey.modulus; e: pubKey.exponent }
+			return stdcrypto.RsaVerifyPssSha384(sk, message.AsSlice(), signature.AsSlice())
+		}
+		.Sha512 => {}
+	}
 	let k = pubKey.modulus.Len()
 	if k < 64 || signature.Len() != k { return false }
 	let n = BigUint.FromBeBytes(pubKey.modulus)
@@ -698,6 +712,17 @@ pub fun RsaPssVerify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U8], s
 
 /// Verifies an RFC 8017 RSASSA-PKCS1-v1_5 signature (used in X.509 certificate chains).
 pub fun RsaPkcs1v15Verify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U8], signature: List[U8]) -> Bool {
+	match alg {
+		.Sha256 => {
+			let sk = stdcrypto.RsaPublicKey{ n: pubKey.modulus; e: pubKey.exponent }
+			return stdcrypto.RsaVerifyPkcs1v15Sha256(sk, message.AsSlice(), signature.AsSlice())
+		}
+		.Sha384 => {
+			let sk = stdcrypto.RsaPublicKey{ n: pubKey.modulus; e: pubKey.exponent }
+			return stdcrypto.RsaVerifyPkcs1v15Sha384(sk, message.AsSlice(), signature.AsSlice())
+		}
+		.Sha512 => {}
+	}
 	let k = pubKey.modulus.Len()
 	if k < 64 || signature.Len() != k { return false }
 	let n = BigUint.FromBeBytes(pubKey.modulus)

@@ -1,19 +1,9 @@
-//! TLS 1.3 hash, HMAC, and HKDF wrappers over `std.hash` (zero-heap-allocation
-//! SHA-256/HMAC-SHA256/HKDF-SHA256) and `lin-community/crypto` 0.1.7 (SHA-384/512),
-//! plus RFC 8446 §7.1 `HKDF-Expand-Label` and `Derive-Secret`.
+//! TLS 1.3 hash, HMAC, and HKDF wrappers over `std.crypto` (SHA-256/384/512,
+//! HMAC-SHA256/384, HKDF-SHA256/384 with internal key zeroization) and `std.hash`
+//! (streaming SHA-256 hasher), plus RFC 8446 §7.1 `HKDF-Expand-Label` and `Derive-Secret`.
 
-import crypto
+import std.crypto as stdcrypto
 import std.hash
-
-fun Array32ToList(a: Array[U8, 32]) -> List[U8] {
-	let out = List[U8].WithCapacity(32)
-	var i: I64 = 0
-	for i < 32 {
-		out.Push(a[i])
-		i += 1
-	}
-	out
-}
 
 /// Streaming FIPS 180-4 SHA-256 hasher backed by stack-allocated `std.hash` state.
 pub struct Sha256Hasher {
@@ -43,10 +33,11 @@ def Sha256Hasher {
 	}
 }
 
-/// Streaming FIPS 180-4 SHA-512 / SHA-384 hasher (`New384` selects SHA-384 IV and 48-byte output).
+/// Streaming FIPS 180-4 SHA-512 / SHA-384 hasher backed by stack-allocated `std.crypto` state
+/// (`New384` selects SHA-384 IV and 48-byte output).
 pub struct Sha512Hasher {
-	sha512: crypto.Sha512Hasher
-	sha384: crypto.Sha384Hasher
+	sha512: stdcrypto.Sha512Hasher
+	sha384: stdcrypto.Sha384Hasher
 	is384: Bool
 }
 
@@ -54,8 +45,8 @@ def Sha512Hasher {
 	/// Creates a new SHA-512 streaming hasher.
 	pub fun New() -> Sha512Hasher {
 		Sha512Hasher{
-			sha512: crypto.Sha512Hasher.New()
-			sha384: crypto.Sha384Hasher.New()
+			sha512: stdcrypto.Sha512Hasher.New()
+			sha384: stdcrypto.Sha384Hasher.New()
 			is384: false
 		}
 	}
@@ -63,8 +54,8 @@ def Sha512Hasher {
 	/// Creates a new SHA-384 streaming hasher.
 	pub fun New384() -> Sha512Hasher {
 		Sha512Hasher{
-			sha512: crypto.Sha512Hasher.New()
-			sha384: crypto.Sha384Hasher.New()
+			sha512: stdcrypto.Sha512Hasher.New()
+			sha384: stdcrypto.Sha384Hasher.New()
 			is384: true
 		}
 	}
@@ -72,35 +63,37 @@ def Sha512Hasher {
 	/// Feeds `data` into the SHA-384/SHA-512 hash state.
 	pub fun Write(var self, data: List[U8]) {
 		if self.is384 {
-			self.sha384.Write(data)
+			self.sha384.Update(data.AsSlice())
 		} else {
-			self.sha512.Write(data)
+			self.sha512.Update(data.AsSlice())
 		}
 	}
 
 	/// Computes the 48-byte (SHA-384) or 64-byte (SHA-512) digest without mutating this hasher.
 	pub fun Finalize(self) -> List[U8] {
 		if self.is384 {
-			self.sha384.Finalize()
+			var copy = self.sha384
+			Array48ToList(copy.Finish())
 		} else {
-			self.sha512.Finalize()
+			var copy = self.sha512
+			Array64ToList(copy.Finish())
 		}
 	}
 }
 
-/// Computes the 32-byte SHA-256 digest of `data` via stack-allocated `std.hash`.
+/// Computes the 32-byte SHA-256 digest of `data` via `std.crypto`.
 pub fun Sha256(data: List[U8]) -> List[U8] {
-	Array32ToList(hash.Sha256(data.AsSlice()))
+	Array32ToList(stdcrypto.Sha256(data.AsSlice()))
 }
 
-/// Computes the 48-byte SHA-384 digest of `data`.
+/// Computes the 48-byte SHA-384 digest of `data` via `std.crypto`.
 pub fun Sha384(data: List[U8]) -> List[U8] {
-	crypto.Sha384(data)
+	Array48ToList(stdcrypto.Sha384(data.AsSlice()))
 }
 
-/// Computes the 64-byte SHA-512 digest of `data`.
+/// Computes the 64-byte SHA-512 digest of `data` via `std.crypto`.
 pub fun Sha512(data: List[U8]) -> List[U8] {
-	crypto.Sha512(data)
+	Array64ToList(stdcrypto.Sha512(data.AsSlice()))
 }
 
 /// Hash algorithm selected by a TLS 1.3 cipher suite.
@@ -122,141 +115,54 @@ def HashAlg {
 /// Computes the hash digest of `data` using `alg`.
 pub fun HashDigest(alg: HashAlg, data: List[U8]) -> List[U8] {
 	match alg {
-		.Sha256 => Array32ToList(hash.Sha256(data.AsSlice()))
-		.Sha384 => crypto.Sha384(data)
+		.Sha256 => Array32ToList(stdcrypto.Sha256(data.AsSlice()))
+		.Sha384 => Array48ToList(stdcrypto.Sha384(data.AsSlice()))
 	}
 }
 
-// Zero-heap-allocation HMAC-SHA256 over slices using stack Array pads + std.hash.
-@NoGC
-fun HmacSha256Slices(key: Slice[U8], data: Slice[U8]) -> Array[U8, 32] {
-	var kBlock = Array[U8, 64].Zero()
-	if key.Len() > 64 {
-		let keyHash = hash.Sha256(key)
-		var i: I64 = 0
-		for i < 32 {
-			kBlock[i] = keyHash[i]
-			i += 1
-		}
-	} else {
-		var i: I64 = 0
-		for i < key.Len() {
-			kBlock[i] = key[i]
-			i += 1
-		}
-	}
-	var ipad = Array[U8, 64].Zero()
-	var opad = Array[U8, 64].Zero()
-	var j: I64 = 0
-	for j < 64 {
-		ipad[j] = kBlock[j] ^ 0x36u8
-		opad[j] = kBlock[j] ^ 0x5cu8
-		j += 1
-	}
-	var inner = hash.Sha256Hasher.New()
-	inner.Update(ipad.AsSlice())
-	inner.Update(data)
-	let innerDigest = inner.Finish()
-	var outer = hash.Sha256Hasher.New()
-	outer.Update(opad.AsSlice())
-	outer.Update(innerDigest.AsSlice())
-	outer.Finish()
-}
-
-/// Computes RFC 2104 HMAC-SHA256 (32-byte MAC) with zero intermediate heap allocation.
+/// Computes RFC 2104 HMAC-SHA256 (32-byte MAC) via `std.crypto`.
 pub fun HmacSha256(key: List[U8], data: List[U8]) -> List[U8] {
-	Array32ToList(HmacSha256Slices(key.AsSlice(), data.AsSlice()))
+	Array32ToList(stdcrypto.HmacSha256(key.AsSlice(), data.AsSlice()))
 }
 
-/// Computes RFC 2104 HMAC-SHA384 (48-byte MAC).
+/// Computes RFC 2104 HMAC-SHA384 (48-byte MAC) via `std.crypto`.
 pub fun HmacSha384(key: List[U8], data: List[U8]) -> List[U8] {
-	crypto.HmacSha384(key, data)
+	Array48ToList(stdcrypto.HmacSha384(key.AsSlice(), data.AsSlice()))
 }
 
-/// RFC 5869 HKDF-Extract using zero-heap-allocation HMAC-SHA256.
+/// RFC 5869 HKDF-Extract using `std.crypto` HMAC-SHA256.
 pub fun HkdfSha256Extract(salt: List[U8], ikm: List[U8]) -> List[U8] {
-	Array32ToList(HmacSha256Slices(salt.AsSlice(), ikm.AsSlice()))
+	Array32ToList(stdcrypto.HkdfExtractSha256(salt.AsSlice(), ikm.AsSlice()))
 }
 
-/// RFC 5869 HKDF-Expand using zero-heap-allocation HMAC-SHA256 (`0 <= length <= 255 * 32`).
+/// RFC 5869 HKDF-Expand using `std.crypto` HMAC-SHA256 (`prk.Len() >= 32`, `0 <= length <= 255 * 32`).
 pub fun HkdfSha256Expand(prk: List[U8], info: List[U8], length: I64) -> List[U8] ! String {
 	if prk.Len() < 32 { return .Err("hkdf-sha256: prk must be at least 32 bytes") }
-	if length < 0 || length > 255 * 32 {
-		return .Err("hkdf-sha256: invalid output length")
+	match stdcrypto.HkdfExpandSha256(prk.AsSlice(), info.AsSlice(), length) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(e.message)
 	}
-	if length == 0 {
-		let empty: List[U8] = []
-		return .Ok(empty)
-	}
-	var kBlock = Array[U8, 64].Zero()
-	if prk.Len() > 64 {
-		let keyHash = hash.Sha256(prk.AsSlice())
-		var i: I64 = 0
-		for i < 32 {
-			kBlock[i] = keyHash[i]
-			i += 1
-		}
-	} else {
-		var i: I64 = 0
-		for i < prk.Len() {
-			kBlock[i] = prk[i]
-			i += 1
-		}
-	}
-	var ipad = Array[U8, 64].Zero()
-	var opad = Array[U8, 64].Zero()
-	var j: I64 = 0
-	for j < 64 {
-		ipad[j] = kBlock[j] ^ 0x36u8
-		opad[j] = kBlock[j] ^ 0x5cu8
-		j += 1
-	}
-	let okm = List[U8].WithCapacity(length)
-	var prev = Array[U8, 32].Zero()
-	var hasPrev = false
-	let n = (length + 31) / 32
-	var counter: I64 = 1
-	for counter <= n {
-		var inner = hash.Sha256Hasher.New()
-		inner.Update(ipad.AsSlice())
-		if hasPrev {
-			inner.Update(prev.AsSlice())
-		}
-		inner.Update(info.AsSlice())
-		var ctr = Array[U8, 1].Zero()
-		ctr[0] = counter as U8
-		inner.Update(ctr.AsSlice())
-		let innerDigest = inner.Finish()
-		var outer = hash.Sha256Hasher.New()
-		outer.Update(opad.AsSlice())
-		outer.Update(innerDigest.AsSlice())
-		prev = outer.Finish()
-		hasPrev = true
-		var i: I64 = 0
-		for i < 32 && okm.Len() < length {
-			okm.Push(prev[i])
-			i += 1
-		}
-		counter += 1
-	}
-	.Ok(okm)
 }
 
-/// RFC 5869 HKDF-Extract using HMAC-SHA384.
+/// RFC 5869 HKDF-Extract using `std.crypto` HMAC-SHA384.
 pub fun HkdfSha384Extract(salt: List[U8], ikm: List[U8]) -> List[U8] {
-	crypto.HkdfSha384Extract(salt, ikm)
+	Array48ToList(stdcrypto.HkdfExtractSha384(salt.AsSlice(), ikm.AsSlice()))
 }
 
-/// RFC 5869 HKDF-Expand using HMAC-SHA384 (`0 <= length <= 255 * 48`).
+/// RFC 5869 HKDF-Expand using `std.crypto` HMAC-SHA384 (`prk.Len() >= 48`, `0 <= length <= 255 * 48`).
 pub fun HkdfSha384Expand(prk: List[U8], info: List[U8], length: I64) -> List[U8] ! String {
-	crypto.HkdfSha384Expand(prk, info, length)
+	if prk.Len() < 48 { return .Err("hkdf-sha384: prk must be at least 48 bytes") }
+	match stdcrypto.HkdfExpandSha384(prk.AsSlice(), info.AsSlice(), length) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(e.message)
+	}
 }
 
 /// Computes HMAC under `alg`.
 pub fun HmacDigest(alg: HashAlg, key: List[U8], data: List[U8]) -> List[U8] {
 	match alg {
 		.Sha256 => HmacSha256(key, data)
-		.Sha384 => crypto.HmacSha384(key, data)
+		.Sha384 => HmacSha384(key, data)
 	}
 }
 
@@ -264,7 +170,7 @@ pub fun HmacDigest(alg: HashAlg, key: List[U8], data: List[U8]) -> List[U8] {
 pub fun HkdfExtract(alg: HashAlg, salt: List[U8], ikm: List[U8]) -> List[U8] {
 	match alg {
 		.Sha256 => HkdfSha256Extract(salt, ikm)
-		.Sha384 => crypto.HkdfSha384Extract(salt, ikm)
+		.Sha384 => HkdfSha384Extract(salt, ikm)
 	}
 }
 
@@ -272,7 +178,7 @@ pub fun HkdfExtract(alg: HashAlg, salt: List[U8], ikm: List[U8]) -> List[U8] {
 pub fun HkdfExpand(alg: HashAlg, prk: List[U8], info: List[U8], length: I64) -> List[U8] ! String {
 	match alg {
 		.Sha256 => HkdfSha256Expand(prk, info, length)
-		.Sha384 => crypto.HkdfSha384Expand(prk, info, length)
+		.Sha384 => HkdfSha384Expand(prk, info, length)
 	}
 }
 

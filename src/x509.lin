@@ -1,6 +1,7 @@
 //! Pure-Lin PEM codec, ASN.1 DER parser/encoder, X.509 v3 certificate parser,
 //! RFC 6125 hostname/wildcard matcher, and certificate chain verifier.
 
+import std.crypto as stdcrypto
 import std.encoding
 
 /// A decoded PEM block (`-----BEGIN <label>----- ... -----END <label>-----`).
@@ -731,34 +732,11 @@ pub fun ParseX509PemBundle(pem: String) -> List[X509Cert] ! String {
 
 /// Parses a PKCS#8 PEM private key (`-----BEGIN PRIVATE KEY-----`) for Ed25519, returning the 32-byte seed.
 pub fun ParseEd25519PrivateKeyPem(pem: String) -> List[U8] ! String {
-	let blocks = try DecodePemBlocks(pem)
-	for blk in blocks {
-		if blk.label == "PRIVATE KEY" {
-			let der = blk.der
-			let outer = try ReadDerTlv(der, 0, der.Len())
-			if outer.tag != 0x30 as U8 {
-				return .Err("tls: pkcs8: expected outer SEQUENCE")
-			}
-			let ver = try ReadDerTlv(der, outer.valueStart, outer.valueEnd)
-			let alg = try ReadDerTlv(der, ver.nextPos, outer.valueEnd)
-			let oidTlv = try ReadDerTlv(der, alg.valueStart, alg.valueEnd)
-			let oid = try DecodeDerOid(der, oidTlv.valueStart, oidTlv.valueEnd)
-			if oid != "1.3.101.112" {
-				return .Err("tls: pkcs8: expected Ed25519 OID 1.3.101.112, got " + oid)
-			}
-			let privOctet = try ReadDerTlv(der, alg.nextPos, outer.valueEnd)
-			if privOctet.tag != 0x04 as U8 {
-				return .Err("tls: pkcs8: expected privateKey OCTET STRING")
-			}
-			// RFC 8410 wraps the 32-byte seed inside an inner OCTET STRING (0x04 0x20 <32 bytes>)
-			let inner = try ReadDerTlv(der, privOctet.valueStart, privOctet.valueEnd)
-			if inner.tag != 0x04 as U8 || inner.valueEnd - inner.valueStart != 32 {
-				return .Err("tls: pkcs8: invalid Ed25519 private key length")
-			}
-			return .Ok(SliceBytes(der, inner.valueStart, inner.valueEnd))
-		}
+	match stdcrypto.PrivateKey.ParsePem(pem.Bytes()) {
+		.Ok(.Ed25519(seed)) => .Ok(Array32ToList(seed))
+		.Ok(_) => .Err("tls: pkcs8: expected Ed25519 PRIVATE KEY")
+		.Err(e) => .Err("tls: pkcs8: " + e.message)
 	}
-	.Err("tls: pkcs8: no PRIVATE KEY block found")
 }
 
 // ============================================================================
