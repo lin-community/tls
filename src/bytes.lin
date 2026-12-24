@@ -1,5 +1,5 @@
 //! Pure-Lin byte utilities, endian codecs, and `BigUint` arithmetic for RSA/ECDSA P-256.
-//! Constant-time comparison delegates to `std.crypto`; hex codecs delegate to `lin-community/crypto` 0.1.7.
+//! Constant-time comparison delegates to `std.crypto`; hex codecs delegate to `lin-community/crypto` 0.3.0.
 
 import core.bits
 import crypto
@@ -31,7 +31,10 @@ fun HexDigitValue(b: U8) -> I64 {
 
 /// Decodes an even-length hexadecimal string (upper or lower case) into raw bytes.
 pub fun HexToBytes(hex: String) -> List[U8] ! String {
-	crypto.HexToBytes(hex)
+	match crypto.HexToBytes(hex) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(e.message)
+	}
 }
 
 /// Compares two byte lists in constant time with respect to their contents.

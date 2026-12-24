@@ -1,4 +1,4 @@
-//! TLS 1.3 AEAD wrappers over hardware-accelerated `FastAesGcm` / `std.crypto`
+//! TLS 1.3 AEAD wrappers over hardware-accelerated `crypto.FastAesGcm` / `std.crypto`
 //! (AES-128/256-GCM with 12-byte nonces and RFC 8439 ChaCha20-Poly1305), with
 //! lazy `lin-community/crypto` fallback for AES-192, non-12-byte GCM nonces, and `AesSboxByte`.
 
@@ -6,11 +6,11 @@ import crypto
 import std.crypto as stdcrypto
 
 /// Reusable AES-128/192/256-GCM AEAD context.
-/// Uses hardware-accelerated `FastAesGcm` / `std.crypto.AesGcm` for AES-128/256 with 12-byte nonces,
+/// Uses hardware-accelerated `crypto.FastAesGcm` / `std.crypto.AesGcm` for AES-128/256 with 12-byte nonces,
 /// lazily falling back to `crypto.AesGcmCipher` only for AES-192 keys or non-12-byte nonces.
 pub struct AesGcmCipher {
 	stdInner: ?stdcrypto.AesGcm
-	fastInner: ?FastAesGcm
+	fastInner: ?crypto.FastAesGcm
 	fallback: ?crypto.AesGcmCipher
 	fallbackKey: List[U8]
 }
@@ -26,7 +26,7 @@ def AesGcmCipher {
 				.Ok(c) => c
 				.Err(e) => return .Err(e.message)
 			}
-			let fastC = FastAesGcm.New(key.AsSlice())
+			let fastC = crypto.FastAesGcm.New(key.AsSlice())
 			return .Ok(AesGcmCipher{
 				stdInner: .Some(stdC)
 				fastInner: fastC
@@ -35,7 +35,10 @@ def AesGcmCipher {
 			})
 		}
 		if klen == 24 {
-			let fb = try crypto.AesGcmCipher.New(key)
+			let fb = match crypto.AesGcmCipher.New(key) {
+				.Ok(c) => c
+				.Err(e) => return .Err(e.message)
+			}
 			let empty: List[U8] = []
 			return .Ok(AesGcmCipher{
 				stdInner: .None
@@ -68,10 +71,19 @@ def AesGcmCipher {
 			}
 		}
 		if let .Some(fb) = self.fallback {
-			return fb.Seal(nonce, plaintext, aad)
+			return match fb.Seal(nonce, plaintext, aad) {
+				.Ok(v) => .Ok(v)
+				.Err(e) => .Err(e.message)
+			}
 		}
-		let fb = try crypto.AesGcmCipher.New(self.fallbackKey)
-		fb.Seal(nonce, plaintext, aad)
+		let fb = match crypto.AesGcmCipher.New(self.fallbackKey) {
+			.Ok(c) => c
+			.Err(e) => return .Err(e.message)
+		}
+		match fb.Seal(nonce, plaintext, aad) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(e.message)
+		}
 	}
 
 	/// Encrypts `first || second` with 12-byte `nonce` and `aad`, writing `ciphertext || 16-byte tag`
@@ -115,10 +127,19 @@ def AesGcmCipher {
 		let aList = List[U8].WithCapacity(aad.Len())
 		aList.AppendSlice(aad)
 		let ct = match self.fallback {
-			.Some(fb) => try fb.Seal(nList, pt, aList)
+			.Some(fb) => match fb.Seal(nList, pt, aList) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e.message)
+			}
 			.None => {
-				let fb = try crypto.AesGcmCipher.New(self.fallbackKey)
-				try fb.Seal(nList, pt, aList)
+				let fb = match crypto.AesGcmCipher.New(self.fallbackKey) {
+					.Ok(c) => c
+					.Err(e) => return .Err(e.message)
+				}
+				match fb.Seal(nList, pt, aList) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e.message)
+				}
 			}
 		}
 		var i: I64 = 0
@@ -155,10 +176,19 @@ def AesGcmCipher {
 			}
 		}
 		if let .Some(fb) = self.fallback {
-			return fb.Open(nonce, ciphertextWithTag, aad)
+			return match fb.Open(nonce, ciphertextWithTag, aad) {
+				.Ok(v) => .Ok(v)
+				.Err(e) => .Err(e.message)
+			}
 		}
-		let fb = try crypto.AesGcmCipher.New(self.fallbackKey)
-		fb.Open(nonce, ciphertextWithTag, aad)
+		let fb = match crypto.AesGcmCipher.New(self.fallbackKey) {
+			.Ok(c) => c
+			.Err(e) => return .Err(e.message)
+		}
+		match fb.Open(nonce, ciphertextWithTag, aad) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(e.message)
+		}
 	}
 
 	/// Verifies the 16-byte tag and decrypts `ciphertextWithTag` directly into `out[0..ctLen-16]`.
@@ -199,10 +229,19 @@ def AesGcmCipher {
 		let aList = List[U8].WithCapacity(aad.Len())
 		aList.AppendSlice(aad)
 		let pt = match self.fallback {
-			.Some(fb) => try fb.Open(nList, ctList, aList)
+			.Some(fb) => match fb.Open(nList, ctList, aList) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e.message)
+			}
 			.None => {
-				let fb = try crypto.AesGcmCipher.New(self.fallbackKey)
-				try fb.Open(nList, ctList, aList)
+				let fb = match crypto.AesGcmCipher.New(self.fallbackKey) {
+					.Ok(c) => c
+					.Err(e) => return .Err(e.message)
+				}
+				match fb.Open(nList, ctList, aList) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e.message)
+				}
 			}
 		}
 		out.Clear()
@@ -219,7 +258,7 @@ pub fun AesSboxByte(x: U8) -> U8 {
 /// One-shot AES-GCM seal (`ciphertext || tag`).
 pub fun AesGcmSeal(key: List[U8], nonce: List[U8], plaintext: List[U8], aad: List[U8]) -> List[U8] ! String {
 	if (key.Len() == 16 || key.Len() == 32) && nonce.Len() == 12 {
-		if let .Some(fc) = FastAesGcm.New(key.AsSlice()) {
+		if let .Some(fc) = crypto.FastAesGcm.New(key.AsSlice()) {
 			let empty: List[U8] = []
 			let out = List[U8].WithCapacity(plaintext.Len() + 16)
 			// SAFETY: `WithCapacity` allocated `plaintext.Len() + 16` bytes and `SealPartsInto` overwrites every byte.
@@ -241,13 +280,16 @@ pub fun AesGcmSeal(key: List[U8], nonce: List[U8], plaintext: List[U8], aad: Lis
 			.Err(e) => .Err(e.message)
 		}
 	}
-	crypto.AesGcmSeal(key, nonce, plaintext, aad)
+	match crypto.AesGcmSeal(key, nonce, plaintext, aad) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(e.message)
+	}
 }
 
 /// One-shot AES-GCM open.
 pub fun AesGcmOpen(key: List[U8], nonce: List[U8], ciphertextWithTag: List[U8], aad: List[U8]) -> List[U8] ! String {
 	if (key.Len() == 16 || key.Len() == 32) && nonce.Len() == 12 {
-		if let .Some(fc) = FastAesGcm.New(key.AsSlice()) {
+		if let .Some(fc) = crypto.FastAesGcm.New(key.AsSlice()) {
 			if ciphertextWithTag.Len() < 16 {
 				return .Err("crypto: AES-GCM ciphertext shorter than 16-byte tag")
 			}
@@ -274,7 +316,10 @@ pub fun AesGcmOpen(key: List[U8], nonce: List[U8], ciphertextWithTag: List[U8], 
 			.Err(e) => .Err(e.message)
 		}
 	}
-	crypto.AesGcmOpen(key, nonce, ciphertextWithTag, aad)
+	match crypto.AesGcmOpen(key, nonce, ciphertextWithTag, aad) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(e.message)
+	}
 }
 
 /// Encrypts and authenticates `plaintext` under RFC 8439 ChaCha20-Poly1305 (`ciphertext || tag`).

@@ -75,6 +75,14 @@ def TlsClient {
 		.Err("tls: connect failed for " + host + ":" + port.ToString() + ": " + lastErr)
 	}
 
+	/// Structured-error variant of `Connect` returning `! TlsError`.
+	pub fun ConnectTyped(host: String, port: I64, config: TlsClientConfig) -> TlsStream ! TlsError {
+		match TlsClient.Connect(host, port, config) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(ClassifyTlsError(e))
+		}
+	}
+
 	/// Performs a TLS 1.3 client handshake over an already-connected `TcpStream`.
 
 	pub fun Handshake(tcp: net.TcpStream, serverName: String, config: TlsClientConfig) -> TlsStream ! String {
@@ -278,6 +286,14 @@ def TlsClient {
 			readTimeoutNsBox: [TimeoutMsToNanos(config.readTimeoutMs)]
 			writeTimeoutNsBox: [TimeoutMsToNanos(config.writeTimeoutMs)]
 		})
+	}
+
+	/// Structured-error variant of `Handshake` returning `! TlsError`.
+	pub fun HandshakeTyped(tcp: net.TcpStream, serverName: String, config: TlsClientConfig) -> TlsStream ! TlsError {
+		match TlsClient.Handshake(tcp, serverName, config) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(ClassifyTlsError(e))
+		}
 	}
 }
 
@@ -522,5 +538,13 @@ def TlsServer {
 			readTimeoutNsBox: [TimeoutMsToNanos(config.readTimeoutMs)]
 			writeTimeoutNsBox: [TimeoutMsToNanos(config.writeTimeoutMs)]
 		})
+	}
+
+	/// Structured-error variant of `Accept` returning `! TlsError`.
+	pub fun AcceptTyped(tcp: net.TcpStream, config: TlsServerConfig) -> TlsStream ! TlsError {
+		match TlsServer.Accept(tcp, config) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(ClassifyTlsError(e))
+		}
 	}
 }

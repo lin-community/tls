@@ -1,4 +1,4 @@
-//! Structured error types and `*Checked` helpers for `tls` (additive, non-breaking).
+//! Structured error types and additive `*Typed` helpers for `tls` (non-breaking).
 
 pub enum TlsErrorKind {
 	InvalidConfig
@@ -11,7 +11,44 @@ pub enum TlsErrorKind {
 	Closed
 }
 
-def TlsErrorKind: ToString {
+def TlsErrorKind: Eq, ToString {
+	pub fun Eq(self, other: TlsErrorKind) -> Bool {
+		match self {
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.HandshakeFailed => match other {
+				.HandshakeFailed => true
+				_ => false
+			}
+			.CertificateInvalid => match other {
+				.CertificateInvalid => true
+				_ => false
+			}
+			.AlertReceived => match other {
+				.AlertReceived => true
+				_ => false
+			}
+			.RecordError => match other {
+				.RecordError => true
+				_ => false
+			}
+			.Timeout => match other {
+				.Timeout => true
+				_ => false
+			}
+			.Io => match other {
+				.Io => true
+				_ => false
+			}
+			.Closed => match other {
+				.Closed => true
+				_ => false
+			}
+		}
+	}
+
 	pub fun ToString(self) -> String {
 		match self {
 			.InvalidConfig => "invalid_config"
@@ -37,7 +74,11 @@ def TlsError {
 	}
 }
 
-def TlsError: ToString {
+def TlsError: Eq, ToString {
+	pub fun Eq(self, other: TlsError) -> Bool {
+		self.kind == other.kind && self.message == other.message
+	}
+
 	pub fun ToString(self) -> String {
 		self.kind.ToString() + ": " + self.message
 	}
@@ -45,7 +86,10 @@ def TlsError: ToString {
 
 /// Classifies a legacy `tls` string error into a structured `TlsError`.
 pub fun ClassifyTlsError(msg: String) -> TlsError {
-	if msg.Contains("cert") || msg.Contains("unknown_ca") || msg.Contains("expired") || msg.Contains("hostname") {
+	if msg.Contains("invalid port") || msg.Contains("missing certificate") || msg.Contains("invalid config") {
+		return TlsError.New(.InvalidConfig, msg)
+	}
+	if msg.Contains("cert") || msg.Contains("unknown_ca") || msg.Contains("expired") || msg.Contains("hostname") || msg.Contains("x509:") || msg.Contains("pem:") {
 		return TlsError.New(.CertificateInvalid, msg)
 	}
 	if msg.Contains("alert") { return TlsError.New(.AlertReceived, msg) }

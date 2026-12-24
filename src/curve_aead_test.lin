@@ -324,3 +324,37 @@ fun TestRecordCipherReuseBuffersAndParts(t: ^testing.Test) {
 		t.Assert(dec.SequenceNumber() == 4u64, "dec seq mismatch")
 	}
 }
+
+@Test
+fun TestTlsErrorEqAndTypedWrappers(t: ^testing.Test) {
+	let e1 = TlsError.New(.InvalidConfig, "bad port")
+	let e2 = TlsError.New(.InvalidConfig, "bad port")
+	let e3 = TlsError.New(.CertificateInvalid, "bad port")
+	t.Assert(e1 == e2, "TlsError Eq mismatch")
+	t.Assert(e1 != e3, "TlsError Neq mismatch")
+	t.Assert(e1.kind == TlsErrorKind.InvalidConfig, "TlsErrorKind Eq mismatch")
+	t.Assert(e1.ToString() == "invalid_config: bad port", "TlsError ToString mismatch")
+	t.Assert(ClassifyTlsError("tls: invalid port: 0").kind == .InvalidConfig, "classify invalid port")
+	t.Assert(ClassifyTlsError("tls: x509: no CERTIFICATE blocks").kind == .CertificateInvalid, "classify x509")
+	t.Assert(ClassifyTlsError("tls: handshake failed").kind == .HandshakeFailed, "classify handshake")
+	t.Assert(ClassifyTlsError("tls: peer alert: bad_certificate").kind == .CertificateInvalid, "classify cert alert")
+	t.Assert(ClassifyTlsError("tls: peer alert: unexpected_message").kind == .AlertReceived, "classify alert")
+	t.Assert(ClassifyTlsError("tls: stream is closed").kind == .Closed, "classify closed")
+
+	let srvCfg = match TlsServerConfig.SelfSignedEd25519Typed("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519Typed failed: " + e.ToString())
+			return
+		}
+	}
+	let pem = EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	match ParseX509PemBundleTyped(pem) {
+		.Ok(certs) => t.Equal(certs.Len(), 1)
+		.Err(e) => t.Fail("ParseX509PemBundleTyped failed: " + e.ToString())
+	}
+	match ParseX509PemBundleTyped("not a pem") {
+		.Ok(_) => t.Fail("ParseX509PemBundleTyped must reject invalid PEM")
+		.Err(e) => t.Assert(e.kind == .CertificateInvalid, "expected CertificateInvalid kind")
+	}
+}

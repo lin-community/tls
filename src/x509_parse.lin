@@ -291,6 +291,22 @@ pub fun ParseX509PemBundle(pem: String) -> List[X509Cert] ! String {
 	.Ok(certs)
 }
 
+/// Structured-error variant of `ParseX509Der` returning `! TlsError`.
+pub fun ParseX509DerTyped(der: List[U8]) -> X509Cert ! TlsError {
+	match ParseX509Der(der) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(ClassifyTlsError(e))
+	}
+}
+
+/// Structured-error variant of `ParseX509PemBundle` returning `! TlsError`.
+pub fun ParseX509PemBundleTyped(pem: String) -> List[X509Cert] ! TlsError {
+	match ParseX509PemBundle(pem) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(ClassifyTlsError(e))
+	}
+}
+
 /// Parses a PKCS#8 PEM private key (`-----BEGIN PRIVATE KEY-----`) for Ed25519, returning the 32-byte seed.
 pub fun ParseEd25519PrivateKeyPem(pem: String) -> List[U8] ! String {
 	match stdcrypto.PrivateKey.ParsePem(pem.Bytes()) {
@@ -492,4 +508,12 @@ fun CheckIssuerUsage(issuer: X509Cert, opts: X509VerifyOptions) -> Unit ! String
 /// using default options (serverAuth EKU and KeyUsage checks enabled).
 pub fun VerifyCertificateChain(chain: List[X509Cert], roots: List[X509Cert], hostname: String, nowUnix: I64) -> Unit ! String {
 	VerifyCertificateChainWithOptions(chain, roots, hostname, nowUnix, X509VerifyOptions.Default())
+}
+
+/// Structured-error variant of `VerifyCertificateChain` returning `! TlsError`.
+pub fun VerifyCertificateChainTyped(chain: List[X509Cert], roots: List[X509Cert], hostname: String, nowUnix: I64) -> Unit ! TlsError {
+	match VerifyCertificateChain(chain, roots, hostname, nowUnix) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(ClassifyTlsError(e))
+	}
 }

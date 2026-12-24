@@ -22,11 +22,13 @@ pub const EXT_SUPPORTED_VERSIONS: I64 = 0x002b
 pub const EXT_COOKIE: I64 = 0x002c
 pub const EXT_KEY_SHARE: I64 = 0x0033
 
-const HRR_RANDOM: Array[U8, 32] = [0xcfu8, 0x21u8, 0xadu8, 0x74u8, 0xe5u8, 0x9au8, 0x61u8, 0x11u8, 0xbeu8, 0x1du8, 0x8cu8, 0x02u8, 0x1eu8, 0x65u8, 0xb8u8, 0x91u8, 0xc2u8, 0xa2u8, 0x11u8, 0x16u8, 0x7au8, 0xbbu8, 0x8cu8, 0x5eu8, 0x07u8, 0x9eu8, 0x09u8, 0xe2u8, 0xc8u8, 0xa8u8, 0x33u8, 0x9cu8]
+const HRR_RANDOM: Slice[U8] = [0xcfu8, 0x21u8, 0xadu8, 0x74u8, 0xe5u8, 0x9au8, 0x61u8, 0x11u8, 0xbeu8, 0x1du8, 0x8cu8, 0x02u8, 0x1eu8, 0x65u8, 0xb8u8, 0x91u8, 0xc2u8, 0xa2u8, 0x11u8, 0x16u8, 0x7au8, 0xbbu8, 0x8cu8, 0x5eu8, 0x07u8, 0x9eu8, 0x09u8, 0xe2u8, 0xc8u8, 0xa8u8, 0x33u8, 0x9cu8]
 
 /// Returns the 32-byte RFC 8446 §4.1.3 HelloRetryRequest sentinel random.
 pub fun HelloRetryRequestRandom() -> List[U8] {
-	Array32ToList(HRR_RANDOM)
+	let out = List[U8].WithCapacity(HRR_RANDOM.Len())
+	out.AppendSlice(HRR_RANDOM)
+	out
 }
 
 /// Configuration for a TLS 1.3 client connection.
@@ -68,6 +70,14 @@ def TlsClientConfig {
 		}
 		.Ok(.())
 	}
+
+	/// Structured-error variant of `AddRootCaPem` returning `! TlsError`.
+	pub fun AddRootCaPemTyped(var self, pem: String) -> Unit ! TlsError {
+		match self.AddRootCaPem(pem) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(ClassifyTlsError(e))
+		}
+	}
 }
 
 /// Configuration for a TLS 1.3 server.
@@ -103,6 +113,14 @@ def TlsServerConfig {
 		})
 	}
 
+	/// Structured-error variant of `FromEd25519Pem` returning `! TlsError`.
+	pub fun FromEd25519PemTyped(certPem: String, keyPem: String) -> TlsServerConfig ! TlsError {
+		match TlsServerConfig.FromEd25519Pem(certPem, keyPem) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(ClassifyTlsError(e))
+		}
+	}
+
 	/// Generates an ephemeral Ed25519 key pair and self-signed X.509 v3 certificate for local testing/dev.
 
 	pub fun SelfSignedEd25519(cn: String, sanDns: List[String], sanIps: List[String]) -> TlsServerConfig ! String {
@@ -120,6 +138,14 @@ def TlsServerConfig {
 			readTimeoutMs: 30000
 			writeTimeoutMs: 30000
 		})
+	}
+
+	/// Structured-error variant of `SelfSignedEd25519` returning `! TlsError`.
+	pub fun SelfSignedEd25519Typed(cn: String, sanDns: List[String], sanIps: List[String]) -> TlsServerConfig ! TlsError {
+		match TlsServerConfig.SelfSignedEd25519(cn, sanDns, sanIps) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(ClassifyTlsError(e))
+		}
 	}
 }
 

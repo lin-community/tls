@@ -1,4 +1,4 @@
-//! NIST FIPS 203 ML-KEM public API wrappers delegating to `lin-community/pqc` 0.1.1,
+//! NIST FIPS 203 ML-KEM public API wrappers delegating to `lin-community/pqc` 0.2.0,
 //! plus TLS-specific `X25519MLKEM768` hybrid glue (IETF draft-ietf-tls-ecdhe-mlkem).
 
 import pqc
@@ -86,36 +86,54 @@ fun FromPqcEncapsResult(r: pqc.MlKemEncapsResult) -> MlKemEncapsResult {
 
 /// FIPS 203 Algorithm 16: ML-KEM.KeyGen_internal with explicit 32-byte seeds `d` and `z`.
 pub fun MlKemKeyGenInternal(params: MlKemParams, d: List[U8], z: List[U8]) -> MlKemKeyPair ! String {
-	let kp = try pqc.MlKemKeyGenInternal(ToPqcParams(params), d, z)
+	let kp = match pqc.MlKemKeyGenInternal(ToPqcParams(params), d, z) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e.message)
+	}
 	.Ok(FromPqcKeyPair(kp))
 }
 
 /// FIPS 203 Algorithm 17: ML-KEM.Encaps_internal with explicit 32-byte randomness `m`.
 pub fun MlKemEncapsInternal(params: MlKemParams, ek: List[U8], m: List[U8]) -> MlKemEncapsResult ! String {
-	let r = try pqc.MlKemEncapsInternal(ToPqcParams(params), ek, m)
+	let r = match pqc.MlKemEncapsInternal(ToPqcParams(params), ek, m) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e.message)
+	}
 	.Ok(FromPqcEncapsResult(r))
 }
 
 /// FIPS 203 Algorithm 18: ML-KEM.Decaps_internal (with Section 7.3 validation and implicit rejection).
 pub fun MlKemDecapsInternal(params: MlKemParams, dk: List[U8], ct: List[U8]) -> List[U8] ! String {
-	pqc.MlKemDecapsInternal(ToPqcParams(params), dk, ct)
+	match pqc.MlKemDecapsInternal(ToPqcParams(params), dk, ct) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(e.message)
+	}
 }
 
 /// FIPS 203 Algorithm 19: Randomized ML-KEM.KeyGen using the OS CSPRNG (`std.rand`).
 pub fun MlKemKeyGen(params: MlKemParams) -> MlKemKeyPair ! String {
-	let kp = try pqc.MlKemKeyGen(ToPqcParams(params))
+	let kp = match pqc.MlKemKeyGen(ToPqcParams(params)) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e.message)
+	}
 	.Ok(FromPqcKeyPair(kp))
 }
 
 /// FIPS 203 Algorithm 20: Randomized ML-KEM.Encaps using the OS CSPRNG (`std.rand`).
 pub fun MlKemEncaps(params: MlKemParams, ek: List[U8]) -> MlKemEncapsResult ! String {
-	let r = try pqc.MlKemEncaps(ToPqcParams(params), ek)
+	let r = match pqc.MlKemEncaps(ToPqcParams(params), ek) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e.message)
+	}
 	.Ok(FromPqcEncapsResult(r))
 }
 
 /// FIPS 203 Algorithm 21: ML-KEM.Decaps (with full Section 7.3 validation and implicit rejection).
 pub fun MlKemDecaps(params: MlKemParams, dk: List[U8], ct: List[U8]) -> List[U8] ! String {
-	pqc.MlKemDecaps(ToPqcParams(params), dk, ct)
+	match pqc.MlKemDecaps(ToPqcParams(params), dk, ct) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(e.message)
+	}
 }
 
 // ============================================================================
@@ -140,7 +158,10 @@ pub struct X25519MlKem768ServerResult {
 
 /// Generates a fresh client `X25519MLKEM768` ephemeral key pair.
 pub fun X25519MlKem768GenerateKeyPair() -> X25519MlKem768KeyPair ! String {
-	let mlkemKp = try pqc.MlKemKeyGen(pqc.MlKemParams.MlKem768())
+	let mlkemKp = match pqc.MlKemKeyGen(pqc.MlKemParams.MlKem768()) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e.message)
+	}
 	let xKp = try X25519GenerateKey()
 	let clientShare = ConcatBytes(mlkemKp.ek, xKp.publicKey)
 	.Ok(X25519MlKem768KeyPair{
@@ -157,7 +178,10 @@ pub fun X25519MlKem768ServerEncaps(clientShare: List[U8]) -> X25519MlKem768Serve
 	}
 	let ek = SliceBytes(clientShare, 0, 1184)
 	let clientXPub = SliceBytes(clientShare, 1184, 1216)
-	let enc = try pqc.MlKemEncaps(pqc.MlKemParams.MlKem768(), ek)
+	let enc = match pqc.MlKemEncaps(pqc.MlKemParams.MlKem768(), ek) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e.message)
+	}
 	let srvXKp = try X25519GenerateKey()
 	let xSs = try X25519SharedSecret(srvXKp.privateKey, clientXPub)
 	let serverShare = ConcatBytes(enc.ciphertext, srvXKp.publicKey)
@@ -172,7 +196,10 @@ pub fun X25519MlKem768ClientDecaps(kp: X25519MlKem768KeyPair, serverShare: List[
 	}
 	let ct = SliceBytes(serverShare, 0, 1088)
 	let srvXPub = SliceBytes(serverShare, 1088, 1120)
-	let mlkemSs = try pqc.MlKemDecaps(pqc.MlKemParams.MlKem768(), kp.mlkemDk, ct)
+	let mlkemSs = match pqc.MlKemDecaps(pqc.MlKemParams.MlKem768(), kp.mlkemDk, ct) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e.message)
+	}
 	let xSs = try X25519SharedSecret(kp.x25519Priv, srvXPub)
 	.Ok(ConcatBytes(mlkemSs, xSs))
 }

@@ -26,8 +26,7 @@ pub fun ParseServerHello(body: List[U8]) -> ParsedServerHello ! String {
 	}
 	pos += 1
 
-	let hrrRandom = HRR_RANDOM
-	let isHrr = random.AsSlice() == hrrRandom.AsSlice()
+	let isHrr = random.AsSlice() == HRR_RANDOM
 	var selectedVersion: I64 = 0
 	var selectedGroup: I64 = 0
 	var serverKeyExchange: List[U8] = []
