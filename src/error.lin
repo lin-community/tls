@@ -1,0 +1,63 @@
+//! Structured error types and `*Checked` helpers for `tls` (additive, non-breaking).
+
+pub enum TlsErrorKind {
+	InvalidConfig
+	HandshakeFailed
+	CertificateInvalid
+	AlertReceived
+	RecordError
+	Timeout
+	Io
+	Closed
+}
+
+def TlsErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "invalid_config"
+			.HandshakeFailed => "handshake_failed"
+			.CertificateInvalid => "certificate_invalid"
+			.AlertReceived => "alert_received"
+			.RecordError => "record_error"
+			.Timeout => "timeout"
+			.Io => "io"
+			.Closed => "closed"
+		}
+	}
+}
+
+pub struct TlsError {
+	pub kind: TlsErrorKind
+	pub message: String
+}
+
+def TlsError {
+	pub fun New(kind: TlsErrorKind, message: String) -> TlsError {
+		TlsError{ kind: kind; message: message }
+	}
+}
+
+def TlsError: ToString {
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+/// Classifies a legacy `tls` string error into a structured `TlsError`.
+pub fun ClassifyTlsError(msg: String) -> TlsError {
+	if msg.Contains("cert") || msg.Contains("unknown_ca") || msg.Contains("expired") || msg.Contains("hostname") {
+		return TlsError.New(.CertificateInvalid, msg)
+	}
+	if msg.Contains("alert") { return TlsError.New(.AlertReceived, msg) }
+	if msg.Contains("timeout") || msg.Contains("timed out") {
+		return TlsError.New(.Timeout, msg)
+	}
+	if msg.Contains("handshake") { return TlsError.New(.HandshakeFailed, msg) }
+	if msg.Contains("record") || msg.Contains("mac") || msg.Contains("decrypt") {
+		return TlsError.New(.RecordError, msg)
+	}
+	if msg.Contains("closed") || msg.Contains("EOF") {
+		return TlsError.New(.Closed, msg)
+	}
+	TlsError.New(.Io, msg)
+}

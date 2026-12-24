@@ -1,0 +1,7 @@
+import tls
+
+pub fun Main() -> I64 {
+	let err = tls.ClassifyTlsError("certificate expired")
+	Println("tls err=" + err.ToString())
+	0
+}

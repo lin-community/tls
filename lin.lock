@@ -22,7 +22,7 @@ registry = "https://linlang-dev.github.io/packages"
 [[package]]
 name = "pqc"
 git = "https://github.com/lin-community/pqc.git"
-requested = "version:^0.1.1"
+requested = "version:>=0.1.1"
 rev = "7f17a8d45a7bdca170dec7bc662e6740e4fa8c2a"
 pkg = "lin-community/pqc"
 version = "0.1.4"

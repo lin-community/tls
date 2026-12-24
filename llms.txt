@@ -1,0 +1,318 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+TLS 1.3 AEAD wrappers over hardware-accelerated `std.crypto` (AES-128/256-GCM
+- `pub struct AesGcmCipher { /* private fields */ }` — Reusable AES-128/192/256-GCM AEAD context.
+- `pub fun AesGcmCipher.New(key: List[U8]) -> Result[AesGcmCipher,String]` — Initializes an AES-128/192/256-GCM cipher instance.
+- `pub fun AesGcmCipher.Seal(self, nonce: List[U8], plaintext: List[U8], aad: List[U8]) -> Result[List[U8],String]` — Encrypts and authenticates `plaintext`, returning `ciphertext || tag` (16-byte tag).
+- `pub fun AesGcmCipher.Open(self, nonce: List[U8], ciphertextWithTag: List[U8], aad: List[U8]) -> Result[List[U8],String]` — Verifies the 16-byte authentication tag in constant time and decrypts `ciphertextWithTag`.
+- `pub fun AesSboxByte(x: U8) -> U8` — Computes an entry of the FIPS 197 AES S-box algebraically over GF(2^8) (`0x11B` + affine `0x63`).
+- `pub fun AesGcmSeal(key: List[U8], nonce: List[U8], plaintext: List[U8], aad: List[U8]) -> Result[List[U8],String]` — One-shot AES-GCM seal (`ciphertext || tag`).
+- `pub fun AesGcmOpen(key: List[U8], nonce: List[U8], ciphertextWithTag: List[U8], aad: List[U8]) -> Result[List[U8],String]` — One-shot AES-GCM open.
+- `pub fun ChaCha20Poly1305Seal(key: List[U8], nonce: List[U8], plaintext: List[U8], aad: List[U8]) -> Result[List[U8],String]` — Encrypts and authenticates `plaintext` under RFC 8439 ChaCha20-Poly1305 (`ciphertext || tag`).
+- `pub fun ChaCha20Poly1305Open(key: List[U8], nonce: List[U8], ciphertextWithTag: List[U8], aad: List[U8]) -> Result[List[U8],String]` — Verifies the 16-byte Poly1305 tag in constant time and decrypts RFC 8439 ChaCha20-Poly1305 `ciphertextWithTag`.
+- `pub fun StringToBytes(s: String) -> List[U8]` — Converts the raw bytes of `s` into a `List[U8]`.
+- `pub fun BytesToString(bytes: List[U8]) -> String` — Converts raw `bytes` into a `String`.
+- `pub fun BytesToHex(bytes: List[U8]) -> String` — Encodes `bytes` as a lowercase hexadecimal string.
+- `pub fun HexToBytes(hex: String) -> Result[List[U8],String]` — Decodes an even-length hexadecimal string (upper or lower case) into raw bytes.
+- `pub fun ConstantTimeEqual(a: List[U8], b: List[U8]) -> Bool` — Compares two byte lists in constant time with respect to their contents.
+- `pub struct BigUint { /* private fields */ }` — Arbitrary-precision unsigned integer represented in little-endian base `2^32` limbs.
+- `pub fun BigUint.Zero() -> BigUint` — Returns `0`.
+- `pub fun BigUint.One() -> BigUint` — Returns `1`.
+- `pub fun BigUint.FromU64(v: U64) -> BigUint` — Constructs a `BigUint` from a `U64`.
+- `pub fun BigUint.FromBeBytes(bytes: List[U8]) -> BigUint` — Decodes an unsigned big-endian byte sequence (`OS2IP`) into a `BigUint`.
+- `pub fun BigUint.ToBeBytes(self, width: I64) -> List[U8]` — Encodes this `BigUint` as a big-endian byte sequence zero-padded to exact `width` bytes (`I2OSP`).
+- `pub fun BigUint.IsZero(self) -> Bool` — Returns `true` if this integer equals zero.
+- `pub fun BigUint.Clone(self) -> BigUint` — Returns a deep copy of this `BigUint`.
+- `pub fun BigUint.BitLen(self) -> I64` — Returns the number of significant bits (`0` for zero).
+- `pub fun BigUint.GetBit(self, bit: I64) -> Bool` — Returns `true` if bit `bit` (0-indexed LSB) is set.
+- `pub fun BigUintCmp(a: BigUint, b: BigUint) -> I64` — Compares two `BigUint` values, returning `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+- `pub fun BigUintAdd(a: BigUint, b: BigUint) -> BigUint` — Computes `a + b`.
+- `pub fun BigUintSub(a: BigUint, b: BigUint) -> BigUint` — Computes `a - b` (assuming `a >= b`; returns `0` if `a <= b`).
+- `pub fun BigUintMul(a: BigUint, b: BigUint) -> BigUint` — Computes `a * b`.
+- `pub fun BigUintMod(a: BigUint, m: BigUint) -> BigUint` — Computes `a mod m`. Returns `0` if `m == 0`.
+- `pub fun BigUintModPow(base: BigUint, exp: BigUint, modulus: BigUint) -> BigUint` — Computes `(base ^ exp) mod modulus`.
+- `pub fun BigUintModAdd(a: BigUint, b: BigUint, m: BigUint) -> BigUint` — Computes `(a + b) mod m` assuming `a < m` and `b < m`.
+- `pub fun BigUintModSub(a: BigUint, b: BigUint, m: BigUint) -> BigUint` — Computes `(a - b) mod m` assuming `a < m` and `b < m`.
+- `pub fun BigUintModMul(a: BigUint, b: BigUint, m: BigUint) -> BigUint` — Computes `(a * b) mod m`.
+- `pub fun BigUintModInvPrime(a: BigUint, p: BigUint) -> BigUint` — Computes `a^-1 mod p` for prime `p > 2` via Fermat's Little Theorem (`a^(p-2) mod p`).
+- `pub struct X25519KeyPair { pub privateKey: List[U8] pub publicKey: List[U8] }` — An X25519 key pair consisting of a 32-byte private key and 32-byte public key.
+- `pub fun X25519KeyPair.SharedSecret(self, peerPublic: List[U8]) -> Result[List[U8],String]` — Computes the ECDH shared secret with `peerPublic`, rejecting all-zero low-order outputs.
+- `pub fun X25519IsAllZero(bytes: List[U8]) -> Bool` — Constant-time check returning `true` iff every byte in `bytes` is zero.
+- `pub fun X25519(scalar: List[U8], uCoord: List[U8]) -> Result[List[U8],String]` — Computes the RFC 7748 X25519 scalar multiplication `X25519(scalar, uCoord)` using a constant-time Montgomery ladder.
+- `pub fun X25519Base(scalar: List[U8]) -> Result[List[U8],String]` — Computes the X25519 public key corresponding to a 32-byte private `scalar` (`X25519(scalar, 9)`).
+- `pub fun X25519SharedSecret(scalar: List[U8], peerPublic: List[U8]) -> Result[List[U8],String]` — Computes an X25519 ECDH shared secret and rejects low-order peer points that produce an all-zero output (RFC 7748 §6.1).
+- `pub fun X25519GenerateKey() -> Result[X25519KeyPair,String]` — Generates a fresh X25519 key pair using the OS CSPRNG (`std.rand.RandomBytes`).
+- `pub struct Ed25519KeyPair { pub seed: List[U8] pub publicKey: List[U8] pub privateKey: List[U8] }` — An RFC 8032 Ed25519 key pair containing the 32-byte `seed`, 32-byte `publicKey`, and 64-byte `privateKey` (`seed || publicKey`).
+- `pub fun Ed25519KeyPair.Sign(self, message: List[U8]) -> Result[List[U8],String]` — Signs `message` deterministically under RFC 8032 Ed25519, returning a 64-byte signature.
+- `pub fun Ed25519KeyPairFromSeed(seed: List[U8]) -> Result[Ed25519KeyPair,String]` — Derives an RFC 8032 Ed25519 key pair deterministically from a 32-byte `seed`.
+- `pub fun Ed25519GenerateKey() -> Result[Ed25519KeyPair,String]` — Generates a fresh Ed25519 key pair using the OS CSPRNG (`std.rand.RandomBytes`).
+- `pub fun Ed25519Sign(seedOrPrivateKey: List[U8], message: List[U8]) -> Result[List[U8],String]` — Signs `message` using RFC 8032 Ed25519.
+- `pub fun Ed25519Verify(publicKey: List[U8], message: List[U8], signature: List[U8]) -> Bool` — Verifies an RFC 8032 Ed25519 `signature` (64 bytes) for `message` under `publicKey` (32 bytes),
+- `pub enum TlsErrorKind { InvalidConfig HandshakeFailed CertificateInvalid AlertReceived RecordError Timeout Io Closed }`
+- `pub fun TlsErrorKind.ToString(self) -> String`
+- `pub struct TlsError { pub kind: TlsErrorKind pub message: String }`
+- `pub fun TlsError.New(kind: TlsErrorKind, message: String) -> TlsError`
+- `pub fun TlsError.ToString(self) -> String`
+- `pub fun ClassifyTlsError(msg: String) -> TlsError` — Classifies a legacy `tls` string error into a structured `TlsError`.
+- `pub const HS_CLIENT_HELLO: U8` — TLS 1.3 handshake message type codes (RFC 8446 §4).
+- `pub const HS_SERVER_HELLO: U8` — TLS 1.3 handshake message type codes (RFC 8446 §4).
+- `pub const HS_NEW_SESSION_TICKET: U8` — TLS 1.3 handshake message type codes (RFC 8446 §4).
+- `pub const HS_ENCRYPTED_EXTENSIONS: U8` — TLS 1.3 handshake message type codes (RFC 8446 §4).
+- `pub const HS_CERTIFICATE: U8`
+- `pub const HS_CERTIFICATE_VERIFY: U8`
+- `pub const HS_FINISHED: U8`
+- `pub const HS_KEY_UPDATE: U8`
+- `pub const EXT_SERVER_NAME: I64` — TLS 1.3 extension type codes (RFC 8446 §4.2).
+- `pub const EXT_SUPPORTED_GROUPS: I64` — TLS 1.3 extension type codes (RFC 8446 §4.2).
+- `pub const EXT_SIGNATURE_ALGORITHMS: I64` — TLS 1.3 extension type codes (RFC 8446 §4.2).
+- `pub const EXT_ALPN: I64` — TLS 1.3 extension type codes (RFC 8446 §4.2).
+- `pub const EXT_SUPPORTED_VERSIONS: I64`
+- `pub const EXT_COOKIE: I64`
+- `pub const EXT_KEY_SHARE: I64`
+- `pub fun HelloRetryRequestRandom() -> List[U8]` — Returns the 32-byte RFC 8446 §4.1.3 HelloRetryRequest sentinel random.
+- `pub struct TlsClientConfig { pub serverName: String pub alpnProtocols: List[String] pub rootCas: List[X509Cert] pub insecureSkipVerify: Bool pub enablePostQuantum: Bool pub cipherSuites: List[CipherSuite] pub readTimeoutMs: I64 pub writeTimeoutMs: I64 }` — Configuration for a TLS 1.3 client connection.
+- `pub fun TlsClientConfig.Default() -> TlsClientConfig` — Creates a secure default TLS 1.3 client configuration (verification enabled, PQ hybrid enabled).
+- `pub fun TlsClientConfig.AddRootCaPem(var self, pem: String) -> Result[Unit,String]` — Appends PEM-encoded root CA certificates to `self.rootCas`.
+- `pub struct TlsServerConfig { pub certChainDer: List[List[U8]] pub ed25519Seed: List[U8] pub alpnProtocols: List[String] pub cipherSuites: List[CipherSuite] pub enablePostQuantum: Bool pub readTimeoutMs: I64 pub writeTimeoutMs: I64 }` — Configuration for a TLS 1.3 server.
+- `pub fun TlsServerConfig.FromEd25519Pem(certPem: String, keyPem: String) -> Result[TlsServerConfig,String]` — Builds a `TlsServerConfig` from PEM-encoded certificate chain and PKCS#8 Ed25519 private key.
+- `pub fun TlsServerConfig.SelfSignedEd25519(cn: String, sanDns: List[String], sanIps: List[String]) -> Result[TlsServerConfig,String]` — Generates an ephemeral Ed25519 key pair and self-signed X.509 v3 certificate for local testing/dev.
+- `pub struct HandshakeMessage { pub msgType: U8 pub body: List[U8] pub raw: List[U8] }` — A framed TLS 1.3 handshake message (`msgType` + `body` + `raw` including the 4-byte header).
+- `pub fun EncodeHandshakeMessage(msgType: U8, body: List[U8]) -> List[U8]` — Wraps a handshake message body with its 4-byte RFC 8446 header (`type (1B) || length (3B)`).
+- `pub struct TlsExtension { pub extType: I64 pub data: List[U8] }` — Extension entry in a TLS 1.3 handshake message.
+- `pub struct KeyShareEntry { pub group: I64 pub keyExchange: List[U8] }` — A single key_share entry (`group`, `keyExchange` wire bytes).
+- `pub struct ClientKeyShares { pub x25519Priv: List[U8] pub x25519Pub: List[U8] pub pqKeyPair: Option[X25519MlKem768KeyPair] pub entries: List[KeyShareEntry] }` — Client ephemeral key shares generated for a handshake attempt.
+- `pub fun GenerateClientKeyShares(enablePostQuantum: Bool) -> Result[ClientKeyShares,String]` — Generates ephemeral key shares for the client (`X25519MLKEM768` + `X25519`, or `X25519` only).
+- `pub fun BuildClientHello(clientRandom: List[U8], sessionId: List[U8], cipherSuites: List[CipherSuite], sniHost: String, alpnProtocols: List[String], supportedGroups: List[NamedGroup], keyShares: List[KeyShareEntry], cookie: List[U8]) -> List[U8]` — Encodes an RFC 8446 §4.1.2 `ClientHello` handshake message (including its 4-byte handshake header).
+- `pub struct ParsedClientHello { pub random: List[U8] pub sessionId: List[U8] pub cipherSuites: List[I64] pub sniHost: String pub alpnProtocols: List[String] pub supportsTls13: Bool pub supportedGroups: List[I64] pub signatureAlgorithms: List[I64] pub keyShares: List[KeyShareEntry] }` — Parsed `ClientHello` message (used by `TlsServer`).
+- `pub fun ParseClientHello(body: List[U8]) -> Result[ParsedClientHello,String]` — Parses a `ClientHello` handshake body (excluding the 4-byte handshake header).
+- `pub struct ParsedServerHello { pub random: List[U8] pub sessionIdEcho: List[U8] pub cipherSuite: CipherSuite pub isHelloRetryRequest: Bool pub selectedVersion: I64 pub selectedGroup: I64 pub serverKeyExchange: List[U8] pub cookie: List[U8] }` — Parsed `ServerHello` (or `HelloRetryRequest` when `isHelloRetryRequest == true`).
+- `pub fun ParseServerHello(body: List[U8]) -> Result[ParsedServerHello,String]` — Parses a `ServerHello` (or `HelloRetryRequest`) handshake body.
+- `pub fun BuildServerHello(serverRandom: List[U8], sessionIdEcho: List[U8], suite: CipherSuite, group: NamedGroup, serverKeyExchange: List[U8]) -> List[U8]` — Builds a TLS 1.3 `ServerHello` handshake message (including 4-byte header).
+- `pub fun BuildHelloRetryRequest(sessionIdEcho: List[U8], suite: CipherSuite, selectedGroup: NamedGroup) -> List[U8]` — Builds a TLS 1.3 `HelloRetryRequest` handshake message requesting `selectedGroup`.
+- `pub fun BuildEncryptedExtensions(alpn: String) -> List[U8]` — Builds a TLS 1.3 `EncryptedExtensions` handshake message (with optional negotiated ALPN).
+- `pub fun ParseEncryptedExtensions(body: List[U8]) -> Result[String,String]` — Parses an `EncryptedExtensions` body and returns the negotiated ALPN protocol (or `""`).
+- `pub fun BuildCertificateMessage(certChainDer: List[List[U8]]) -> List[U8]` — Builds a TLS 1.3 `Certificate` handshake message from a list of DER-encoded certificates.
+- `pub fun ParseCertificateMessage(body: List[U8]) -> Result[List[X509Cert],String]` — Parses a TLS 1.3 `Certificate` handshake body into a list of parsed `X509Cert`s.
+- `pub fun BuildCertificateVerifyContent(isServer: Bool, transcriptHash: List[U8]) -> List[U8]` — Builds the RFC 8446 §4.4.3 `CertificateVerify` signed content:
+- `pub fun BuildCertificateVerifyEd25519(ed25519Seed: List[U8], isServer: Bool, transcriptHash: List[U8]) -> Result[List[U8],String]` — Builds a TLS 1.3 `CertificateVerify` handshake message signed with Ed25519.
+- `pub fun VerifyCertificateVerifyMessage(body: List[U8], leafCert: X509Cert, isServer: Bool, transcriptHash: List[U8]) -> Result[Unit,String]` — Verifies a peer's `CertificateVerify` handshake body against `leafCert.publicKey` and `transcriptHash`.
+- `pub fun BuildFinishedMessage(verifyData: List[U8]) -> List[U8]` — Builds a TLS 1.3 `Finished` handshake message.
+- `pub fun TlsRandomBytes(n: I64) -> Result[List[U8],String]` — Generates `n` cryptographically secure random bytes via `std.rand.RandomBytes`.
+- `pub struct Sha256Hasher { /* private fields */ }` — Streaming FIPS 180-4 SHA-256 hasher backed by stack-allocated `std.hash` state.
+- `pub fun Sha256Hasher.New() -> Sha256Hasher` — Creates a new SHA-256 streaming hasher.
+- `pub fun Sha256Hasher.Reset(var self)` — Resets this hasher back to its initial state.
+- `pub fun Sha256Hasher.Write(var self, data: List[U8])` — Feeds `data` into the SHA-256 hash state.
+- `pub fun Sha256Hasher.Finalize(self) -> List[U8]` — Computes the 32-byte SHA-256 digest without mutating this hasher.
+- `pub struct Sha512Hasher { /* private fields */ }` — Streaming FIPS 180-4 SHA-512 / SHA-384 hasher backed by stack-allocated `std.crypto` state
+- `pub fun Sha512Hasher.New() -> Sha512Hasher` — Creates a new SHA-512 streaming hasher.
+- `pub fun Sha512Hasher.New384() -> Sha512Hasher` — Creates a new SHA-384 streaming hasher.
+- `pub fun Sha512Hasher.Write(var self, data: List[U8])` — Feeds `data` into the SHA-384/SHA-512 hash state.
+- `pub fun Sha512Hasher.Finalize(self) -> List[U8]` — Computes the 48-byte (SHA-384) or 64-byte (SHA-512) digest without mutating this hasher.
+- `pub fun Sha256(data: List[U8]) -> List[U8]` — Computes the 32-byte SHA-256 digest of `data` via `std.crypto`.
+- `pub fun Sha384(data: List[U8]) -> List[U8]` — Computes the 48-byte SHA-384 digest of `data` via `std.crypto`.
+- `pub fun Sha512(data: List[U8]) -> List[U8]` — Computes the 64-byte SHA-512 digest of `data` via `std.crypto`.
+- `pub enum HashAlg { Sha256 Sha384 }` — Hash algorithm selected by a TLS 1.3 cipher suite.
+- `pub fun HashAlg.DigestLen(self) -> I64` — Digest length in bytes (`32` for SHA-256, `48` for SHA-384).
+- `pub fun HashDigest(alg: HashAlg, data: List[U8]) -> List[U8]` — Computes the hash digest of `data` using `alg`.
+- `pub fun HmacSha256(key: List[U8], data: List[U8]) -> List[U8]` — Computes RFC 2104 HMAC-SHA256 (32-byte MAC) via `std.crypto`.
+- `pub fun HmacSha384(key: List[U8], data: List[U8]) -> List[U8]` — Computes RFC 2104 HMAC-SHA384 (48-byte MAC) via `std.crypto`.
+- `pub fun HkdfSha256Extract(salt: List[U8], ikm: List[U8]) -> List[U8]` — RFC 5869 HKDF-Extract using `std.crypto` HMAC-SHA256.
+- `pub fun HkdfSha256Expand(prk: List[U8], info: List[U8], length: I64) -> Result[List[U8],String]` — RFC 5869 HKDF-Expand using `std.crypto` HMAC-SHA256 (`prk.Len() >= 32`, `0 <= length <= 255 * 32`).
+- `pub fun HkdfSha384Extract(salt: List[U8], ikm: List[U8]) -> List[U8]` — RFC 5869 HKDF-Extract using `std.crypto` HMAC-SHA384.
+- `pub fun HkdfSha384Expand(prk: List[U8], info: List[U8], length: I64) -> Result[List[U8],String]` — RFC 5869 HKDF-Expand using `std.crypto` HMAC-SHA384 (`prk.Len() >= 48`, `0 <= length <= 255 * 48`).
+- `pub fun HmacDigest(alg: HashAlg, key: List[U8], data: List[U8]) -> List[U8]` — Computes HMAC under `alg`.
+- `pub fun HkdfExtract(alg: HashAlg, salt: List[U8], ikm: List[U8]) -> List[U8]` — Computes HKDF-Extract under `alg`.
+- `pub fun HkdfExpand(alg: HashAlg, prk: List[U8], info: List[U8], length: I64) -> Result[List[U8],String]` — Computes HKDF-Expand under `alg`.
+- `pub fun HkdfExpandLabel(alg: HashAlg, secret: List[U8], label: String, context: List[U8], length: I64) -> Result[List[U8],String]` — Builds the RFC 8446 §7.1 `HkdfLabel` structure with the `"tls13 "` prefix and expands `secret`.
+- `pub fun DeriveSecretFromHash(alg: HashAlg, secret: List[U8], label: String, transcriptHash: List[U8]) -> Result[List[U8],String]` — Computes RFC 8446 §7.1 `Derive-Secret(Secret, Label, TranscriptHash)` where `transcriptHash` is already `Hash(Messages)`.
+- `pub fun DeriveSecret(alg: HashAlg, secret: List[U8], label: String, messages: List[U8]) -> Result[List[U8],String]` — Computes RFC 8446 §7.1 `Derive-Secret(Secret, Label, Messages)`.
+- `pub type TlsConfig = TlsClientConfig` — Backward-compatible alias for the TLS client configuration.
+- `pub struct TlsHttpTransport { pub opts: http.ClientOptions pub tlsConfig: TlsConfig pub rootCaPem: String }` — HTTP transport that routes `https://` through pure-Lin TLS 1.3 and `http://`
+- `pub fun TlsHttpTransport.New() -> TlsHttpTransport` — Creates a transport with default HTTP and TLS options.
+- `pub fun TlsHttpTransport.WithOptions(opts: http.ClientOptions) -> TlsHttpTransport` — Creates a transport with explicit `http.ClientOptions`.
+- `pub fun TlsHttpTransport.WithTlsConfig(tlsConfig: TlsClientConfig) -> TlsHttpTransport` — Creates a transport with explicit `TlsClientConfig`.
+- `pub fun TlsHttpTransport.WithOptionsAndTlsConfig(opts: http.ClientOptions, tlsConfig: TlsClientConfig) -> TlsHttpTransport` — Creates a transport with explicit `http.ClientOptions` and `TlsClientConfig`.
+- `pub fun TlsHttpTransport.RoundTrip(var self, req: http.Request) -> Result[http.Response,http.HttpError]` — Executes `req` over HTTP/1.1: `http://` uses plain TCP, `https://` uses TLS 1.3.
+- `pub const DEFAULT_MAX_HEADER_BYTES: I64` — Default maximum HTTPS response header bytes (64 KiB).
+- `pub const DEFAULT_MAX_BODY_BYTES: I64` — Default maximum HTTPS response body bytes (64 MiB).
+- `pub struct HttpsUrl { pub host: String pub port: I64 pub path: String pub hostHeader: String }` — Default maximum HTTPS response body bytes (64 MiB).
+- `pub fun ParseHttpsUrl(url: String) -> Result[HttpsUrl,String]` — Parsed `https://` URL components.
+- `pub struct HttpsResponse { pub statusCode: I64 pub statusText: String pub headers: Map[String,String] pub body: List[U8] pub cipherSuite: CipherSuite pub negotiatedGroup: NamedGroup pub alpn: String }`
+- `pub fun HttpsResponse.BodyString(self) -> String` — An HTTP/1.1 response received over TLS 1.3.
+- `pub fun HttpsResponse.Header(self, name: String) -> Option[String]` — Looks up a response header case-insensitively.
+- `pub fun DecodeChunkedBody(raw: List[U8]) -> Result[List[U8],String]` — Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body from `raw`.
+- `pub fun HttpsRequest(method: String, url: String, headers: Map[String,String], body: List[U8], config: TlsClientConfig) -> Result[HttpsResponse,String]` — Performs an HTTP/1.1 request over TLS 1.3 (`method`, `url`, optional `headers`, `body`, `config`) with default 64 KiB/64 MiB limits.
+- `pub fun HttpsRequestWithLimits(method: String, url: String, headers: Map[String,String], body: List[U8], config: TlsClientConfig, maxHeaderBytes: I64, maxBodyBytes: I64) -> Result[HttpsResponse,String]` — Performs an HTTP/1.1 request over TLS 1.3 with explicit response header/body size limits.
+- `pub fun HttpsGet(url: String) -> Result[HttpsResponse,String]` — Performs an HTTPS GET request using default TLS 1.3 verification settings.
+- `pub fun HttpsGetWithConfig(url: String, config: TlsClientConfig) -> Result[HttpsResponse,String]` — Performs an HTTPS GET request with a custom `TlsClientConfig`.
+- `pub fun HttpsPost(url: String, contentType: String, body: List[U8]) -> Result[HttpsResponse,String]` — Performs an HTTPS POST request with `contentType` and `body` using default TLS 1.3 verification.
+- `pub fun HttpsPostWithConfig(url: String, contentType: String, body: List[U8], config: TlsClientConfig) -> Result[HttpsResponse,String]` — Performs an HTTPS POST request with `contentType`, `body`, and custom `TlsClientConfig`.
+- `pub enum CipherSuite { TlsAes128GcmSha256 TlsAes256GcmSha384 TlsChacha20Poly1305Sha256 }` — TLS 1.3 cipher suite identifiers (RFC 8446 Appendix B.4).
+- `pub fun CipherSuite.Code(self) -> I64` — Returns the 16-bit wire codepoint (`0x1301`, `0x1302`, `0x1303`).
+- `pub fun CipherSuite.FromCode(code: I64) -> Option[CipherSuite]` — Parses a 16-bit wire codepoint into a `CipherSuite`.
+- `pub fun CipherSuite.Name(self) -> String` — Returns the standard IANA name of this cipher suite.
+- `pub fun CipherSuite.Hash(self) -> HashAlg` — Returns the hash algorithm associated with this cipher suite.
+- `pub fun CipherSuite.KeyLen(self) -> I64` — Returns the AEAD key length in bytes (`16` or `32`).
+- `pub fun CipherSuite.IvLen(self) -> I64` — Returns the AEAD IV length in bytes (`12` for all RFC 8446 cipher suites).
+- `pub enum NamedGroup { X25519 X25519MlKem768 }` — TLS 1.3 key exchange NamedGroup identifiers.
+- `pub fun NamedGroup.Code(self) -> I64` — Returns the 16-bit wire codepoint (`0x001d` or `0x11ec`).
+- `pub fun NamedGroup.FromCode(code: I64) -> Option[NamedGroup]` — Parses a 16-bit wire codepoint into a supported `NamedGroup`.
+- `pub fun NamedGroup.Name(self) -> String` — Returns the standard name of this group.
+- `pub const SIG_ECDSA_SECP256R1_SHA256: I64` — TLS 1.3 signature scheme wire codepoints (RFC 8446 §4.2.3).
+- `pub const SIG_RSA_PSS_RSAE_SHA256: I64` — TLS 1.3 signature scheme wire codepoints (RFC 8446 §4.2.3).
+- `pub const SIG_RSA_PSS_RSAE_SHA384: I64` — TLS 1.3 signature scheme wire codepoints (RFC 8446 §4.2.3).
+- `pub const SIG_RSA_PSS_RSAE_SHA512: I64` — TLS 1.3 signature scheme wire codepoints (RFC 8446 §4.2.3).
+- `pub const SIG_ED25519: I64`
+- `pub const SIG_RSA_PSS_PSS_SHA256: I64`
+- `pub const SIG_RSA_PSS_PSS_SHA384: I64`
+- `pub const SIG_RSA_PSS_PSS_SHA512: I64`
+- `pub struct TrafficKeys { pub key: List[U8] pub iv: List[U8] }` — Derived AEAD key and IV for one direction of TLS 1.3 traffic.
+- `pub fun DeriveTrafficKeys(suite: CipherSuite, trafficSecret: List[U8]) -> Result[TrafficKeys,String]` — Derives RFC 8446 §7.3 AEAD `key` and `iv` from a `trafficSecret`.
+- `pub fun ComputeRecordNonce(iv: List[U8], seq: U64) -> List[U8]` — Computes the 12-byte RFC 8446 §5.3 per-record AEAD nonce: `iv XOR pad12(seq)`.
+- `pub fun ComputeFinishedVerifyData(alg: HashAlg, baseSecret: List[U8], transcriptHash: List[U8]) -> Result[List[U8],String]` — Computes RFC 8446 §4.4.4 `Finished.verify_data`:
+- `pub fun DeriveNextTrafficSecret(alg: HashAlg, currentSecret: List[U8]) -> Result[List[U8],String]` — Computes the RFC 8446 §7.2 next application traffic secret for KeyUpdate (`"traffic upd"`).
+- `pub struct Transcript { /* private fields */ }` — Dual-hash transcript accumulator supporting late cipher suite selection (SHA-256 or SHA-384)
+- `pub fun Transcript.New() -> Transcript` — Creates a fresh empty handshake transcript.
+- `pub fun Transcript.Update(var self, msg: List[U8])` — Appends a raw handshake message (including its 4-byte handshake header) to the transcript.
+- `pub fun Transcript.CurrentHash(self, alg: HashAlg) -> List[U8]` — Returns the current transcript hash for `alg` without mutating the transcript.
+- `pub fun Transcript.ReplaceWithMessageHash(var self, alg: HashAlg)` — Applies RFC 8446 §4.4.1 HelloRetryRequest transcript replacement:
+- `pub struct KeySchedule { pub suite: CipherSuite pub earlySecret: List[U8] pub handshakeSecret: List[U8] pub clientHandshakeTrafficSecret: List[U8] pub serverHandshakeTrafficSecret: List[U8] pub masterSecret: List[U8] pub clientAppTrafficSecret: List[U8] pub serverAppTrafficSecret: List[U8] }` — RFC 8446 §7.1 TLS 1.3 Key Schedule state machine.
+- `pub fun KeySchedule.New(suite: CipherSuite) -> KeySchedule` — Initializes the TLS 1.3 Key Schedule for `suite` (without PSK: `EarlySecret = HKDF-Extract(0, 0)`).
+- `pub fun KeySchedule.DeriveHandshakeSecrets(var self, sharedSecret: List[U8], chToShHash: List[U8]) -> Result[Unit,String]` — Advances the key schedule with `sharedSecret` and `chToShHash = Transcript-Hash(ClientHello..ServerHello)`,
+- `pub fun KeySchedule.DeriveApplicationSecrets(var self, chToSfHash: List[U8]) -> Result[Unit,String]` — Advances the key schedule with `chToSfHash = Transcript-Hash(ClientHello..ServerFinished)`,
+- `pub struct MlKemParams { pub name: String pub k: I64 pub eta1: I64 pub eta2: I64 pub du: I64 pub dv: I64 pub ekSize: I64 pub dkSize: I64 pub ctSize: I64 pub sharedSecretSize: I64 }` — Parameter set for NIST FIPS 203 ML-KEM.
+- `pub fun MlKemParams.MlKem512() -> MlKemParams` — ML-KEM-512 (NIST security category 1): ek=800, dk=1632, ct=768, ss=32.
+- `pub fun MlKemParams.MlKem768() -> MlKemParams` — ML-KEM-768 (NIST security category 3): ek=1184, dk=2400, ct=1088, ss=32.
+- `pub fun MlKemParams.MlKem1024() -> MlKemParams` — ML-KEM-1024 (NIST security category 5): ek=1568, dk=3168, ct=1568, ss=32.
+- `pub struct MlKemKeyPair { pub ek: List[U8] pub dk: List[U8] }` — An ML-KEM key pair consisting of an encapsulation key `ek` and decapsulation key `dk`.
+- `pub struct MlKemEncapsResult { pub sharedSecret: List[U8] pub ciphertext: List[U8] }` — The output of ML-KEM encapsulation: 32-byte `sharedSecret` and `ciphertext`.
+- `pub fun MlKemKeyGenInternal(params: MlKemParams, d: List[U8], z: List[U8]) -> Result[MlKemKeyPair,String]` — FIPS 203 Algorithm 16: ML-KEM.KeyGen_internal with explicit 32-byte seeds `d` and `z`.
+- `pub fun MlKemEncapsInternal(params: MlKemParams, ek: List[U8], m: List[U8]) -> Result[MlKemEncapsResult,String]` — FIPS 203 Algorithm 17: ML-KEM.Encaps_internal with explicit 32-byte randomness `m`.
+- `pub fun MlKemDecapsInternal(params: MlKemParams, dk: List[U8], ct: List[U8]) -> Result[List[U8],String]` — FIPS 203 Algorithm 18: ML-KEM.Decaps_internal (with Section 7.3 validation and implicit rejection).
+- `pub fun MlKemKeyGen(params: MlKemParams) -> Result[MlKemKeyPair,String]` — FIPS 203 Algorithm 19: Randomized ML-KEM.KeyGen using the OS CSPRNG (`std.rand`).
+- `pub fun MlKemEncaps(params: MlKemParams, ek: List[U8]) -> Result[MlKemEncapsResult,String]` — FIPS 203 Algorithm 20: Randomized ML-KEM.Encaps using the OS CSPRNG (`std.rand`).
+- `pub fun MlKemDecaps(params: MlKemParams, dk: List[U8], ct: List[U8]) -> Result[List[U8],String]` — FIPS 203 Algorithm 21: ML-KEM.Decaps (with full Section 7.3 validation and implicit rejection).
+- `pub struct X25519MlKem768KeyPair { pub mlkemDk: List[U8] pub x25519Priv: List[U8] pub clientShare: List[U8] }` — Ephemeral client key pair for hybrid post-quantum `X25519MLKEM768` (`0x11ec`).
+- `pub struct X25519MlKem768ServerResult { pub serverShare: List[U8] pub sharedSecret: List[U8] }` — Server encapsulation output for `X25519MLKEM768` (`0x11ec`).
+- `pub fun X25519MlKem768GenerateKeyPair() -> Result[X25519MlKem768KeyPair,String]` — Generates a fresh client `X25519MLKEM768` ephemeral key pair.
+- `pub fun X25519MlKem768ServerEncaps(clientShare: List[U8]) -> Result[X25519MlKem768ServerResult,String]` — Server-side `X25519MLKEM768` encapsulation from a 1216-byte client share.
+- `pub fun X25519MlKem768ClientDecaps(kp: X25519MlKem768KeyPair, serverShare: List[U8]) -> Result[List[U8],String]` — Client-side `X25519MLKEM768` decapsulation from a 1120-byte server share.
+- `pub struct RsaPublicKey { pub modulus: List[U8] pub exponent: List[U8] }` — Parsed RSA public key consisting of unsigned big-endian `modulus` (`n`) and `exponent` (`e`).
+- `pub fun EcdsaP256VerifyDigest(pubKey65: List[U8], digest: List[U8], sigDer: List[U8]) -> Bool` — Verifies an ASN.1 DER-encoded ECDSA P-256 signature over a precomputed `digest`
+- `pub fun EcdsaP256VerifySha256(pubKey65: List[U8], message: List[U8], sigDer: List[U8]) -> Bool` — Verifies an ASN.1 DER-encoded ECDSA P-256 signature with SHA-256 (`ecdsa_secp256r1_sha256`).
+- `pub fun EcdsaP256VerifySha384(pubKey65: List[U8], message: List[U8], sigDer: List[U8]) -> Bool` — Verifies an ASN.1 DER-encoded ECDSA P-256 signature with SHA-384.
+- `pub enum RsaHashAlg { Sha256 Sha384 Sha512 }` — Hash selector for RSA-PSS and RSA-PKCS#1 v1.5 verification.
+- `pub fun RsaPssVerify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U8], signature: List[U8]) -> Bool` — Verifies an RFC 8017 RSASSA-PSS signature (`sLen == hLen`, matching RFC 8446 §4.2.3).
+- `pub fun RsaPkcs1v15Verify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U8], signature: List[U8]) -> Bool` — Verifies an RFC 8017 RSASSA-PKCS1-v1_5 signature (used in X.509 certificate chains).
+- `pub const CONTENT_CHANGE_CIPHER_SPEC: U8` — TLS record content types (RFC 8446 §5.1).
+- `pub const CONTENT_ALERT: U8` — TLS record content types (RFC 8446 §5.1).
+- `pub const CONTENT_HANDSHAKE: U8` — TLS record content types (RFC 8446 §5.1).
+- `pub const CONTENT_APPLICATION_DATA: U8` — TLS record content types (RFC 8446 §5.1).
+- `pub const MAX_TLS_PLAINTEXT_LEN: I64` — Maximum TLS 1.3 plaintext fragment length (16 KiB, RFC 8446 §5.1).
+- `pub const MAX_TLS_CIPHERTEXT_LEN: I64` — Maximum TLS 1.3 ciphertext length (`16384 + 256`, RFC 8446 §5.2).
+- `pub const ALERT_WARNING: U8` — TLS alert levels (RFC 8446 §6).
+- `pub const ALERT_FATAL: U8` — TLS alert levels (RFC 8446 §6).
+- `pub const ALERT_CLOSE_NOTIFY: U8` — Standard TLS 1.3 alert descriptions (RFC 8446 §6.2).
+- `pub const ALERT_UNEXPECTED_MESSAGE: U8` — Standard TLS 1.3 alert descriptions (RFC 8446 §6.2).
+- `pub const ALERT_BAD_RECORD_MAC: U8` — Standard TLS 1.3 alert descriptions (RFC 8446 §6.2).
+- `pub const ALERT_RECORD_OVERFLOW: U8` — Standard TLS 1.3 alert descriptions (RFC 8446 §6.2).
+- `pub const ALERT_HANDSHAKE_FAILURE: U8`
+- `pub const ALERT_BAD_CERTIFICATE: U8`
+- `pub const ALERT_CERTIFICATE_EXPIRED: U8`
+- `pub const ALERT_UNKNOWN_CA: U8`
+- `pub const ALERT_DECODE_ERROR: U8`
+- `pub const ALERT_DECRYPT_ERROR: U8`
+- `pub const ALERT_PROTOCOL_VERSION: U8`
+- `pub const ALERT_INTERNAL_ERROR: U8`
+- `pub const ALERT_MISSING_EXTENSION: U8`
+- `pub const ALERT_UNRECOGNIZED_NAME: U8`
+- `pub const ALERT_NO_APPLICATION_PROTOCOL: U8`
+- `pub fun AlertDescriptionName(code: U8) -> String` — Returns a human-readable name for a TLS alert description code.
+- `pub struct RawTlsRecord { pub contentType: U8 pub legacyVersion: I64 pub header: List[U8] pub payload: List[U8] }` — A parsed raw TLS wire record (`5-byte header + payload`).
+- `pub struct DecryptedRecord { pub contentType: U8 pub payload: List[U8] }` — A decrypted TLS 1.3 inner record with its true inner content type and unpadded payload.
+- `pub fun EncodePlaintextRecord(contentType: U8, legacyVersion: I64, payload: List[U8]) -> List[U8]` — Encodes an unencrypted TLSPlaintext record (`5-byte header + payload`).
+- `pub struct RecordCipher { /* private fields */ }` — Stateful per-direction TLS 1.3 AEAD record protector (caches expanded cipher state and 64-bit sequence counter).
+- `pub fun RecordCipher.FromTrafficSecret(suite: CipherSuite, trafficSecret: List[U8]) -> Result[RecordCipher,String]` — Initializes a `RecordCipher` for `suite` from a traffic secret (`c hs traffic`, `s hs traffic`, `c ap traffic`, `s ap traffic`).
+- `pub fun RecordCipher.FromTrafficKeys(suite: CipherSuite, keys: TrafficKeys) -> Result[RecordCipher,String]` — Initializes a `RecordCipher` directly from derived `TrafficKeys`.
+- `pub fun RecordCipher.SequenceNumber(self) -> U64` — Returns the current 64-bit sequence number (number of records processed under this key).
+- `pub fun RecordCipher.EncryptRecord(var self, innerType: U8, plaintext: List[U8]) -> Result[List[U8],String]` — Encrypts `plaintext` with inner content type `innerType` into a complete `TLSCiphertext` record
+- `pub fun RecordCipher.DecryptRecord(var self, recordHeader: List[U8], ciphertext: List[U8]) -> Result[DecryptedRecord,String]` — Decrypts and authenticates a `TLSCiphertext` record using its 5-byte `recordHeader` as AAD,
+- `pub fun RsaModPowMont(sig: List[U8], exp: List[U8], modulus: List[U8]) -> Option[List[U8]]` — Computes `sig^exp mod modulus` as an exact `modulus.Len()`-byte big-endian buffer.
+- `pub struct KeccakSponge { /* private fields */ }` — Incremental FIPS 202 Keccak sponge supporting SHA-3 and SHAKE XOF absorb/squeeze streaming.
+- `pub fun KeccakSponge.New(rate: I64, delim: U8) -> KeccakSponge` — Creates a new Keccak sponge with the given byte `rate` and domain-separation byte `delim`.
+- `pub fun KeccakSponge.NewSha3_256() -> KeccakSponge` — Creates a SHA3-256 sponge (rate = 136 bytes, delim = 0x06).
+- `pub fun KeccakSponge.NewSha3_512() -> KeccakSponge` — Creates a SHA3-512 sponge (rate = 72 bytes, delim = 0x06).
+- `pub fun KeccakSponge.NewShake128() -> KeccakSponge` — Creates a SHAKE128 sponge (rate = 168 bytes, delim = 0x1F).
+- `pub fun KeccakSponge.NewShake256() -> KeccakSponge` — Creates a SHAKE256 sponge (rate = 136 bytes, delim = 0x1F).
+- `pub fun KeccakSponge.AbsorbByte(var self, b: U8)` — Absorbs a single byte into the sponge.
+- `pub fun KeccakSponge.Absorb(var self, data: List[U8])` — Absorbs `data` into the sponge.
+- `pub fun KeccakSponge.Finalize(var self)` — Finalizes absorption with FIPS 202 pad10*1 padding and transitions to squeezing.
+- `pub fun KeccakSponge.SqueezeByte(var self) -> U8` — Squeezes a single output byte from the sponge (auto-finalizes if not yet finalized).
+- `pub fun KeccakSponge.Squeeze(var self, outLen: I64) -> List[U8]` — Squeezes `outLen` bytes from the sponge (auto-finalizes if not yet finalized).
+- `pub fun Sha3_256(data: List[U8]) -> List[U8]` — Computes the FIPS 202 SHA3-256 digest (32 bytes) of `data`.
+- `pub fun Sha3_256Hex(data: List[U8]) -> String` — Computes the FIPS 202 SHA3-256 digest of `data` as a 64-character lowercase hex string.
+- `pub fun Sha3_512(data: List[U8]) -> List[U8]` — Computes the FIPS 202 SHA3-512 digest (64 bytes) of `data`.
+- `pub fun Sha3_512Hex(data: List[U8]) -> String` — Computes the FIPS 202 SHA3-512 digest of `data` as a 128-character lowercase hex string.
+- `pub fun Shake128(data: List[U8], outLen: I64) -> List[U8]` — Computes the FIPS 202 SHAKE128 extendable-output digest of length `outLen` bytes.
+- `pub fun Shake128Hex(data: List[U8], outLen: I64) -> String` — Computes the FIPS 202 SHAKE128 digest of length `outLen` bytes as lowercase hex.
+- `pub fun Shake256(data: List[U8], outLen: I64) -> List[U8]` — Computes the FIPS 202 SHAKE256 extendable-output digest of length `outLen` bytes.
+- `pub fun Shake256Hex(data: List[U8], outLen: I64) -> String` — Computes the FIPS 202 SHAKE256 digest of length `outLen` bytes as lowercase hex.
+- `pub fun LoadSystemRootCas() -> List[X509Cert]` — Loads system root CA certificates from standard OS trust bundle paths if available.
+- `pub struct TlsStream { /* private fields */ }`
+- `pub struct TlsIoStream { /* private fields */ }` — Adapter exposing a `TlsStream` as `std.io.Reader` and `std.io.Writer`.
+- `pub fun TlsStream.IntoIo(self) -> TlsIoStream` — An established TLS 1.3 encrypted connection over `std.net.TcpStream`.
+- `pub fun TlsStream.NegotiatedAlpn(self) -> String` — Returns the ALPN protocol negotiated during the handshake (or `""` if none).
+- `pub fun TlsStream.CipherSuite(self) -> CipherSuite` — Returns the negotiated TLS 1.3 cipher suite.
+- `pub fun TlsStream.NegotiatedGroup(self) -> NamedGroup` — Returns the negotiated key exchange group (`X25519` or `X25519MLKEM768`).
+- `pub fun TlsStream.PeerCert(self) -> Option[X509Cert]` — Returns the peer's leaf X.509 certificate, if presented.
+- `pub fun TlsStream.PeerCerts(self) -> List[X509Cert]` — Returns the full peer X.509 certificate chain.
+- `pub fun TlsStream.SetReadTimeout(var self, timeout: time.Duration)` — Sets the receive timeout for subsequent TLS reads (`Duration.Zero()` or negative disables it).
+- `pub fun TlsStream.SetWriteTimeout(var self, timeout: time.Duration)` — Sets the send timeout for subsequent TLS writes (`Duration.Zero()` or negative disables it).
+- `pub fun TlsStream.Read(var self, maxBytes: I64) -> Result[List[U8],String]` — Reads up to `maxBytes` of decrypted application data (returns empty list on clean EOF).
+- `pub fun TlsStream.ReadString(var self, maxBytes: I64) -> Result[String,String]` — Reads up to `maxBytes` of decrypted application data as a `String` (`""` on EOF).
+- `pub fun TlsStream.Write(var self, data: List[U8]) -> Result[I64,String]` — Encrypts and writes `data` (fragmented into <= 16 KiB TLS 1.3 records), returning bytes written.
+- `pub fun TlsStream.WriteAll(var self, data: List[U8]) -> Result[Unit,String]` — Encrypts and writes all bytes of `data`, automatically fragmenting payloads > 16384 bytes.
+- `pub fun TlsStream.WriteString(var self, s: String) -> Result[Unit,String]` — Encrypts and writes all bytes of `s`.
+- `pub fun TlsStream.Close(var self)` — Sends an encrypted TLS 1.3 `close_notify` alert and closes the underlying TCP connection (idempotent).
+- `pub fun TlsIoStream.Close(var self)` — Closes the underlying TLS stream (idempotent).
+- `pub fun TlsIoStream.NegotiatedAlpn(self) -> String` — Returns the ALPN protocol negotiated during the handshake (or `""` if none).
+- `pub fun TlsIoStream.Inner(self) -> TlsStream` — Returns a copy of the wrapped `TlsStream`.
+- `pub fun TlsIoStream.Read(var self, buf: List[U8], max: I64) -> Result[I64,io.IoError]`
+- `pub fun TlsIoStream.Write(var self, data: Slice[U8]) -> Result[I64,io.IoError]`
+- `pub struct TlsClient {}`
+- `pub fun TlsClient.Connect(host: String, port: I64, config: TlsClientConfig) -> Result[TlsStream,String]` — TLS 1.3 Client entry points.
+- `pub fun TlsClient.Handshake(tcp: net.TcpStream, serverName: String, config: TlsClientConfig) -> Result[TlsStream,String]` — Performs a TLS 1.3 client handshake over an already-connected `TcpStream`.
+- `pub struct TlsServer {}`
+- `pub fun TlsServer.Accept(tcp: net.TcpStream, config: TlsServerConfig) -> Result[TlsStream,String]` — TLS 1.3 Server entry points.
+- `pub struct PemBlock { pub label: String pub der: List[U8] }` — A decoded PEM block (`-----BEGIN <label>----- ... -----END <label>-----`).
+- `pub fun DecodePemBlocks(pem: String) -> Result[List[PemBlock],String]` — Decodes all PEM blocks found in `pem`.
+- `pub fun EncodePemBlock(label: String, der: List[U8]) -> String` — Encodes `der` bytes as a standard 64-column PEM block with `label`.
+- `pub enum PublicKey { Ed25519(List[U8]) EcdsaP256(List[U8]) Rsa(RsaPublicKey) Unsupported(String) }` — Subject public key extracted from an X.509 SubjectPublicKeyInfo.
+- `pub struct X509Cert { pub rawDer: List[U8] pub tbsRaw: List[U8] pub version: I64 pub serialHex: String pub sigAlgOid: String pub sigAlgRsaPssHash: RsaHashAlg pub signature: List[U8] pub issuerRaw: List[U8] pub issuerCn: String pub subjectRaw: List[U8] pub subjectCn: String pub notBeforeUnix: I64 pub notAfterUnix: I64 pub publicKey: PublicKey pub hasSan: Bool pub sanDns: List[String] pub sanIps: List[String] pub isCa: Bool pub hasPathLen: Bool pub pathLen: I64 pub hasKeyUsage: Bool pub keyUsageDigitalSignature: Bool pub keyUsageKeyEncipherment: Bool pub keyUsageKeyCertSign: Bool pub hasExtKeyUsage: Bool pub extKeyUsageServerAuth: Bool pub extKeyUsageClientAuth: Bool pub extKeyUsageAny: Bool }` — Parsed X.509 v3 certificate.
+- `pub fun ParseX509Der(der: List[U8]) -> Result[X509Cert,String]` — Parses an X.509 v3 certificate from raw ASN.1 DER bytes.
+- `pub fun ParseX509PemBundle(pem: String) -> Result[List[X509Cert],String]` — Parses all `CERTIFICATE` PEM blocks from `pem` (supports single certs and CA bundles).
+- `pub fun ParseEd25519PrivateKeyPem(pem: String) -> Result[List[U8],String]` — Parses a PKCS#8 PEM private key (`-----BEGIN PRIVATE KEY-----`) for Ed25519, returning the 32-byte seed.
+- `pub fun MatchDnsName(patternIn: String, hostIn: String) -> Bool` — Matches a single DNS pattern (exact or RFC 6125 single-label wildcard `*.example.com`) against `host`.
+- `pub fun VerifyHostname(cert: X509Cert, host: String) -> Bool` — Verifies that `cert` is valid for `host` (DNS name or IPv4 literal) per RFC 6125.
+- `pub fun VerifyCertSignature(child: X509Cert, issuer: X509Cert) -> Bool` — Verifies `child`'s X.509 signature using `issuer`'s public key.
+- `pub struct X509VerifyOptions { pub skipServerAuthEku: Bool pub skipKeyUsage: Bool }` — Options for X.509 chain verification.
+- `pub fun X509VerifyOptions.Default() -> X509VerifyOptions` — Default verification options: serverAuth EKU and keyUsage checks enabled.
+- `pub fun VerifyCertificateChain(chain: List[X509Cert], roots: List[X509Cert], hostname: String, nowUnix: I64) -> Result[Unit,String]` — Verifies a certificate chain `[leaf, intermediate..., ...]` against trusted `roots`,
+- `pub fun VerifyCertificateChainWithOptions(chain: List[X509Cert], roots: List[X509Cert], hostname: String, nowUnix: I64, opts: X509VerifyOptions) -> Result[Unit,String]` — Verifies a certificate chain with explicit `X509VerifyOptions` (EKU/KeyUsage/pathLen checks).
+- `pub fun BuildSelfSignedEd25519CertDer(kp: Ed25519KeyPair, cn: String, sanDns: List[String], sanIps: List[String]) -> Result[List[U8],String]` — Builds a standards-compliant self-signed X.509 v3 Ed25519 certificate (DER bytes).
+- `pub fun BuildSelfSignedEd25519CertDerWithExtensions(kp: Ed25519KeyPair, cn: String, sanDns: List[String], sanIps: List[String], keyUsageBits: I64, ekuServerAuth: Bool, ekuClientAuth: Bool, pathLen: I64) -> Result[List[U8],String]` — Builds a self-signed X.509 v3 Ed25519 certificate with optional KeyUsage bits, EKU serverAuth/clientAuth,
+

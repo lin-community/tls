@@ -1,0 +1,226 @@
+//! `@NoGC` Base-2^64 `U128` CIOS stack Montgomery modular exponentiation for TLS RSA verification.
+//!
+//! Avoids the heap-heavy `std.crypto.RsaVerify*` path (458 KB / 2.3k allocs per call; upstream #71)
+//! and brings TLS RSA-2048 verify down to ~4 KB / ~30 allocs with zero new dependencies.
+
+@NoGC
+fun MontN0Inv64(m0: U64) -> U64 {
+	var x = m0
+	var i: I64 = 0
+	for i < 6 {
+		x = x * (2u64 - m0 * x)
+		i += 1
+	}
+	0u64 - x
+}
+
+fun ZeroLimbs64(n: I64) -> List[U64] {
+	let out = List[U64].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u64)
+		i += 1
+	}
+	out
+}
+
+/// Decodes big-endian bytes into little-endian `U64` limbs (padded/sized to `k64`).
+fun BeBytesToLimbs64(b: List[U8], k64: I64) -> List[U64] {
+	let out = ZeroLimbs64(k64)
+	let n = b.Len()
+	var i: I64 = 0
+	for i < n && i < k64 * 8 {
+		let byteVal = b[n - 1 - i] as U64
+		let limbIdx = i / 8
+		let shift = (i % 8 * 8) as U64
+		out.Set(limbIdx, out[limbIdx] | byteVal << shift)
+		i += 1
+	}
+	out
+}
+
+/// Encodes little-endian `U64` limbs to a fixed-length `outLen` big-endian byte list.
+fun Limbs64ToBeBytes(a: Slice[U64], outLen: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(outLen)
+	var i = outLen - 1
+	for i >= 0 {
+		let limbIdx = i / 8
+		let shift = (i % 8 * 8) as U64
+		let v: U8 = if limbIdx < a.Len() { (a[limbIdx] >> shift & 0xFFu64) as U8 } else { 0u8 }
+		out.Push(v)
+		i -= 1
+	}
+	out
+}
+
+@NoGC
+fun FixedCmp64(a: Slice[U64], b: Slice[U64], k64: I64) -> I64 {
+	var i = k64 - 1
+	for i >= 0 {
+		if a[i] < b[i] { return -1 }
+		if a[i] > b[i] { return 1 }
+		i -= 1
+	}
+	0
+}
+
+@NoGC
+fun MontMulInto64(a: Slice[U64], b: Slice[U64], m: Slice[U64], n0Inv: U64, k64: I64, dst: List[U64], tmp: List[U64]) {
+	var z: I64 = 0
+	for z < k64 + 2 {
+		tmp.Set(z, 0u64)
+		z += 1
+	}
+	var i: I64 = 0
+	for i < k64 {
+		let ai = a[i] as U128
+		var carry: U64 = 0u64
+		var j: I64 = 0
+		for j < k64 {
+			let prod = tmp[j] as U128 + ai * b[j] as U128 + carry as U128
+			tmp.Set(j, prod.Low())
+			carry = prod.High()
+			j += 1
+		}
+		let sum = tmp[k64] as U128 + carry as U128
+		tmp.Set(k64, sum.Low())
+		tmp.Set(k64 + 1, tmp[k64 + 1] + sum.High())
+
+		let u = (tmp[0] * n0Inv) as U128
+		let prod0 = tmp[0] as U128 + u * m[0] as U128
+		var carry2 = prod0.High()
+		var r: I64 = 1
+		for r < k64 {
+			let prod = tmp[r] as U128 + u * m[r] as U128 + carry2 as U128
+			tmp.Set(r - 1, prod.Low())
+			carry2 = prod.High()
+			r += 1
+		}
+		let sum2 = tmp[k64] as U128 + carry2 as U128
+		tmp.Set(k64 - 1, sum2.Low())
+		tmp.Set(k64, tmp[k64 + 1] + sum2.High())
+		tmp.Set(k64 + 1, 0u64)
+		i += 1
+	}
+	var borrow: U64 = 0u64
+	var s: I64 = 0
+	for s < k64 {
+		let tv = tmp[s] as U128
+		let sub = m[s] as U128 + borrow as U128
+		dst.Set(s, (tv - sub).Low())
+		borrow = if tv < sub { 1u64 } else { 0u64 }
+		s += 1
+	}
+	let keepSub: U64 = if tmp[k64] != 0u64 || borrow == 0u64 { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+	let keepTmp = ~keepSub
+	var c: I64 = 0
+	for c < k64 {
+		dst.Set(c, dst[c] & keepSub | tmp[c] & keepTmp)
+		c += 1
+	}
+}
+
+/// Computes `R^2 mod m` (where `R = 2^(64*k64)`) using `2 * 64 * k64` conditional doublings
+/// (zero heap division, pure `@NoGC` arithmetic).
+@NoGC
+fun ComputeR2Mod64(m: Slice[U64], k64: I64, dst: List[U64]) {
+	var z: I64 = 0
+	for z < k64 {
+		dst.Set(z, 0u64)
+		z += 1
+	}
+	dst.Set(0, 1u64)
+	let totalBits = k64 * 128
+	var bit: I64 = 0
+	for bit < totalBits {
+		var carry: U64 = 0u64
+		var j: I64 = 0
+		for j < k64 {
+			let v = dst[j]
+			let next = v << 1 | carry
+			carry = v >> 63
+			dst.Set(j, next)
+			j += 1
+		}
+		if carry != 0u64 || FixedCmp64(dst.AsSlice(), m, k64) >= 0 {
+			var borrow: U64 = 0u64
+			var s: I64 = 0
+			for s < k64 {
+				let av = dst[s] as U128
+				let sub = m[s] as U128 + borrow as U128
+				dst.Set(s, (av - sub).Low())
+				borrow = if av < sub { 1u64 } else { 0u64 }
+				s += 1
+			}
+		}
+		bit += 1
+	}
+}
+
+@NoGC
+fun BeBitAt(b: Slice[U8], msbToLsbBitLen: I64, bitFromLsb: I64) -> Bool {
+	_ = msbToLsbBitLen
+	let byteFromEnd = bitFromLsb / 8
+	let idx = b.Len() - 1 - byteFromEnd
+	if idx < 0 || idx >= b.Len() { return false }
+	let shift = (bitFromLsb % 8) as U8
+	b[idx] >> shift & 1u8 != 0u8
+}
+
+fun BeBitLen(b: Slice[U8]) -> I64 {
+	var i: I64 = 0
+	for i < b.Len() && b[i] == 0u8 {
+		i += 1
+	}
+	if i >= b.Len() { return 0 }
+	var top = b[i] as I64
+	var bits: I64 = (b.Len() - 1 - i) * 8
+	for top > 0 {
+		bits += 1
+		top = top >> 1
+	}
+	bits
+}
+
+/// Computes `sig^exp mod modulus` as an exact `modulus.Len()`-byte big-endian buffer.
+/// Returns `.None` if modulus is even, empty, or `sig >= modulus`.
+pub fun RsaModPowMont(sig: List[U8], exp: List[U8], modulus: List[U8]) -> ?List[U8] {
+	let modLen = modulus.Len()
+	if modLen == 0 || modulus[modLen - 1] & 1u8 == 0u8 { return .None }
+	let k64 = (modLen + 7) / 8
+	let m = BeBytesToLimbs64(modulus, k64)
+	let s = BeBytesToLimbs64(sig, k64)
+	if FixedCmp64(s.AsSlice(), m.AsSlice(), k64) >= 0 { return .None }
+	let expBits = BeBitLen(exp.AsSlice())
+	if expBits == 0 {
+		let one = ZeroLimbs64(k64)
+		one.Set(0, 1u64)
+		return .Some(Limbs64ToBeBytes(one.AsSlice(), modLen))
+	}
+	let n0Inv = MontN0Inv64(m[0])
+	let r2 = ZeroLimbs64(k64)
+	ComputeR2Mod64(m.AsSlice(), k64, r2)
+	let tmp = ZeroLimbs64(k64 + 2)
+	let sMont = ZeroLimbs64(k64)
+	MontMulInto64(s.AsSlice(), r2.AsSlice(), m.AsSlice(), n0Inv, k64, sMont, tmp)
+	let acc = ZeroLimbs64(k64)
+	var i: I64 = 0
+	for i < k64 {
+		acc.Set(i, sMont[i])
+		i += 1
+	}
+	// Left-to-right binary exponentiation starting from bit (expBits - 2) since acc = sMont.
+	var bi = expBits - 2
+	for bi >= 0 {
+		MontMulInto64(acc.AsSlice(), acc.AsSlice(), m.AsSlice(), n0Inv, k64, acc, tmp)
+		if BeBitAt(exp.AsSlice(), expBits, bi) {
+			MontMulInto64(acc.AsSlice(), sMont.AsSlice(), m.AsSlice(), n0Inv, k64, acc, tmp)
+		}
+		bi -= 1
+	}
+	let onePlain = ZeroLimbs64(k64)
+	onePlain.Set(0, 1u64)
+	let out = ZeroLimbs64(k64)
+	MontMulInto64(acc.AsSlice(), onePlain.AsSlice(), m.AsSlice(), n0Inv, k64, out, tmp)
+	.Some(Limbs64ToBeBytes(out.AsSlice(), modLen))
+}
