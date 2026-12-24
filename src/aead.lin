@@ -1,36 +1,65 @@
-//! TLS 1.3 AEAD wrappers over hardware-accelerated `std.crypto` (AES-128/256-GCM
-//! with 12-byte nonces and RFC 8439 ChaCha20-Poly1305), with `lin-community/crypto`
-//! fallback for AES-192, non-12-byte GCM nonces, and `AesSboxByte`.
+//! TLS 1.3 AEAD wrappers over hardware-accelerated `FastAesGcm` / `std.crypto`
+//! (AES-128/256-GCM with 12-byte nonces and RFC 8439 ChaCha20-Poly1305), with
+//! lazy `lin-community/crypto` fallback for AES-192, non-12-byte GCM nonces, and `AesSboxByte`.
 
 import crypto
 import std.crypto as stdcrypto
 
 /// Reusable AES-128/192/256-GCM AEAD context.
-/// Uses hardware-accelerated `std.crypto.AesGcm` for AES-128/256 with 12-byte nonces,
-/// falling back to `crypto.AesGcmCipher` for AES-192 keys or non-12-byte nonces.
+/// Uses hardware-accelerated `FastAesGcm` / `std.crypto.AesGcm` for AES-128/256 with 12-byte nonces,
+/// lazily falling back to `crypto.AesGcmCipher` only for AES-192 keys or non-12-byte nonces.
 pub struct AesGcmCipher {
 	stdInner: ?stdcrypto.AesGcm
-	fallback: crypto.AesGcmCipher
+	fastInner: ?FastAesGcm
+	fallback: ?crypto.AesGcmCipher
+	fallbackKey: List[U8]
 }
 
 def AesGcmCipher {
 	/// Initializes an AES-128/192/256-GCM cipher instance.
+	/// For AES-128 and AES-256 keys, the software `crypto.AesGcmCipher` table is NOT built
+	/// unless a non-12-byte nonce is actually passed later.
 	pub fun New(key: List[U8]) -> AesGcmCipher ! String {
-		let fallback = try crypto.AesGcmCipher.New(key)
-		let stdInner: ?stdcrypto.AesGcm = if key.Len() == 16 || key.Len() == 32 {
-			match stdcrypto.AesGcm.New(key.AsSlice()) {
-				.Ok(c) => .Some(c)
+		let klen = key.Len()
+		if klen == 16 || klen == 32 {
+			let stdC = match stdcrypto.AesGcm.New(key.AsSlice()) {
+				.Ok(c) => c
 				.Err(e) => return .Err(e.message)
 			}
-		} else {
-			.None
+			let fastC = FastAesGcm.New(key.AsSlice())
+			return .Ok(AesGcmCipher{
+				stdInner: .Some(stdC)
+				fastInner: fastC
+				fallback: .None
+				fallbackKey: CloneBytes(key)
+			})
 		}
-		.Ok(AesGcmCipher{ stdInner: stdInner; fallback: fallback })
+		if klen == 24 {
+			let fb = try crypto.AesGcmCipher.New(key)
+			let empty: List[U8] = []
+			return .Ok(AesGcmCipher{
+				stdInner: .None
+				fastInner: .None
+				fallback: .Some(fb)
+				fallbackKey: empty
+			})
+		}
+		.Err("aes-gcm: key must be 16, 24, or 32 bytes")
 	}
 
 	/// Encrypts and authenticates `plaintext`, returning `ciphertext || tag` (16-byte tag).
 	pub fun Seal(self, nonce: List[U8], plaintext: List[U8], aad: List[U8]) -> List[U8] ! String {
 		if nonce.Len() == 12 {
+			if let .Some(fc) = self.fastInner {
+				let empty: List[U8] = []
+				let out = List[U8].WithCapacity(plaintext.Len() + 16)
+				// SAFETY: `WithCapacity` allocated `plaintext.Len() + 16` bytes and `SealPartsInto` overwrites every byte.
+				unsafe {
+					out.SetLen(plaintext.Len() + 16)
+				}
+				fc.SealPartsInto(nonce.AsSlice(), plaintext.AsSlice(), empty.AsSlice(), aad.AsSlice(), out, 0)
+				return .Ok(out)
+			}
 			if let .Some(c) = self.stdInner {
 				return match c.Seal(nonce.AsSlice(), plaintext.AsSlice(), aad.AsSlice()) {
 					.Ok(v) => .Ok(v)
@@ -38,12 +67,86 @@ def AesGcmCipher {
 				}
 			}
 		}
-		self.fallback.Seal(nonce, plaintext, aad)
+		if let .Some(fb) = self.fallback {
+			return fb.Seal(nonce, plaintext, aad)
+		}
+		let fb = try crypto.AesGcmCipher.New(self.fallbackKey)
+		fb.Seal(nonce, plaintext, aad)
+	}
+
+	/// Encrypts `first || second` with 12-byte `nonce` and `aad`, writing `ciphertext || 16-byte tag`
+	/// directly into `out[outOff..outOff + first.Len() + second.Len() + 16]`.
+	/// Caller guarantees `out` has length >= `outOff + first.Len() + second.Len() + 16`.
+	fun SealPartsInto(self, nonce: Slice[U8], first: Slice[U8], second: Slice[U8], aad: Slice[U8], out: List[U8], outOff: I64) -> Unit ! String {
+		if nonce.Len() == 12 {
+			if let .Some(fc) = self.fastInner {
+				fc.SealPartsInto(nonce, first, second, aad, out, outOff)
+				return .Ok(.())
+			}
+			if let .Some(c) = self.stdInner {
+				let pt = List[U8].WithCapacity(first.Len() + second.Len())
+				if first.Len() > 0 {
+					pt.AppendSlice(first)
+				}
+				if second.Len() > 0 {
+					pt.AppendSlice(second)
+				}
+				let ct = match c.Seal(nonce, pt.AsSlice(), aad) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e.message)
+				}
+				var i: I64 = 0
+				for i < ct.Len() {
+					out.Set(outOff + i, ct[i])
+					i += 1
+				}
+				return .Ok(.())
+			}
+		}
+		let nList = List[U8].WithCapacity(nonce.Len())
+		nList.AppendSlice(nonce)
+		let pt = List[U8].WithCapacity(first.Len() + second.Len())
+		if first.Len() > 0 {
+			pt.AppendSlice(first)
+		}
+		if second.Len() > 0 {
+			pt.AppendSlice(second)
+		}
+		let aList = List[U8].WithCapacity(aad.Len())
+		aList.AppendSlice(aad)
+		let ct = match self.fallback {
+			.Some(fb) => try fb.Seal(nList, pt, aList)
+			.None => {
+				let fb = try crypto.AesGcmCipher.New(self.fallbackKey)
+				try fb.Seal(nList, pt, aList)
+			}
+		}
+		var i: I64 = 0
+		for i < ct.Len() {
+			out.Set(outOff + i, ct[i])
+			i += 1
+		}
+		.Ok(.())
 	}
 
 	/// Verifies the 16-byte authentication tag in constant time and decrypts `ciphertextWithTag`.
 	pub fun Open(self, nonce: List[U8], ciphertextWithTag: List[U8], aad: List[U8]) -> List[U8] ! String {
 		if nonce.Len() == 12 {
+			if let .Some(fc) = self.fastInner {
+				if ciphertextWithTag.Len() < 16 {
+					return .Err("crypto: AES-GCM ciphertext shorter than 16-byte tag")
+				}
+				let ptLen = ciphertextWithTag.Len() - 16
+				let out = List[U8].WithCapacity(ptLen)
+				// SAFETY: `WithCapacity` allocated `ptLen` bytes and `OpenInto` overwrites every byte on `.Ok`.
+				unsafe {
+					out.SetLen(ptLen)
+				}
+				if !fc.OpenInto(nonce.AsSlice(), ciphertextWithTag.AsSlice(), aad.AsSlice(), out) {
+					return .Err("crypto: AES-GCM tag verification failed")
+				}
+				return .Ok(out)
+			}
 			if let .Some(c) = self.stdInner {
 				return match c.Open(nonce.AsSlice(), ciphertextWithTag.AsSlice(), aad.AsSlice()) {
 					.Ok(v) => .Ok(v)
@@ -51,7 +154,60 @@ def AesGcmCipher {
 				}
 			}
 		}
-		self.fallback.Open(nonce, ciphertextWithTag, aad)
+		if let .Some(fb) = self.fallback {
+			return fb.Open(nonce, ciphertextWithTag, aad)
+		}
+		let fb = try crypto.AesGcmCipher.New(self.fallbackKey)
+		fb.Open(nonce, ciphertextWithTag, aad)
+	}
+
+	/// Verifies the 16-byte tag and decrypts `ciphertextWithTag` directly into `out[0..ctLen-16]`.
+	/// On success sets `out`'s length to `ciphertextWithTag.Len() - 16`.
+	fun OpenSliceInto(self, nonce: Slice[U8], ciphertextWithTag: Slice[U8], aad: Slice[U8], out: List[U8]) -> Unit ! String {
+		if nonce.Len() == 12 {
+			if let .Some(fc) = self.fastInner {
+				if ciphertextWithTag.Len() < 16 {
+					return .Err("crypto: AES-GCM ciphertext shorter than 16-byte tag")
+				}
+				let ptLen = ciphertextWithTag.Len() - 16
+				out.Clear()
+				out.Reserve(ptLen)
+				// SAFETY: `Reserve(ptLen)` guarantees capacity >= `ptLen`, and `OpenInto` fills all `ptLen` bytes on success.
+				unsafe {
+					out.SetLen(ptLen)
+				}
+				if !fc.OpenInto(nonce, ciphertextWithTag, aad, out) {
+					out.Clear()
+					return .Err("crypto: AES-GCM tag verification failed")
+				}
+				return .Ok(.())
+			}
+			if let .Some(c) = self.stdInner {
+				let pt = match c.Open(nonce, ciphertextWithTag, aad) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e.message)
+				}
+				out.Clear()
+				out.AppendSlice(pt.AsSlice())
+				return .Ok(.())
+			}
+		}
+		let nList = List[U8].WithCapacity(nonce.Len())
+		nList.AppendSlice(nonce)
+		let ctList = List[U8].WithCapacity(ciphertextWithTag.Len())
+		ctList.AppendSlice(ciphertextWithTag)
+		let aList = List[U8].WithCapacity(aad.Len())
+		aList.AppendSlice(aad)
+		let pt = match self.fallback {
+			.Some(fb) => try fb.Open(nList, ctList, aList)
+			.None => {
+				let fb = try crypto.AesGcmCipher.New(self.fallbackKey)
+				try fb.Open(nList, ctList, aList)
+			}
+		}
+		out.Clear()
+		out.AppendSlice(pt.AsSlice())
+		.Ok(.())
 	}
 }
 
@@ -63,6 +219,16 @@ pub fun AesSboxByte(x: U8) -> U8 {
 /// One-shot AES-GCM seal (`ciphertext || tag`).
 pub fun AesGcmSeal(key: List[U8], nonce: List[U8], plaintext: List[U8], aad: List[U8]) -> List[U8] ! String {
 	if (key.Len() == 16 || key.Len() == 32) && nonce.Len() == 12 {
+		if let .Some(fc) = FastAesGcm.New(key.AsSlice()) {
+			let empty: List[U8] = []
+			let out = List[U8].WithCapacity(plaintext.Len() + 16)
+			// SAFETY: `WithCapacity` allocated `plaintext.Len() + 16` bytes and `SealPartsInto` overwrites every byte.
+			unsafe {
+				out.SetLen(plaintext.Len() + 16)
+			}
+			fc.SealPartsInto(nonce.AsSlice(), plaintext.AsSlice(), empty.AsSlice(), aad.AsSlice(), out, 0)
+			return .Ok(out)
+		}
 		var cipher = match stdcrypto.AesGcm.New(key.AsSlice()) {
 			.Ok(c) => c
 			.Err(e) => return .Err(e.message)
@@ -81,6 +247,21 @@ pub fun AesGcmSeal(key: List[U8], nonce: List[U8], plaintext: List[U8], aad: Lis
 /// One-shot AES-GCM open.
 pub fun AesGcmOpen(key: List[U8], nonce: List[U8], ciphertextWithTag: List[U8], aad: List[U8]) -> List[U8] ! String {
 	if (key.Len() == 16 || key.Len() == 32) && nonce.Len() == 12 {
+		if let .Some(fc) = FastAesGcm.New(key.AsSlice()) {
+			if ciphertextWithTag.Len() < 16 {
+				return .Err("crypto: AES-GCM ciphertext shorter than 16-byte tag")
+			}
+			let ptLen = ciphertextWithTag.Len() - 16
+			let out = List[U8].WithCapacity(ptLen)
+			// SAFETY: `WithCapacity` allocated `ptLen` bytes and `OpenInto` overwrites every byte on success.
+			unsafe {
+				out.SetLen(ptLen)
+			}
+			if !fc.OpenInto(nonce.AsSlice(), ciphertextWithTag.AsSlice(), aad.AsSlice(), out) {
+				return .Err("crypto: AES-GCM tag verification failed")
+			}
+			return .Ok(out)
+		}
 		var cipher = match stdcrypto.AesGcm.New(key.AsSlice()) {
 			.Ok(c) => c
 			.Err(e) => return .Err(e.message)

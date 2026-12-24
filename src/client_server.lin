@@ -266,6 +266,9 @@ def TlsClient {
 			writeCipherBox: [writeAppCipher]
 			readSecret: ks.serverAppTrafficSecret
 			writeSecret: ks.clientAppTrafficSecret
+			readHdrBuf: List[U8].WithCapacity(5)
+			readCtBuf: List[U8].WithCapacity(MAX_TLS_CIPHERTEXT_LEN)
+			writeRecBuf: List[U8].WithCapacity(5 + MAX_TLS_PLAINTEXT_LEN + 1 + 16)
 			appBuf: emptyApp
 			appOff: 0
 			hsBuf: emptyHs
@@ -507,6 +510,9 @@ def TlsServer {
 			writeCipherBox: [writeAppCipher]
 			readSecret: ks.clientAppTrafficSecret
 			writeSecret: ks.serverAppTrafficSecret
+			readHdrBuf: List[U8].WithCapacity(5)
+			readCtBuf: List[U8].WithCapacity(MAX_TLS_CIPHERTEXT_LEN)
+			writeRecBuf: List[U8].WithCapacity(5 + MAX_TLS_PLAINTEXT_LEN + 1 + 16)
 			appBuf: emptyApp
 			appOff: 0
 			hsBuf: emptyHs

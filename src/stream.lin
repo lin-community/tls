@@ -82,6 +82,38 @@ def WireReader {
 		.Ok(out)
 	}
 
+	fun ReadExactInto(var self, n: I64, dst: List[U8]) -> Unit ! String {
+		if n < 0 { return .Err("tls: negative wire read length") }
+		let target = self.off + n
+		for self.buf.Len() < target {
+			self.Compact()
+			let need = target - self.buf.Len()
+			let maxRead = if need > 16384 { need } else { 16384 }
+			var tcp = self.tcp
+			let got = match tcp.Read(self.buf, maxRead) {
+				.Ok(n2) => n2
+				.Err(e) => return .Err("tls: tcp read failed: " + e.ToString())
+			}
+			if got == 0 { return .Err("tls: unexpected EOF on TCP stream") }
+		}
+		dst.Clear()
+		dst.AppendSlice(self.buf.AsSlice()[self.off..self.off + n])
+		self.off += n
+		self.Compact()
+		.Ok(.())
+	}
+
+	fun ReadRawRecordInto(var self, hdr: List[U8], payload: List[U8]) -> U8 ! String {
+		try self.ReadExactInto(5, hdr)
+		let contentType = hdr[0]
+		let recLen = ReadBeU16(hdr, 3)
+		if recLen > MAX_TLS_CIPHERTEXT_LEN {
+			return .Err("tls: record_overflow (record length " + recLen.ToString() + ")")
+		}
+		try self.ReadExactInto(recLen, payload)
+		.Ok(contentType)
+	}
+
 	fun ReadRawRecord(var self) -> RawTlsRecord ! String {
 		let hdr = try self.ReadExact(5)
 		let contentType = hdr[0]
@@ -227,6 +259,9 @@ pub struct TlsStream {
 	writeCipherBox: List[RecordCipher]
 	readSecret: List[U8]
 	writeSecret: List[U8]
+	readHdrBuf: List[U8]
+	readCtBuf: List[U8]
+	writeRecBuf: List[U8]
 	appBuf: List[U8]
 	appOff: I64
 	hsBuf: List[U8]
@@ -369,8 +404,8 @@ def TlsStream {
 				return .Ok(empty)
 			}
 			// Only encrypted close_notify is a clean EOF; an abrupt TCP close/truncation or plaintext alert is an error.
-			let rec = try self.wire.ReadRawRecord()
-			if rec.contentType == CONTENT_CHANGE_CIPHER_SPEC {
+			let recType = try self.wire.ReadRawRecordInto(self.readHdrBuf, self.readCtBuf)
+			if recType == CONTENT_CHANGE_CIPHER_SPEC {
 				consecutiveCcs += 1
 				if consecutiveCcs > 2 {
 					return .Err("tls: unexpected_message: too many consecutive ChangeCipherSpec records")
@@ -378,32 +413,33 @@ def TlsStream {
 				continue
 			}
 			consecutiveCcs = 0
-			if rec.contentType == CONTENT_ALERT {
+			if recType == CONTENT_ALERT {
 				return .Err("tls: unexpected_message: plaintext alert received after handshake")
 			}
-			if rec.contentType != CONTENT_APPLICATION_DATA {
-				return .Err("tls: unexpected record type " + (rec.contentType as I64).ToString())
+			if recType != CONTENT_APPLICATION_DATA {
+				return .Err("tls: unexpected record type " + (recType as I64).ToString())
 			}
-			let dec = try self.readCipher.DecryptRecord(rec.header, rec.payload)
-			if dec.contentType == CONTENT_APPLICATION_DATA {
-				if dec.payload.Len() > 0 {
-					self.appBuf = dec.payload
+			let decBuf = List[U8].WithCapacity(self.readCtBuf.Len())
+			let innerType = try self.readCipher.DecryptRecordInto(self.readHdrBuf.AsSlice(), self.readCtBuf.AsSlice(), decBuf)
+			if innerType == CONTENT_APPLICATION_DATA {
+				if decBuf.Len() > 0 {
+					self.appBuf = decBuf
 					self.appOff = 0
 				}
-			} else if dec.contentType == CONTENT_HANDSHAKE {
-				try self.ProcessPostHandshake(dec.payload)
-			} else if dec.contentType == CONTENT_ALERT {
-				if dec.payload.Len() >= 2 && dec.payload[1] == ALERT_CLOSE_NOTIFY {
+			} else if innerType == CONTENT_HANDSHAKE {
+				try self.ProcessPostHandshake(decBuf)
+			} else if innerType == CONTENT_ALERT {
+				if decBuf.Len() >= 2 && decBuf[1] == ALERT_CLOSE_NOTIFY {
 					self.eof = true
 					let empty: List[U8] = []
 					return .Ok(empty)
 				}
-				if dec.payload.Len() >= 2 {
-					return .Err("tls: peer alert: " + AlertDescriptionName(dec.payload[1]))
+				if decBuf.Len() >= 2 {
+					return .Err("tls: peer alert: " + AlertDescriptionName(decBuf[1]))
 				}
 				return .Err("tls: peer sent encrypted alert")
 			} else {
-				return .Err("tls: unexpected inner content type " + (dec.contentType as I64).ToString())
+				return .Err("tls: unexpected inner content type " + (innerType as I64).ToString())
 			}
 		}
 
@@ -461,25 +497,31 @@ def TlsStream {
 		var wc = self.writeCipherBox[0]
 		var off1: I64 = 0
 		var off2: I64 = 0
+		let empty: List[U8] = []
 		for off1 < first.Len() || off2 < second.Len() {
-			let inner = List[U8].WithCapacity(MAX_TLS_PLAINTEXT_LEN + 1)
-			var room = MAX_TLS_PLAINTEXT_LEN
-			if off1 < first.Len() && room > 0 {
-				let remain = first.Len() - off1
-				let take = if remain < room { remain } else { room }
-				inner.AppendSlice(first[off1..off1 + take])
-				off1 += take
-				room -= take
+			let rem1 = first.Len() - off1
+			let rem2 = second.Len() - off2
+			let take1 = if rem1 <= 0 {
+				0
+			} else if rem1 < MAX_TLS_PLAINTEXT_LEN {
+				rem1
+			} else {
+				MAX_TLS_PLAINTEXT_LEN
 			}
-			if off2 < second.Len() && room > 0 {
-				let remain = second.Len() - off2
-				let take = if remain < room { remain } else { room }
-				inner.AppendSlice(second[off2..off2 + take])
-				off2 += take
+			let room2 = MAX_TLS_PLAINTEXT_LEN - take1
+			let take2 = if rem2 <= 0 || room2 <= 0 {
+				0
+			} else if rem2 < room2 {
+				rem2
+			} else {
+				room2
 			}
-			inner.Push(CONTENT_APPLICATION_DATA)
-			let rec = try SealInnerRecord(wc.suite, wc.aesCipher, wc.chachaKey, wc.iv, wc.seqBox, inner)
-			try SendAllTcp(self.wire.tcp, rec)
+			let s1 = if take1 > 0 { first[off1..off1 + take1] } else { empty.AsSlice() }
+			let s2 = if take2 > 0 { second[off2..off2 + take2] } else { empty.AsSlice() }
+			try SealInnerPartsInto(wc.suite, wc.aesCipher, wc.chachaKey, wc.iv, wc.seqBox, CONTENT_APPLICATION_DATA, s1, s2, self.writeRecBuf)
+			try SendAllTcp(self.wire.tcp, self.writeRecBuf)
+			off1 += take1
+			off2 += take2
 		}
 		.Ok(.())
 	}

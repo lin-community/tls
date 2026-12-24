@@ -1,0 +1,326 @@
+@file:When(BuildTarget.IS_TEST)
+
+import crypto
+import std.crypto as stdcrypto
+import std.testing
+
+fun TestWave4aSeqBytes(n: I64, seed: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push((i * 73 + seed * 19 + 7 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestAesGcmLazyFallbackAndFastCrossCheck(t: ^testing.Test) {
+	let key16 = TestWave4aSeqBytes(16, 1)
+	let key24 = TestWave4aSeqBytes(24, 2)
+	let key32 = TestWave4aSeqBytes(32, 3)
+
+	// AES-128 & AES-256 must skip eager software fallback table allocation.
+	let c128 = match AesGcmCipher.New(key16) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("AesGcmCipher.New(16) failed: " + e)
+			return
+		}
+	}
+	t.Assert(c128.stdInner != .None, "AES-128 must initialize stdInner")
+	t.Assert(c128.fallback == .None, "AES-128 must keep software fallback lazy (.None)")
+
+	let c256 = match AesGcmCipher.New(key32) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("AesGcmCipher.New(32) failed: " + e)
+			return
+		}
+	}
+	t.Assert(c256.stdInner != .None, "AES-256 must initialize stdInner")
+	t.Assert(c256.fallback == .None, "AES-256 must keep software fallback lazy (.None)")
+
+	// AES-192 initializes software fallback immediately.
+	let c192 = match AesGcmCipher.New(key24) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("AesGcmCipher.New(24) failed: " + e)
+			return
+		}
+	}
+	t.Assert(c192.stdInner == .None, "AES-192 must not initialize stdInner")
+	t.Assert(c192.fallback != .None, "AES-192 must initialize software fallback")
+
+	// Cross-check AES-128 and AES-256 FastAesGcm against std.crypto.AesGcm across sizes & AAD alignments.
+	let nonce = TestWave4aSeqBytes(12, 9)
+	let sizes: List[I64] = [0, 1, 15, 16, 17, 31, 32, 48, 1024, 16384]
+	let aadSizes: List[I64] = [0, 1, 5, 16, 20]
+	for k in [key16, key32] {
+		let fastC = match AesGcmCipher.New(k) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		let refC = match stdcrypto.AesGcm.New(k.AsSlice()) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail(e.message)
+				return
+			}
+		}
+		for sz in sizes {
+			let pt = TestWave4aSeqBytes(sz, sz + k.Len())
+			for asz in aadSizes {
+				let aad = TestWave4aSeqBytes(asz, asz + 11)
+				let got = match fastC.Seal(nonce, pt, aad) {
+					.Ok(v) => v
+					.Err(e) => {
+						t.Fail("fast Seal failed: " + e)
+						return
+					}
+				}
+				let want = match refC.Seal(nonce.AsSlice(), pt.AsSlice(), aad.AsSlice()) {
+					.Ok(v) => v
+					.Err(e) => {
+						t.Fail("std Seal failed: " + e.message)
+						return
+					}
+				}
+				t.Assert(ConstantTimeEqual(got, want), "AES-GCM Seal mismatch for key=" + k.Len().ToString() + " sz=" + sz.ToString() + " aad=" + asz.ToString())
+				let dec = match fastC.Open(nonce, got, aad) {
+					.Ok(v) => v
+					.Err(e) => {
+						t.Fail("fast Open failed: " + e)
+						return
+					}
+				}
+				t.Assert(ConstantTimeEqual(dec, pt), "AES-GCM Open round-trip mismatch")
+				// Tamper tag
+				let bad = CloneBytes(got)
+				bad.Set(bad.Len() - 1, bad[bad.Len() - 1] ^ 0x80u8)
+				if let .Ok(_) = fastC.Open(nonce, bad, aad) {
+					t.Fail("tampered AES-GCM tag must fail")
+				}
+			}
+		}
+	}
+
+	// Non-12B nonce lazy fallback on AES-128 cipher must still work cleanly.
+	let nonce8 = TestWave4aSeqBytes(8, 5)
+	let ptSmall = TestWave4aSeqBytes(37, 6)
+	let aadSmall = TestWave4aSeqBytes(13, 7)
+	let ct8 = match c128.Seal(nonce8, ptSmall, aadSmall) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("lazy 8B nonce Seal failed: " + e)
+			return
+		}
+	}
+	let pt8 = match c128.Open(nonce8, ct8, aadSmall) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("lazy 8B nonce Open failed: " + e)
+			return
+		}
+	}
+	t.Assert(ConstantTimeEqual(pt8, ptSmall), "lazy 8B nonce round-trip mismatch")
+
+	// AES-192 round-trip + tamper check.
+	let ct192 = match c192.Seal(nonce, ptSmall, aadSmall) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("AES-192 Seal failed: " + e)
+			return
+		}
+	}
+	let pt192 = match c192.Open(nonce, ct192, aadSmall) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("AES-192 Open failed: " + e)
+			return
+		}
+	}
+	t.Assert(ConstantTimeEqual(pt192, ptSmall), "AES-192 round-trip mismatch")
+}
+
+@Test
+fun TestX25519BaseAndEd25519SignFe51CrossCheckAndTorsionVerify(t: ^testing.Test) {
+	// Cross-check X25519Base against std.crypto.X25519Basepoint across multiple scalars.
+	var sIdx: I64 = 0
+	for sIdx < 6 {
+		let scalar = TestWave4aSeqBytes(32, sIdx + 10)
+		let got = match X25519Base(scalar) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("X25519Base failed: " + e)
+				return
+			}
+		}
+		var sArr: Array[U8, 32] = Array.Zero()
+		var i: I64 = 0
+		for i < 32 {
+			sArr[i] = scalar[i]
+			i += 1
+		}
+		let want = Array32ToList(stdcrypto.X25519Basepoint(sArr))
+		t.Assert(ConstantTimeEqual(got, want), "X25519Base mismatch for scalar index " + sIdx.ToString())
+		sIdx += 1
+	}
+
+	// RFC 8032 §7.1 test vectors 1, 2, 3 cross-check for Ed25519Sign (both 32B seed & 64B expanded key).
+	let seeds: List[String] = ["9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b44ad22"]
+	let msgs: List[String] = ["", "72", "af82"]
+	var vIdx: I64 = 0
+	for vIdx < seeds.Len() {
+		let seed = match HexToBytes(seeds[vIdx]) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		let msg = match HexToBytes(msgs[vIdx]) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		let kp = match Ed25519KeyPairFromSeed(seed) {
+			.Ok(k) => k
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		var seedArr: Array[U8, 32] = Array.Zero()
+		var i: I64 = 0
+		for i < 32 {
+			seedArr[i] = seed[i]
+			i += 1
+		}
+		let wantSig = Array64ToList(stdcrypto.Ed25519Sign(seedArr, msg.AsSlice()))
+		let got32 = match Ed25519Sign(seed, msg) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("Ed25519Sign(32B) failed: " + e)
+				return
+			}
+		}
+		let got64 = match Ed25519Sign(kp.privateKey, msg) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("Ed25519Sign(64B) failed: " + e)
+				return
+			}
+		}
+		t.Assert(ConstantTimeEqual(got32, wantSig), "Ed25519Sign(32B) mismatch on vector " + vIdx.ToString())
+		t.Assert(ConstantTimeEqual(got64, wantSig), "Ed25519Sign(64B) mismatch on vector " + vIdx.ToString())
+		t.Assert(Ed25519Verify(kp.publicKey, msg, got32), "Ed25519Verify failed on valid signature")
+		// Flip 1 bit of signature -> must reject
+		let badSig = CloneBytes(got32)
+		badSig.Set(63, badSig[63] ^ 0x01u8)
+		t.Assert(!Ed25519Verify(kp.publicKey, msg, badSig), "Ed25519Verify must reject flipped bit")
+		vIdx += 1
+	}
+
+	// Adversarial small-order / torsion point checks on Ed25519Verify (must ALL be rejected).
+	let smallOrderHex: List[String] = ["0000000000000000000000000000000000000000000000000000000000000000", "0100000000000000000000000000000000000000000000000000000000000000", "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"]
+	let emptyMsg: List[U8] = []
+	for ptHex in smallOrderHex {
+		let pt = match HexToBytes(ptHex) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		// Forge signature with R = pt, S = 0
+		let forged = ConcatBytes(pt, ZeroBytes(32))
+		t.Assert(!Ed25519Verify(pt, emptyMsg, forged), "Ed25519Verify must reject small-order A/R: " + ptHex)
+		// Also test valid A with small-order R
+		let validSeed = match HexToBytes(seeds[0]) {
+			.Ok(v) => v
+			.Err(_) => return
+		}
+		let validKp = match Ed25519KeyPairFromSeed(validSeed) {
+			.Ok(k) => k
+			.Err(_) => return
+		}
+		t.Assert(!Ed25519Verify(validKp.publicKey, emptyMsg, forged), "Ed25519Verify must reject small-order R: " + ptHex)
+		// Also verify crypto.Ed25519Verify agrees
+		t.Assert(!crypto.Ed25519Verify(pt, emptyMsg, forged), "crypto.Ed25519Verify must reject small-order")
+	}
+
+	// Non-canonical S >= L must be rejected.
+	let seed0 = match HexToBytes(seeds[0]) {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	let kp0 = match Ed25519KeyPairFromSeed(seed0) {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let nonCanonL = match HexToBytes("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010") {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	let sigNonCanon = ConcatBytes(SliceBytes(kp0.publicKey, 0, 32), nonCanonL)
+	t.Assert(!Ed25519Verify(kp0.publicKey, emptyMsg, sigNonCanon), "Ed25519Verify must reject S == L")
+}
+
+@Test
+fun TestRecordCipherReuseBuffersAndParts(t: ^testing.Test) {
+	let suites: List[CipherSuite] = [.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256]
+	for suite in suites {
+		let secret = ZeroBytes(suite.Hash().DigestLen())
+		secret.Set(0, 0x77u8)
+		var enc = match RecordCipher.FromTrafficSecret(suite, secret) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		var dec = match RecordCipher.FromTrafficSecret(suite, secret) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		let recBuf = List[U8].WithCapacity(5 + MAX_TLS_PLAINTEXT_LEN + 1 + 16)
+		let decBuf = List[U8].WithCapacity(MAX_TLS_PLAINTEXT_LEN + 1)
+		let part1 = TestWave4aSeqBytes(100, 1)
+		let part2 = TestWave4aSeqBytes(16284, 2)
+		var iter: I64 = 0
+		for iter < 4 {
+			match SealInnerPartsInto(enc.suite, enc.aesCipher, enc.chachaKey, enc.iv, enc.seqBox, CONTENT_APPLICATION_DATA, part1.AsSlice(), part2.AsSlice(), recBuf) {
+				.Ok(_) => {}
+				.Err(e) => {
+					t.Fail(e)
+					return
+				}
+			}
+			let hdr = recBuf.AsSlice()[0..5]
+			let ct = recBuf.AsSlice()[5..recBuf.Len()]
+			let innerType = match dec.DecryptRecordInto(hdr, ct, decBuf) {
+				.Ok(ty) => ty
+				.Err(e) => {
+					t.Fail(e)
+					return
+				}
+			}
+			t.Assert(innerType == CONTENT_APPLICATION_DATA, "inner content type mismatch")
+			t.Equal(decBuf.Len(), 16384)
+			t.Assert(ConstantTimeEqual(SliceBytes(decBuf, 0, 100), part1), "part1 mismatch")
+			t.Assert(ConstantTimeEqual(SliceBytes(decBuf, 100, 16384), part2), "part2 mismatch")
+			iter += 1
+		}
+		t.Assert(enc.SequenceNumber() == 4u64, "enc seq mismatch")
+		t.Assert(dec.SequenceNumber() == 4u64, "dec seq mismatch")
+	}
+}

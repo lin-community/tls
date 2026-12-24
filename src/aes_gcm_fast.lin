@@ -1,0 +1,379 @@
+//! Hardware-accelerated zero-allocation AES-128/256-GCM over `core.cpu`
+//! (`AES-NI` / `ARMv8 AES` + `PCLMULQDQ` / `PMULL`) using reflected GHASH
+//! (Gueron's algorithm: 3 carry-less multiplies per block, zero per-block bit-reversal,
+//! zero per-block round-key copies).
+
+import core.bits
+import core.cpu
+import core.mem
+
+const FAST_AES_SBOX: Array[U8, 256] = [0x63u8, 0x7cu8, 0x77u8, 0x7bu8, 0xf2u8, 0x6bu8, 0x6fu8, 0xc5u8, 0x30u8, 0x01u8, 0x67u8, 0x2bu8, 0xfeu8, 0xd7u8, 0xabu8, 0x76u8, 0xcau8, 0x82u8, 0xc9u8, 0x7du8, 0xfau8, 0x59u8, 0x47u8, 0xf0u8, 0xadu8, 0xd4u8, 0xa2u8, 0xafu8, 0x9cu8, 0xa4u8, 0x72u8, 0xc0u8, 0xb7u8, 0xfdu8, 0x93u8, 0x26u8, 0x36u8, 0x3fu8, 0xf7u8, 0xccu8, 0x34u8, 0xa5u8, 0xe5u8, 0xf1u8, 0x71u8, 0xd8u8, 0x31u8, 0x15u8, 0x04u8, 0xc7u8, 0x23u8, 0xc3u8, 0x18u8, 0x96u8, 0x05u8, 0x9au8, 0x07u8, 0x12u8, 0x80u8, 0xe2u8, 0xebu8, 0x27u8, 0xb2u8, 0x75u8, 0x09u8, 0x83u8, 0x2cu8, 0x1au8, 0x1bu8, 0x6eu8, 0x5au8, 0xa0u8, 0x52u8, 0x3bu8, 0xd6u8, 0xb3u8, 0x29u8, 0xe3u8, 0x2fu8, 0x84u8, 0x53u8, 0xd1u8, 0x00u8, 0xedu8, 0x20u8, 0xfcu8, 0xb1u8, 0x5bu8, 0x6au8, 0xcbu8, 0xbeu8, 0x39u8, 0x4au8, 0x4cu8, 0x58u8, 0xcfu8, 0xd0u8, 0xefu8, 0xaau8, 0xfbu8, 0x43u8, 0x4du8, 0x33u8, 0x85u8, 0x45u8, 0xf9u8, 0x02u8, 0x7fu8, 0x50u8, 0x3cu8, 0x9fu8, 0xa8u8, 0x51u8, 0xa3u8, 0x40u8, 0x8fu8, 0x92u8, 0x9du8, 0x38u8, 0xf5u8, 0xbcu8, 0xb6u8, 0xdau8, 0x21u8, 0x10u8, 0xffu8, 0xf3u8, 0xd2u8, 0xcdu8, 0x0cu8, 0x13u8, 0xecu8, 0x5fu8, 0x97u8, 0x44u8, 0x17u8, 0xc4u8, 0xa7u8, 0x7eu8, 0x3du8, 0x64u8, 0x5du8, 0x19u8, 0x73u8, 0x60u8, 0x81u8, 0x4fu8, 0xdcu8, 0x22u8, 0x2au8, 0x90u8, 0x88u8, 0x46u8, 0xeeu8, 0xb8u8, 0x14u8, 0xdeu8, 0x5eu8, 0x0bu8, 0xdbu8, 0xe0u8, 0x32u8, 0x3au8, 0x0au8, 0x49u8, 0x06u8, 0x24u8, 0x5cu8, 0xc2u8, 0xd3u8, 0xacu8, 0x62u8, 0x91u8, 0x95u8, 0xe4u8, 0x79u8, 0xe7u8, 0xc8u8, 0x37u8, 0x6du8, 0x8du8, 0xd5u8, 0x4eu8, 0xa9u8, 0x6cu8, 0x56u8, 0xf4u8, 0xeau8, 0x65u8, 0x7au8, 0xaeu8, 0x08u8, 0xbau8, 0x78u8, 0x25u8, 0x2eu8, 0x1cu8, 0xa6u8, 0xb4u8, 0xc6u8, 0xe8u8, 0xddu8, 0x74u8, 0x1fu8, 0x4bu8, 0xbdu8, 0x8bu8, 0x8au8, 0x70u8, 0x3eu8, 0xb5u8, 0x66u8, 0x48u8, 0x03u8, 0xf6u8, 0x0eu8, 0x61u8, 0x35u8, 0x57u8, 0xb9u8, 0x86u8, 0xc1u8, 0x1du8, 0x9eu8, 0xe1u8, 0xf8u8, 0x98u8, 0x11u8, 0x69u8, 0xd9u8, 0x8eu8, 0x94u8, 0x9bu8, 0x1eu8, 0x87u8, 0xe9u8, 0xceu8, 0x55u8, 0x28u8, 0xdfu8, 0x8cu8, 0xa1u8, 0x89u8, 0x0du8, 0xbfu8, 0xe6u8, 0x42u8, 0x68u8, 0x41u8, 0x99u8, 0x2du8, 0x0fu8, 0xb0u8, 0x54u8, 0xbbu8, 0x16u8]
+
+const FAST_AES_RCON: Array[U8, 10] = [0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x20u8, 0x40u8, 0x80u8, 0x1bu8, 0x36u8]
+
+/// Returns `true` when hardware AES + carry-less multiply instructions are available.
+@NoGC
+fun FastAesGcmSupported() -> Bool {
+	BuildTarget.ARCH == .X86_64 && cpu.Has(.Aes) && cpu.Has(.Pclmulqdq) || BuildTarget.ARCH == .AArch64 && cpu.Has(.Aes) && cpu.Has(.Pmull)
+}
+
+@NoGC
+fun FastAesExpandKey(key: Slice[U8]) -> Array[U8, 240] {
+	var rk: Array[U8, 240] = Array.Zero()
+	let nk = key.Len() / 4
+	let nr = nk + 6
+	let totalBytes = (nr + 1) * 16
+	var i: I64 = 0
+	for i < key.Len() {
+		rk[i] = key[i]
+		i += 1
+	}
+	var bytesGen = key.Len()
+	var rconIdx: I64 = 0
+	for bytesGen < totalBytes {
+		var t0 = rk[bytesGen - 4]
+		var t1 = rk[bytesGen - 3]
+		var t2 = rk[bytesGen - 2]
+		var t3 = rk[bytesGen - 1]
+		if bytesGen % (nk * 4) == 0 {
+			let tmp = t0
+			t0 = FAST_AES_SBOX[t1 as I64] ^ FAST_AES_RCON[rconIdx]
+			t1 = FAST_AES_SBOX[t2 as I64]
+			t2 = FAST_AES_SBOX[t3 as I64]
+			t3 = FAST_AES_SBOX[tmp as I64]
+			rconIdx += 1
+		} else if nk == 8 && bytesGen % 32 == 16 {
+			t0 = FAST_AES_SBOX[t0 as I64]
+			t1 = FAST_AES_SBOX[t1 as I64]
+			t2 = FAST_AES_SBOX[t2 as I64]
+			t3 = FAST_AES_SBOX[t3 as I64]
+		}
+		let prev = bytesGen - nk * 4
+		rk[bytesGen] = rk[prev] ^ t0
+		rk[bytesGen + 1] = rk[prev + 1] ^ t1
+		rk[bytesGen + 2] = rk[prev + 2] ^ t2
+		rk[bytesGen + 3] = rk[prev + 3] ^ t3
+		bytesGen += 4
+	}
+	rk
+}
+
+/// Hardware AES block encryption taking round keys by pointer (zero 240-byte copy per block).
+@NoGC
+@Inline
+fun FastAesEncBlockPtr(rkp: *U8, nr: I64, inBlk: *U8, outBlk: *U8) {
+	// SAFETY: Caller guarantees `rkp` points to >= (nr + 1) * 16 bytes, `inBlk` and `outBlk` point to >= 16 bytes, and `FastAesGcmSupported()` is true.
+	unsafe {
+		let in64 = inBlk as *U64
+		let rk0 = rkp as *U64
+		let out64 = outBlk as *U64
+		out64[0] = in64[0] ^ rk0[0]
+		out64[1] = in64[1] ^ rk0[1]
+		var r: I64 = 1
+		for r < nr {
+			cpu.AesEncRound(outBlk, rkp + r * 16, outBlk)
+			r += 1
+		}
+		cpu.AesEncLastRound(outBlk, rkp + nr * 16, outBlk)
+	}
+}
+
+/// Reflected GF(2^128) GHASH multiply: `(yHi:yLo) = (yHi:yLo) * (hHi:hLo) mod (x^128 + x^7 + x^2 + x + 1)`
+/// using Karatsuba (3 `Clmul64` ops) + reflected reduction (zero per-block `ReverseBits64`).
+@NoGC
+@Inline
+fun FastGhashMul(var yLo: U64, var yHi: U64, hLo: U64, hHi: U64, hXor: U64) {
+	var t0Lo: U64 = 0u64
+	var t0Hi: U64 = 0u64
+	var t1Lo: U64 = 0u64
+	var t1Hi: U64 = 0u64
+	var t2Lo: U64 = 0u64
+	var t2Hi: U64 = 0u64
+	// SAFETY: Output pointers refer to stack-local `U64` variables; `FastAesGcmSupported()` guarantees hardware CLMUL/PMULL.
+	unsafe {
+		cpu.Clmul64(yLo, hLo, &t0Lo, &t0Hi)
+		cpu.Clmul64(yHi, hHi, &t1Lo, &t1Hi)
+		cpu.Clmul64(yLo ^ yHi, hXor, &t2Lo, &t2Hi)
+	}
+	let mLo = t2Lo ^ t0Lo ^ t1Lo
+	let mHi = t2Hi ^ t0Hi ^ t1Hi
+	let p0 = t0Lo
+	let p1 = t0Hi ^ mLo
+	let p2 = t1Lo ^ mHi
+	let p3 = t1Hi
+
+	// Shift 256-bit product left by 1 bit: rev_255(Y_std * H_std) = (Y_be * H_be) << 1
+	let r3 = p3 << 1u64 | p2 >> 63u64
+	let r2 = p2 << 1u64 | p1 >> 63u64
+	let r1 = p1 << 1u64 | p0 >> 63u64
+	let r0 = p0 << 1u64
+
+	// Reduce lower 128 bits (r1:r0) modulo Q(x) = 1 + x^121 + x^126 + x^127 + x^128
+	let a1 = r1 ^ r0 << 63u64 ^ r0 << 62u64 ^ r0 << 57u64
+	let a2 = r2 ^ r0 ^ r0 >> 1u64 ^ r0 >> 2u64 ^ r0 >> 7u64
+	yLo = a2 ^ a1 << 63u64 ^ a1 << 62u64 ^ a1 << 57u64
+	yHi = r3 ^ a1 ^ a1 >> 1u64 ^ a1 >> 2u64 ^ a1 >> 7u64
+}
+
+struct FastGhashState {
+	lo: U64
+	hi: U64
+}
+
+@NoGC
+fun FastGhashSlice(state: FastGhashState, hLo: U64, hHi: U64, hXor: U64, data: Slice[U8]) -> FastGhashState {
+	var yLo = state.lo
+	var yHi = state.hi
+	let n = data.Len()
+	var off: I64 = 0
+	for off + 16 <= n {
+		let hi = bits.ReadU64BE(data, off) ?? 0u64
+		let lo = bits.ReadU64BE(data, off + 8) ?? 0u64
+		yHi ^= hi
+		yLo ^= lo
+		FastGhashMul(var yLo, var yHi, hLo, hHi, hXor)
+		off += 16
+	}
+	if off < n {
+		var tail: Array[U8, 16] = Array.Zero()
+		var i: I64 = 0
+		for off + i < n {
+			tail[i] = data[off + i]
+			i += 1
+		}
+		let hi = bits.ReadU64BE(tail.AsSlice(), 0) ?? 0u64
+		let lo = bits.ReadU64BE(tail.AsSlice(), 8) ?? 0u64
+		yHi ^= hi
+		yLo ^= lo
+		FastGhashMul(var yLo, var yHi, hLo, hHi, hXor)
+	}
+	FastGhashState{ lo: yLo; hi: yHi }
+}
+
+/// Hardware AES-128/256-GCM context supporting zero-allocation `SealInto` and `OpenInto`.
+pub struct FastAesGcm {
+	roundKeys: Array[U8, 240]
+	nr: I64
+	hLo: U64
+	hHi: U64
+	hXor: U64
+}
+
+def FastAesGcm {
+	pub fun New(key: Slice[U8]) -> ?FastAesGcm {
+		if !FastAesGcmSupported() { return .None }
+		let klen = key.Len()
+		if klen != 16 && klen != 32 { return .None }
+		let nr = klen / 4 + 6
+		var rk = FastAesExpandKey(key)
+		var zeroBlk: Array[U8, 16] = Array.Zero()
+		var hBlk: Array[U8, 16] = Array.Zero()
+		// SAFETY: `rk` is 240 bytes (>= (nr+1)*16), `zeroBlk` and `hBlk` are 16 bytes, and `FastAesGcmSupported()` was verified above.
+		unsafe {
+			FastAesEncBlockPtr(rk.AsPtr(), nr, zeroBlk.AsPtr(), hBlk.AsPtr())
+		}
+		let hHi = bits.ReadU64BE(hBlk.AsSlice(), 0) ?? 0u64
+		let hLo = bits.ReadU64BE(hBlk.AsSlice(), 8) ?? 0u64
+		.Some(FastAesGcm{
+			roundKeys: rk
+			nr: nr
+			hLo: hLo
+			hHi: hHi
+			hXor: hLo ^ hHi
+		})
+	}
+
+	/// Encrypts `first || second` using 12-byte `nonce` and `aad`, writing `ciphertext || 16-byte tag`
+	/// directly into `out[outOff..outOff + first.Len() + second.Len() + 16]` (zero heap allocations).
+	/// Caller guarantees `out` has capacity and length >= `outOff + first.Len() + second.Len() + 16`.
+	@NoGC
+	pub fun SealPartsInto(self, nonce: Slice[U8], first: Slice[U8], second: Slice[U8], aad: Slice[U8], out: List[U8], outOff: I64) {
+		var rk = self.roundKeys
+		let nr = self.nr
+		// SAFETY: `rk` is a 240-byte stack array valid for the entire function.
+		let rkp = unsafe { rk.AsPtr() }
+		var j0: Array[U8, 16] = Array.Zero()
+		var i: I64 = 0
+		for i < 12 {
+			j0[i] = nonce[i]
+			i += 1
+		}
+		j0[15] = 1u8
+		var ctr = j0
+		var ctrVal: U32 = 1u32
+		var ks: Array[U8, 16] = Array.Zero()
+		let len1 = first.Len()
+		let len2 = second.Len()
+		let totalPt = len1 + len2
+
+		let g0 = FastGhashSlice(FastGhashState{ lo: 0u64; hi: 0u64 }, self.hLo, self.hHi, self.hXor, aad)
+		var yLo = g0.lo
+		var yHi = g0.hi
+
+		var pos: I64 = 0
+		// SAFETY: Caller guarantees `out` has length >= `outOff + totalPt + 16`; `fixed` pins `out`'s buffer.
+		unsafe {
+			fixed (out) {
+				let op = out.AsPtr() + outOff
+				for pos < totalPt {
+					ctrVal += 1u32
+					ctr[12] = (ctrVal >> 24u32) as U8
+					ctr[13] = (ctrVal >> 16u32) as U8
+					ctr[14] = (ctrVal >> 8u32) as U8
+					ctr[15] = ctrVal as U8
+					FastAesEncBlockPtr(rkp, nr, ctr.AsPtr(), ks.AsPtr())
+					let take = if totalPt - pos < 16 { totalPt - pos } else { 16 }
+					if pos + 16 <= len1 {
+						// Fast full-block path from `first`
+						fixed (first) {
+							let fp = (first.AsPtr() + pos) as *U64
+							let kp = ks.AsPtr() as *U64
+							let dst64 = (op + pos) as *U64
+							dst64[0] = fp[0] ^ kp[0]
+							dst64[1] = fp[1] ^ kp[1]
+						}
+					} else if pos >= len1 && pos + 16 <= totalPt {
+						// Fast full-block path from `second`
+						fixed (second) {
+							let sp = (second.AsPtr() + (pos - len1)) as *U64
+							let kp = ks.AsPtr() as *U64
+							let dst64 = (op + pos) as *U64
+							dst64[0] = sp[0] ^ kp[0]
+							dst64[1] = sp[1] ^ kp[1]
+						}
+					} else {
+						var j: I64 = 0
+						for j < take {
+							let idx = pos + j
+							let b = if idx < len1 { first[idx] } else { second[idx - len1] }
+							op[idx] = b ^ ks[j]
+							j += 1
+						}
+					}
+					if take == 16 {
+						let blk64 = (op + pos) as *U64
+						yHi ^= bits.SwapBytes64(blk64[0])
+						yLo ^= bits.SwapBytes64(blk64[1])
+						FastGhashMul(var yLo, var yHi, self.hLo, self.hHi, self.hXor)
+					} else {
+						var tail: Array[U8, 16] = Array.Zero()
+						var j: I64 = 0
+						for j < take {
+							tail[j] = op[pos + j]
+							j += 1
+						}
+						yHi ^= bits.ReadU64BE(tail.AsSlice(), 0) ?? 0u64
+						yLo ^= bits.ReadU64BE(tail.AsSlice(), 8) ?? 0u64
+						FastGhashMul(var yLo, var yHi, self.hLo, self.hHi, self.hXor)
+					}
+					pos += take
+				}
+				yHi ^= aad.Len() as U64 * 8u64
+				yLo ^= totalPt as U64 * 8u64
+				FastGhashMul(var yLo, var yHi, self.hLo, self.hHi, self.hXor)
+
+				var eJ0: Array[U8, 16] = Array.Zero()
+				FastAesEncBlockPtr(rkp, nr, j0.AsPtr(), eJ0.AsPtr())
+				var tag: Array[U8, 16] = Array.Zero()
+				bits.WriteU64BE(tag.AsPtr(), 0, yHi)
+				bits.WriteU64BE(tag.AsPtr(), 8, yLo)
+				let tp = op + totalPt
+				var t: I64 = 0
+				for t < 16 {
+					tp[t] = tag[t] ^ eJ0[t]
+					t += 1
+				}
+			}
+		}
+	}
+
+	/// Verifies the 16-byte tag in constant time and decrypts `ciphertextWithTag` directly into `out[0..ctLen]`
+	/// (zero heap allocations). Returns `false` if authentication fails or input is shorter than 16 bytes.
+	@NoGC
+	pub fun OpenInto(self, nonce: Slice[U8], ciphertextWithTag: Slice[U8], aad: Slice[U8], out: List[U8]) -> Bool {
+		let fullLen = ciphertextWithTag.Len()
+		if fullLen < 16 { return false }
+		let ctLen = fullLen - 16
+		let ct = ciphertextWithTag[0..ctLen]
+		let givenTag = ciphertextWithTag[ctLen..fullLen]
+
+		var rk = self.roundKeys
+		let nr = self.nr
+		// SAFETY: `rk` is a 240-byte stack array valid for the entire function.
+		let rkp = unsafe { rk.AsPtr() }
+		var j0: Array[U8, 16] = Array.Zero()
+		var i: I64 = 0
+		for i < 12 {
+			j0[i] = nonce[i]
+			i += 1
+		}
+		j0[15] = 1u8
+
+		let g1 = FastGhashSlice(FastGhashState{ lo: 0u64; hi: 0u64 }, self.hLo, self.hHi, self.hXor, aad)
+		let g2 = FastGhashSlice(g1, self.hLo, self.hHi, self.hXor, ct)
+		var yLo = g2.lo
+		var yHi = g2.hi
+		yHi ^= aad.Len() as U64 * 8u64
+		yLo ^= ctLen as U64 * 8u64
+		FastGhashMul(var yLo, var yHi, self.hLo, self.hHi, self.hXor)
+
+		var eJ0: Array[U8, 16] = Array.Zero()
+		var expectedTag: Array[U8, 16] = Array.Zero()
+		// SAFETY: `rkp`, `j0`, `eJ0`, and `expectedTag` are valid 16+ byte stack buffers.
+		unsafe {
+			FastAesEncBlockPtr(rkp, nr, j0.AsPtr(), eJ0.AsPtr())
+			bits.WriteU64BE(expectedTag.AsPtr(), 0, yHi)
+			bits.WriteU64BE(expectedTag.AsPtr(), 8, yLo)
+		}
+		var diff: U8 = 0u8
+		var t: I64 = 0
+		for t < 16 {
+			diff |= expectedTag[t] ^ eJ0[t] ^ givenTag[t]
+			t += 1
+		}
+		if diff != 0u8 { return false }
+
+		var ctr = j0
+		var ctrVal: U32 = 1u32
+		var ks: Array[U8, 16] = Array.Zero()
+		var off: I64 = 0
+		// SAFETY: Caller guarantees `out` has length >= `ctLen`; `fixed` pins both slices.
+		unsafe {
+			fixed (out) {
+				let op = out.AsPtr()
+				fixed (ct) {
+					let cp = ct.AsPtr()
+					let kp = ks.AsPtr() as *U64
+					for off + 16 <= ctLen {
+						ctrVal += 1u32
+						ctr[12] = (ctrVal >> 24u32) as U8
+						ctr[13] = (ctrVal >> 16u32) as U8
+						ctr[14] = (ctrVal >> 8u32) as U8
+						ctr[15] = ctrVal as U8
+						FastAesEncBlockPtr(rkp, nr, ctr.AsPtr(), ks.AsPtr())
+						let src64 = (cp + off) as *U64
+						let dst64 = (op + off) as *U64
+						dst64[0] = src64[0] ^ kp[0]
+						dst64[1] = src64[1] ^ kp[1]
+						off += 16
+					}
+					if off < ctLen {
+						ctrVal += 1u32
+						ctr[12] = (ctrVal >> 24u32) as U8
+						ctr[13] = (ctrVal >> 16u32) as U8
+						ctr[14] = (ctrVal >> 8u32) as U8
+						ctr[15] = ctrVal as U8
+						FastAesEncBlockPtr(rkp, nr, ctr.AsPtr(), ks.AsPtr())
+						let take = ctLen - off
+						var j: I64 = 0
+						for j < take {
+							op[off + j] = cp[off + j] ^ ks[j]
+							j += 1
+						}
+					}
+				}
+			}
+		}
+		true
+	}
+}
