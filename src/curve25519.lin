@@ -1,6 +1,8 @@
 //! TLS 1.3 X25519 (RFC 7748) and Ed25519 (RFC 8032) wrappers over `std.crypto`
 //! and `lin-community/crypto` 0.1.7.
 //!
+//! Performance note: `X25519Base` and `Ed25519Sign` delegate to `lin-community/crypto`
+//! because they outperform `std.crypto` on Lin 0.21.0 benchmarks.
 //! Security note: `Ed25519Verify` stays delegated to `crypto.Ed25519Verify` because
 //! `std.crypto.Ed25519Verify` in Lin 0.21.0 does not yet reject small-order (torsion)
 //! points for `publicKey` or `R`.
@@ -33,11 +35,7 @@ pub fun X25519(scalar: List[U8], uCoord: List[U8]) -> List[U8] ! String {
 
 /// Computes the X25519 public key corresponding to a 32-byte private `scalar` (`X25519(scalar, 9)`).
 pub fun X25519Base(scalar: List[U8]) -> List[U8] ! String {
-	let s = match ListToArray32(scalar) {
-		.Some(v) => v
-		.None => return .Err("x25519: scalar must be 32 bytes")
-	}
-	.Ok(Array32ToList(stdcrypto.X25519Basepoint(s)))
+	crypto.X25519Base(scalar)
 }
 
 /// Computes an X25519 ECDH shared secret and rejects low-order peer points that produce an all-zero output (RFC 7748 §6.1).
@@ -98,14 +96,6 @@ pub fun Ed25519GenerateKey() -> Ed25519KeyPair ! String {
 /// Signs `message` using RFC 8032 Ed25519.
 /// Accepts either a 32-byte seed or a 64-byte expanded private key (`seed || publicKey`).
 pub fun Ed25519Sign(seedOrPrivateKey: List[U8], message: List[U8]) -> List[U8] ! String {
-	if seedOrPrivateKey.Len() == 32 {
-		let seedArr = match ListToArray32(seedOrPrivateKey) {
-			.Some(v) => v
-			.None => return .Err("ed25519: seed must be 32 bytes")
-		}
-		let sig = stdcrypto.Ed25519Sign(seedArr, message.AsSlice())
-		return .Ok(Array64ToList(sig))
-	}
 	crypto.Ed25519Sign(seedOrPrivateKey, message)
 }
 

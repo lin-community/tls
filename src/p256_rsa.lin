@@ -1,5 +1,6 @@
 //! Pure-Lin NIST P-256 (secp256r1) ECDSA verification & RSA-PSS / RSA-PKCS#1 v1.5 verification.
-//! SHA-256 ECDSA P-256 and SHA-256/SHA-384 RSA verification delegate to `std.crypto`.
+//! SHA-256/SHA-384 RSA verification delegates to `std.crypto`; ECDSA P-256 uses fixed-limb
+//! zero-alloc Montgomery arithmetic to avoid `std.crypto`'s heap-allocated `BigUint`.
 
 import std.crypto as stdcrypto
 
@@ -586,7 +587,7 @@ pub fun EcdsaP256VerifyDigest(pubKey65: List[U8], digest: List[U8], sigDer: List
 
 /// Verifies an ASN.1 DER-encoded ECDSA P-256 signature with SHA-256 (`ecdsa_secp256r1_sha256`).
 pub fun EcdsaP256VerifySha256(pubKey65: List[U8], message: List[U8], sigDer: List[U8]) -> Bool {
-	stdcrypto.EcdsaP256VerifySha256(pubKey65.AsSlice(), message.AsSlice(), sigDer.AsSlice())
+	EcdsaP256VerifyDigest(pubKey65, Sha256(message), sigDer)
 }
 
 /// Verifies an ASN.1 DER-encoded ECDSA P-256 signature with SHA-384.
