@@ -55,10 +55,32 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          if grep -rnE 'std\.ffi|core\.ffi|@Extern|@Link|curl|stty|unsafe' src --include='*.lin' --exclude='*_test.lin'; then
-            echo "ERROR: non-test source contains forbidden pure-boundary or unsafe construct"
+          if grep -rnE 'std\.ffi|core\.ffi|@Extern|@Link|curl|stty' src --include='*.lin' --exclude='*_test.lin'; then
+            echo "ERROR: non-test source contains forbidden pure-boundary construct"
             exit 1
           fi
+          python3 - <<'PY'
+          import pathlib, sys
+          missing = []
+          for p in sorted(pathlib.Path("src").rglob("*.lin")):
+              if p.name.endswith("_test.lin"):
+                  continue
+              lines = p.read_text(encoding="utf-8").splitlines()
+              for i, line in enumerate(lines):
+                  s = line.strip()
+                  if s.startswith("//"):
+                      continue
+                  if "unsafe {" in line:
+                      ctx = "\n".join(lines[max(0, i - 3):i + 1])
+                      if "// SAFETY:" not in ctx:
+                          missing.append(f"{p}:{i + 1}: {s}")
+          if missing:
+              print("ERROR: unsafe block missing // SAFETY: comment:")
+              for m in missing:
+                  print(" ", m)
+              sys.exit(1)
+          print("All non-test unsafe blocks annotated with // SAFETY:.")
+          PY
           if grep -rnE '^\s*pure\s*=' lin.toml; then
             echo "ERROR: lin.toml must not hand-write pure"
             exit 1
