@@ -257,22 +257,18 @@ fun FeMul(out: List[U32], a: List[U32], b: List[U32], mod: List[U32], n0inv: U32
 		t.Set(8, (s8 & mask32) as U32)
 		t.Set(9, (t[9] as U64 + (s8 >> 32)) as U32)
 		let m = (t[0] as U64 * n0inv as U64 & mask32) as U64
-		carry = 0 as U64
-		j = 0
+		let s0 = t[0] as U64 + m * mod[0] as U64
+		carry = s0 >> 32
+		j = 1
 		for j < 8 {
 			let s = t[j] as U64 + m * mod[j] as U64 + carry
-			t.Set(j, (s & mask32) as U32)
+			t.Set(j - 1, (s & mask32) as U32)
 			carry = s >> 32
 			j += 1
 		}
 		let s9 = t[8] as U64 + carry
-		t.Set(8, (s9 & mask32) as U32)
-		t.Set(9, (t[9] as U64 + (s9 >> 32)) as U32)
-		j = 0
-		for j < 9 {
-			t.Set(j, t[j + 1])
-			j += 1
-		}
+		t.Set(7, (s9 & mask32) as U32)
+		t.Set(8, (t[9] as U64 + (s9 >> 32)) as U32)
 		t.Set(9, 0 as U32)
 		i += 1
 	}
