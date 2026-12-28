@@ -15,12 +15,17 @@ pub struct RsaPublicKey {
 // ============================================================================
 
 fun ZeroFe() -> List[U32] {
-	let f: List[U32] = [0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32]
+	let f: List[U32] = [
+		0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32
+	]
 	f
 }
 
 fun ZeroMulT() -> List[U32] {
-	let t: List[U32] = [0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32]
+	let t: List[U32] = [
+		0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32,
+		0 as U32
+	]
 	t
 }
 
@@ -42,18 +47,53 @@ struct P256Ctx {
 }
 
 fun GetP256Ctx() -> P256Ctx {
-	let p: List[U32] = [0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0 as U32, 0 as U32, 1 as U32, 0xFFFFFFFF as U32]
-	let n: List[U32] = [0xFC632551 as U32, 0xF3B9CAC2 as U32, 0xA7179E84 as U32, 0xBCE6FAAD as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0xFFFFFFFF as U32]
-	let r2p: List[U32] = [0x3 as U32, 0 as U32, 0xFFFFFFFF as U32, 0xFFFFFFFB as U32, 0xFFFFFFFE as U32, 0xFFFFFFFF as U32, 0xFFFFFFFD as U32, 0x4 as U32]
-	let r2n: List[U32] = [0xBE79EEA2 as U32, 0x83244C95 as U32, 0x49BD6FA6 as U32, 0x4699799C as U32, 0x2B6BEC59 as U32, 0x2845B239 as U32, 0xF3D95620 as U32, 0x66E12D94 as U32]
-	let oneMontP: List[U32] = [0x1 as U32, 0 as U32, 0 as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0xFFFFFFFE as U32, 0 as U32]
-	let oneMontN: List[U32] = [0x039CDAAF as U32, 0x0C46353D as U32, 0x58E8617B as U32, 0x43190552 as U32, 0 as U32, 0 as U32, 0xFFFFFFFF as U32, 0 as U32]
-	let oneNormal: List[U32] = [1 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32]
-	let expP: List[U32] = [0xFFFFFFFD as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0 as U32, 0 as U32, 1 as U32, 0xFFFFFFFF as U32]
-	let expN: List[U32] = [0xFC63254F as U32, 0xF3B9CAC2 as U32, 0xA7179E84 as U32, 0xBCE6FAAD as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0xFFFFFFFF as U32]
-	let bMont: List[U32] = [0x29C4BDDF as U32, 0xD89CDF62 as U32, 0x78843090 as U32, 0xACF005CD as U32, 0xF7212ED6 as U32, 0xE5A220AB as U32, 0x04874834 as U32, 0xDC30061D as U32]
-	let gxMont: List[U32] = [0x18A9143C as U32, 0x79E730D4 as U32, 0x5FEDB601 as U32, 0x75BA95FC as U32, 0x77622510 as U32, 0x79FB732B as U32, 0xA53755C6 as U32, 0x18905F76 as U32]
-	let gyMont: List[U32] = [0xCE95560A as U32, 0xDDF25357 as U32, 0xBA19E45C as U32, 0x8B4AB8E4 as U32, 0xDD21F325 as U32, 0xD2E88688 as U32, 0x25885D85 as U32, 0x8571FF18 as U32]
+	let p: List[U32] = [
+		0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0 as U32, 0 as U32,
+		1 as U32, 0xFFFFFFFF as U32
+	]
+	let n: List[U32] = [
+		0xFC632551 as U32, 0xF3B9CAC2 as U32, 0xA7179E84 as U32, 0xBCE6FAAD as U32,
+		0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0xFFFFFFFF as U32
+	]
+	let r2p: List[U32] = [
+		0x3 as U32, 0 as U32, 0xFFFFFFFF as U32, 0xFFFFFFFB as U32, 0xFFFFFFFE as U32,
+		0xFFFFFFFF as U32, 0xFFFFFFFD as U32, 0x4 as U32
+	]
+	let r2n: List[U32] = [
+		0xBE79EEA2 as U32, 0x83244C95 as U32, 0x49BD6FA6 as U32, 0x4699799C as U32,
+		0x2B6BEC59 as U32, 0x2845B239 as U32, 0xF3D95620 as U32, 0x66E12D94 as U32
+	]
+	let oneMontP: List[U32] = [
+		0x1 as U32, 0 as U32, 0 as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32,
+		0xFFFFFFFE as U32, 0 as U32
+	]
+	let oneMontN: List[U32] = [
+		0x039CDAAF as U32, 0x0C46353D as U32, 0x58E8617B as U32, 0x43190552 as U32, 0 as U32,
+		0 as U32, 0xFFFFFFFF as U32, 0 as U32
+	]
+	let oneNormal: List[U32] = [
+		1 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32
+	]
+	let expP: List[U32] = [
+		0xFFFFFFFD as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0 as U32, 0 as U32,
+		1 as U32, 0xFFFFFFFF as U32
+	]
+	let expN: List[U32] = [
+		0xFC63254F as U32, 0xF3B9CAC2 as U32, 0xA7179E84 as U32, 0xBCE6FAAD as U32,
+		0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0xFFFFFFFF as U32
+	]
+	let bMont: List[U32] = [
+		0x29C4BDDF as U32, 0xD89CDF62 as U32, 0x78843090 as U32, 0xACF005CD as U32,
+		0xF7212ED6 as U32, 0xE5A220AB as U32, 0x04874834 as U32, 0xDC30061D as U32
+	]
+	let gxMont: List[U32] = [
+		0x18A9143C as U32, 0x79E730D4 as U32, 0x5FEDB601 as U32, 0x75BA95FC as U32,
+		0x77622510 as U32, 0x79FB732B as U32, 0xA53755C6 as U32, 0x18905F76 as U32
+	]
+	let gyMont: List[U32] = [
+		0xCE95560A as U32, 0xDDF25357 as U32, 0xBA19E45C as U32, 0x8B4AB8E4 as U32,
+		0xDD21F325 as U32, 0xD2E88688 as U32, 0x25885D85 as U32, 0x8571FF18 as U32
+	]
 	P256Ctx{
 		p: p
 		n: n
@@ -123,8 +163,12 @@ struct P256PointFixed {
 fun FeCmp(a: List[U32], b: List[U32]) -> I64 {
 	var i: I64 = 7
 	for i >= 0 {
-		if a[i] < b[i] { return -1 }
-		if a[i] > b[i] { return 1 }
+		if a[i] < b[i] {
+			return -1
+		}
+		if a[i] > b[i] {
+			return 1
+		}
 		i -= 1
 	}
 	0
@@ -133,7 +177,9 @@ fun FeCmp(a: List[U32], b: List[U32]) -> I64 {
 fun FeIsZero(a: List[U32]) -> Bool {
 	var i: I64 = 0
 	for i < 8 {
-		if a[i] != 0 as U32 { return false }
+		if a[i] != 0 as U32 {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -157,20 +203,24 @@ fun FeZeroInPlace(a: List[U32]) {
 
 fun FeGetBit(a: List[U32], bit: I64) -> Bool {
 	let limbIdx = bit / 32
-	if limbIdx < 0 || limbIdx >= 8 { return false }
+	if limbIdx < 0 || limbIdx >= 8 {
+		return false
+	}
 	let shift = (bit % 32) as U32
-	a[limbIdx] >> shift & 1 as U32 != 0 as U32
+	((a[limbIdx] >> shift) & (1 as U32)) != 0 as U32
 }
 
 fun FeFromBeBytes(bytes: List[U8], start: I64, len: I64) -> List[U32] {
 	let out = ZeroFe()
-	if len <= 0 { return out }
+	if len <= 0 {
+		return out
+	}
 	var i: I64 = 0
 	for i < len {
 		let b = bytes[start + len - 1 - i] as U32
 		let limbIdx = i / 4
 		let shift = (i % 4 * 8) as U32
-		out.Set(limbIdx, out[limbIdx] | b << shift)
+		out.Set(limbIdx, out[limbIdx] | (b << shift))
 		i += 1
 	}
 	out
@@ -198,7 +248,7 @@ fun FeAdd(out: List[U32], a: List[U32], b: List[U32], mod: List[U32]) {
 	var i: I64 = 0
 	for i < 8 {
 		let s = a[i] as U64 + b[i] as U64 + carry
-		out.Set(i, (s & 0xFFFFFFFF as U64) as U32)
+		out.Set(i, (s & (0xFFFFFFFF as U64)) as U32)
 		carry = s >> 32
 		i += 1
 	}
@@ -227,7 +277,7 @@ fun FeSub(out: List[U32], a: List[U32], b: List[U32], mod: List[U32]) {
 		i = 0
 		for i < 8 {
 			let s = out[i] as U64 + mod[i] as U64 + carry
-			out.Set(i, (s & 0xFFFFFFFF as U64) as U32)
+			out.Set(i, (s & (0xFFFFFFFF as U64)) as U32)
 			carry = s >> 32
 			i += 1
 		}
@@ -304,7 +354,16 @@ fun FeFromMont(out: List[U32], mont: List[U32], oneNormal: List[U32], mod: List[
 }
 
 /// Computes `a^exp` in Montgomery form (`out` and `base` are scratch buffers; `out` may alias `a`).
-fun FeInv(out: List[U32], a: List[U32], exp: List[U32], mod: List[U32], n0inv: U32, oneMont: List[U32], t: List[U32], base: List[U32]) {
+fun FeInv(
+	out: List[U32],
+	a: List[U32],
+	exp: List[U32],
+	mod: List[U32],
+	n0inv: U32,
+	oneMont: List[U32],
+	t: List[U32],
+	base: List[U32]
+) {
 	FeCopy(out, oneMont)
 	FeCopy(base, a)
 	var bit: I64 = 255
@@ -312,7 +371,7 @@ fun FeInv(out: List[U32], a: List[U32], exp: List[U32], mod: List[U32], n0inv: U
 		FeMul(out, out, out, mod, n0inv, t)
 		let limbIdx = bit / 32
 		let shift = (bit % 32) as U32
-		if exp[limbIdx] >> shift & 1 as U32 != 0 as U32 {
+		if ((exp[limbIdx] >> shift) & (1 as U32)) != 0 as U32 {
 			FeMul(out, out, base, mod, n0inv, t)
 		}
 		bit -= 1
@@ -320,7 +379,16 @@ fun FeInv(out: List[U32], a: List[U32], exp: List[U32], mod: List[U32], n0inv: U
 }
 
 /// Jacobian doubling `2*pt` on P-256 (`a = -3 mod p`, Bernstein-Lange `dbl-2001-b`), fixed-limb Montgomery form.
-fun P256DoubleInto(outX: List[U32], outY: List[U32], outZ: List[U32], inX: List[U32], inY: List[U32], inZ: List[U32], ctx: P256Ctx, sc: P256Scratch) {
+fun P256DoubleInto(
+	outX: List[U32],
+	outY: List[U32],
+	outZ: List[U32],
+	inX: List[U32],
+	inY: List[U32],
+	inZ: List[U32],
+	ctx: P256Ctx,
+	sc: P256Scratch
+) {
 	if FeIsZero(inZ) || FeIsZero(inY) {
 		FeZeroInPlace(outX)
 		FeCopy(outY, ctx.oneMontP)
@@ -372,7 +440,19 @@ fun P256DoubleInto(outX: List[U32], outY: List[U32], outZ: List[U32], inX: List[
 }
 
 /// Jacobian point addition `a + b` on P-256, fixed-limb Montgomery form.
-fun P256AddInto(outX: List[U32], outY: List[U32], outZ: List[U32], aX: List[U32], aY: List[U32], aZ: List[U32], bX: List[U32], bY: List[U32], bZ: List[U32], ctx: P256Ctx, sc: P256Scratch) {
+fun P256AddInto(
+	outX: List[U32],
+	outY: List[U32],
+	outZ: List[U32],
+	aX: List[U32],
+	aY: List[U32],
+	aZ: List[U32],
+	bX: List[U32],
+	bY: List[U32],
+	bZ: List[U32],
+	ctx: P256Ctx,
+	sc: P256Scratch
+) {
 	if FeIsZero(aZ) {
 		FeCopy(outX, bX)
 		FeCopy(outY, bY)
@@ -435,7 +515,14 @@ fun P256AddInto(outX: List[U32], outY: List[U32], outZ: List[U32], aX: List[U32]
 }
 
 /// Shamir's trick: computes `u1 * g + u2 * q` on P-256 using reusable fixed-limb point buffers.
-fun P256DoubleScalarMultFixed(u1: List[U32], g: P256PointFixed, u2: List[U32], q: P256PointFixed, ctx: P256Ctx, sc: P256Scratch) -> P256PointFixed {
+fun P256DoubleScalarMultFixed(
+	u1: List[U32],
+	g: P256PointFixed,
+	u2: List[U32],
+	q: P256PointFixed,
+	ctx: P256Ctx,
+	sc: P256Scratch
+) -> P256PointFixed {
 	let gPlusQ = P256PointFixed{ x: ZeroFe(); y: ZeroFe(); z: ZeroFe() }
 	P256AddInto(gPlusQ.x, gPlusQ.y, gPlusQ.z, g.x, g.y, g.z, q.x, q.y, q.z, ctx, sc)
 	let acc = P256PointFixed{ x: ZeroFe(); y: ZeroFe(); z: ZeroFe() }
@@ -507,7 +594,9 @@ fun ParseEcdsaDerSignatureFixed(der: List[U8]) -> EcdsaSigPair ! String {
 		return .Err("tls: ecdsa: invalid DER SEQUENCE")
 	}
 	let rTlv = try ReadDerTlv(der, seq.valueStart, seq.valueEnd)
-	if rTlv.tag != 0x02 as U8 { return .Err("tls: ecdsa: expected INTEGER r") }
+	if rTlv.tag != 0x02 as U8 {
+		return .Err("tls: ecdsa: expected INTEGER r")
+	}
 	let sTlv = try ReadDerTlv(der, rTlv.nextPos, seq.valueEnd)
 	if sTlv.tag != 0x02 as U8 || sTlv.nextPos != seq.valueEnd {
 		return .Err("tls: ecdsa: expected INTEGER s")
@@ -516,8 +605,12 @@ fun ParseEcdsaDerSignatureFixed(der: List[U8]) -> EcdsaSigPair ! String {
 	let sStart = SkipLeadingZeroIndex(der, sTlv.valueStart, sTlv.valueEnd)
 	let rLen = rTlv.valueEnd - rStart
 	let sLen = sTlv.valueEnd - sStart
-	if rLen <= 0 || sLen <= 0 { return .Err("tls: ecdsa: empty r or s") }
-	if rLen > 32 || sLen > 32 { return .Err("tls: ecdsa: r or s exceeds 256 bits") }
+	if rLen <= 0 || sLen <= 0 {
+		return .Err("tls: ecdsa: empty r or s")
+	}
+	if rLen > 32 || sLen > 32 {
+		return .Err("tls: ecdsa: r or s exceeds 256 bits")
+	}
 	.Ok(EcdsaSigPair{
 		r: FeFromBeBytes(der, rStart, rLen)
 		s: FeFromBeBytes(der, sStart, sLen)

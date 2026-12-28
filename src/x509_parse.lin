@@ -24,7 +24,11 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 		return .Err("tls: x509: expected signatureAlgorithm OID")
 	}
 	let sigAlgOid = try DecodeDerOid(der, sigAlgOidTlv.valueStart, sigAlgOidTlv.valueEnd)
-	let rsaPssHash: RsaHashAlg = if sigAlgOid == "1.2.840.113549.1.1.10" && sigAlgOidTlv.nextPos < sigAlg.valueEnd { ParseRsaPssHashParam(der, sigAlgOidTlv.nextPos, sigAlg.valueEnd) } else { RsaHashAlg.Sha256 }
+	let rsaPssHash: RsaHashAlg = if sigAlgOid == "1.2.840.113549.1.1.10" && sigAlgOidTlv.nextPos < sigAlg.valueEnd {
+		ParseRsaPssHashParam(der, sigAlgOidTlv.nextPos, sigAlg.valueEnd)
+	} else {
+		RsaHashAlg.Sha256
+	}
 
 	// signatureValue BIT STRING
 	let sigVal = try ReadDerTlv(der, sigAlg.nextPos, outer.valueEnd)
@@ -139,7 +143,8 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 							isCritical = der[valTlv.valueStart] != 0 as U8
 							valTlv = try ReadDerTlv(der, valTlv.nextPos, ext.valueEnd)
 						}
-						if isCritical && eOid != "2.5.29.17" && eOid != "2.5.29.19" && eOid != "2.5.29.15" && eOid != "2.5.29.37" {
+						if isCritical && eOid != "2.5.29.17" && eOid != "2.5.29.19" &&
+								eOid != "2.5.29.15" && eOid != "2.5.29.37" {
 							return .Err("tls: x509: unsupported critical extension " + eOid)
 						}
 						if valTlv.tag == 0x04 as U8 {
@@ -183,7 +188,7 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 													var v: I64 = 0
 													var pj = plTlv.valueStart
 													for pj < plTlv.valueEnd {
-														v = v << 8 | der[pj] as I64
+														v = (v << 8) | (der[pj] as I64)
 														pj += 1
 													}
 													hasPathLen = true
@@ -343,7 +348,9 @@ fun StripTrailingDot(s: String) -> String {
 }
 
 fun IsIpv4Literal(host: String) -> Bool {
-	if host.Len() < 7 || host.Len() > 15 { return false }
+	if host.Len() < 7 || host.Len() > 15 {
+		return false
+	}
 	var dots: I64 = 0
 	var digits: I64 = 0
 	var octet: I64 = 0
@@ -352,7 +359,9 @@ fun IsIpv4Literal(host: String) -> Bool {
 		let atEnd = i == host.Len()
 		let b = if atEnd { b'.' } else { host.ByteAt(i) }
 		if b == b'.' {
-			if digits == 0 || octet > 255 { return false }
+			if digits == 0 || octet > 255 {
+				return false
+			}
 			if !atEnd {
 				dots += 1
 			}
@@ -384,7 +393,9 @@ fun CountDots(s: String) -> I64 {
 fun FindFirstDot(s: String) -> I64 {
 	var i: I64 = 0
 	for i < s.Len() {
-		if s.ByteAt(i) == b'.' { return i }
+		if s.ByteAt(i) == b'.' {
+			return i
+		}
 		i += 1
 	}
 	-1
@@ -394,33 +405,51 @@ fun FindFirstDot(s: String) -> I64 {
 pub fun MatchDnsName(patternIn: String, hostIn: String) -> Bool {
 	let pat = StripTrailingDot(ToAsciiLower(patternIn))
 	let host = StripTrailingDot(ToAsciiLower(hostIn))
-	if pat.Len() == 0 || host.Len() == 0 { return false }
-	if pat == host { return true }
-	if !pat.StartsWith("*.") { return false }
+	if pat.Len() == 0 || host.Len() == 0 {
+		return false
+	}
+	if pat == host {
+		return true
+	}
+	if !pat.StartsWith("*.") {
+		return false
+	}
 	// RFC 6125: wildcard must have at least 2 labels after "*." (e.g., "*.example.com")
 	let suffix = pat.Slice(2, pat.Len())
-	if CountDots(suffix) < 1 { return false }
+	if CountDots(suffix) < 1 {
+		return false
+	}
 	// Host must have a single non-empty leftmost label before "." + suffix
 	let dot = FindFirstDot(host)
-	if dot <= 0 { return false }
+	if dot <= 0 {
+		return false
+	}
 	let hostSuffix = host.Slice(dot + 1, host.Len())
 	hostSuffix == suffix
 }
 
 /// Verifies that `cert` is valid for `host` (DNS name or IPv4 literal) per RFC 6125.
 pub fun VerifyHostname(cert: X509Cert, host: String) -> Bool {
-	if host.Len() == 0 { return false }
+	if host.Len() == 0 {
+		return false
+	}
 	let hasAnySan = cert.hasSan || cert.sanDns.Len() > 0 || cert.sanIps.Len() > 0
 	if IsIpv4Literal(host) {
 		for ip in cert.sanIps {
-			if ip == host { return true }
+			if ip == host {
+				return true
+			}
 		}
-		if !hasAnySan && cert.subjectCn == host { return true }
+		if !hasAnySan && cert.subjectCn == host {
+			return true
+		}
 		return false
 	}
 	if hasAnySan {
 		for dns in cert.sanDns {
-			if MatchDnsName(dns, host) { return true }
+			if MatchDnsName(dns, host) {
+				return true
+			}
 		}
 		return false
 	}
@@ -431,7 +460,9 @@ pub fun VerifyHostname(cert: X509Cert, host: String) -> Bool {
 pub fun VerifyCertSignature(child: X509Cert, issuer: X509Cert) -> Bool {
 	match issuer.publicKey {
 		.Ed25519(pk) => {
-			if child.sigAlgOid != "1.3.101.112" { return false }
+			if child.sigAlgOid != "1.3.101.112" {
+				return false
+			}
 			Ed25519Verify(pk, child.tbsRaw, child.signature)
 		}
 		.EcdsaP256(pk) => {
@@ -463,7 +494,9 @@ pub fun VerifyCertSignature(child: X509Cert, issuer: X509Cert) -> Bool {
 }
 
 fun CheckValidity(cert: X509Cert, nowUnix: I64) -> Bool {
-	if nowUnix <= 0 { return true }
+	if nowUnix <= 0 {
+		return true
+	}
 	nowUnix >= cert.notBeforeUnix && nowUnix <= cert.notAfterUnix
 }
 
@@ -506,12 +539,22 @@ fun CheckIssuerUsage(issuer: X509Cert, opts: X509VerifyOptions) -> Unit ! String
 /// Verifies a certificate chain `[leaf, intermediate..., ...]` against trusted `roots`,
 /// optional `hostname` (skipped if `""`), and optional Unix timestamp `nowUnix` (skipped if `<= 0`),
 /// using default options (serverAuth EKU and KeyUsage checks enabled).
-pub fun VerifyCertificateChain(chain: List[X509Cert], roots: List[X509Cert], hostname: String, nowUnix: I64) -> Unit ! String {
+pub fun VerifyCertificateChain(
+	chain: List[X509Cert],
+	roots: List[X509Cert],
+	hostname: String,
+	nowUnix: I64
+) -> Unit ! String {
 	VerifyCertificateChainWithOptions(chain, roots, hostname, nowUnix, X509VerifyOptions.Default())
 }
 
 /// Structured-error variant of `VerifyCertificateChain` returning `! TlsError`.
-pub fun VerifyCertificateChainTyped(chain: List[X509Cert], roots: List[X509Cert], hostname: String, nowUnix: I64) -> Unit ! TlsError {
+pub fun VerifyCertificateChainTyped(
+	chain: List[X509Cert],
+	roots: List[X509Cert],
+	hostname: String,
+	nowUnix: I64
+) -> Unit ! TlsError {
 	match VerifyCertificateChain(chain, roots, hostname, nowUnix) {
 		.Ok(v) => .Ok(v)
 		.Err(e) => .Err(ClassifyTlsError(e))

@@ -42,18 +42,30 @@ def TlsHttpTransport {
 
 @NoGC
 fun IsTokenCharTransport(b: U8) -> Bool {
-	if b >= b'a' && b <= b'z' { return true }
-	if b >= b'A' && b <= b'Z' { return true }
-	if b >= b'0' && b <= b'9' { return true }
-	b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\'' || b == b'*' || b == b'+' || b == b'-' || b == b'.' || b == b'^' || b == b'_' || b == b'`' || b == b'|' || b == b'~'
+	if b >= b'a' && b <= b'z' {
+		return true
+	}
+	if b >= b'A' && b <= b'Z' {
+		return true
+	}
+	if b >= b'0' && b <= b'9' {
+		return true
+	}
+	b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\'' || b == b'*' ||
+		b == b'+' || b == b'-' || b == b'.' || b == b'^' || b == b'_' || b == b'`' || b == b'|' ||
+		b == b'~'
 }
 
 @NoGC
 fun IsValidTokenTransport(s: String) -> Bool {
-	if s.Len() == 0 { return false }
+	if s.Len() == 0 {
+		return false
+	}
 	var i: I64 = 0
 	for i < s.Len() {
-		if !IsTokenCharTransport(s.ByteAt(i)) { return false }
+		if !IsTokenCharTransport(s.ByteAt(i)) {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -64,8 +76,12 @@ fun IsValidHeaderValueTransport(s: String) -> Bool {
 	var i: I64 = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b == 0u8 || b == b'\r' || b == b'\n' || b == 0x7Fu8 { return false }
-		if b < 0x20u8 && b != b'\t' { return false }
+		if b == 0u8 || b == b'\r' || b == b'\n' || b == 0x7Fu8 {
+			return false
+		}
+		if b < 0x20u8 && b != b'\t' {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -73,11 +89,15 @@ fun IsValidHeaderValueTransport(s: String) -> Bool {
 
 @NoGC
 fun IsValidRequestTargetTransport(s: String) -> Bool {
-	if s.Len() == 0 { return false }
+	if s.Len() == 0 {
+		return false
+	}
 	var i: I64 = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b <= 0x20u8 || b == 0x7Fu8 { return false }
+		if b <= 0x20u8 || b == 0x7Fu8 {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -100,7 +120,9 @@ fun ValidateTransportRequest(req: http.Request) -> Unit ! http.HttpError {
 
 fun DurationToTimeoutMillisHt(d: time.Duration) -> I64 {
 	let ns = d.AsNanos()
-	if ns <= 0 { return 0 }
+	if ns <= 0 {
+		return 0
+	}
 	var ms = ns / 1_000_000
 	if ns % 1_000_000 != 0 {
 		ms += 1
@@ -109,7 +131,9 @@ fun DurationToTimeoutMillisHt(d: time.Duration) -> I64 {
 }
 
 fun CapTransportLimit(value: I64, hardCap: I64) -> I64 {
-	if value <= 0 || value > hardCap { return hardCap }
+	if value <= 0 || value > hardCap {
+		return hardCap
+	}
 	value
 }
 

@@ -2,8 +2,16 @@ import std.crypto as stdcrypto
 import std.encoding
 
 /// Verifies a certificate chain with explicit `X509VerifyOptions` (EKU/KeyUsage/pathLen checks).
-pub fun VerifyCertificateChainWithOptions(chain: List[X509Cert], roots: List[X509Cert], hostname: String, nowUnix: I64, opts: X509VerifyOptions) -> Unit ! String {
-	if chain.Len() == 0 { return .Err("tls: x509: empty certificate chain") }
+pub fun VerifyCertificateChainWithOptions(
+	chain: List[X509Cert],
+	roots: List[X509Cert],
+	hostname: String,
+	nowUnix: I64,
+	opts: X509VerifyOptions
+) -> Unit ! String {
+	if chain.Len() == 0 {
+		return .Err("tls: x509: empty certificate chain")
+	}
 	let leaf = chain[0]
 	if !CheckValidity(leaf, nowUnix) {
 		return .Err("tls: x509: leaf certificate expired or not yet valid")
@@ -12,11 +20,15 @@ pub fun VerifyCertificateChainWithOptions(chain: List[X509Cert], roots: List[X50
 	if hostname.Len() > 0 && !VerifyHostname(leaf, hostname) {
 		return .Err("tls: x509: certificate does not match hostname " + hostname)
 	}
-	if roots.Len() == 0 { return .Err("tls: x509: no trusted root CAs configured") }
+	if roots.Len() == 0 {
+		return .Err("tls: x509: no trusted root CAs configured")
+	}
 
 	// Check if leaf itself is directly pinned in roots
 	for root in roots {
-		if leaf.rawDer.AsSlice() == root.rawDer.AsSlice() { return .Ok(.()) }
+		if leaf.rawDer.AsSlice() == root.rawDer.AsSlice() {
+			return .Ok(.())
+		}
 	}
 
 	// Walk chain from leaf upward until a trusted root verifies the current cert
@@ -33,7 +45,9 @@ pub fun VerifyCertificateChainWithOptions(chain: List[X509Cert], roots: List[X50
 				if root.hasPathLen && idx > root.pathLen {
 					return .Err("tls: x509: pathLenConstraint exceeded")
 				}
-				if VerifyCertSignature(cur, root) { return .Ok(.()) }
+				if VerifyCertSignature(cur, root) {
+					return .Ok(.())
+				}
 			}
 		}
 		// Otherwise verify against next intermediate in chain
@@ -94,7 +108,9 @@ fun ParseIpv4ToBytes(ip: String) -> List[U8] ! String {
 		let atEnd = i == ip.Len()
 		let b = if atEnd { b'.' } else { ip.ByteAt(i) }
 		if b == b'.' {
-			if digits == 0 || octet > 255 { return .Err("tls: invalid IPv4 address") }
+			if digits == 0 || octet > 255 {
+				return .Err("tls: invalid IPv4 address")
+			}
 			out.Push(octet as U8)
 			octet = 0
 			digits = 0
@@ -106,20 +122,36 @@ fun ParseIpv4ToBytes(ip: String) -> List[U8] ! String {
 		}
 		i += 1
 	}
-	if out.Len() != 4 { return .Err("tls: invalid IPv4 address") }
+	if out.Len() != 4 {
+		return .Err("tls: invalid IPv4 address")
+	}
 	.Ok(out)
 }
 
 /// Builds a standards-compliant self-signed X.509 v3 Ed25519 certificate (DER bytes).
 /// Valid from `2020-01-01T00:00:00Z` to `2049-12-31T23:59:59Z` with `BasicConstraints CA:TRUE`
 /// and optional SAN DNS names and IPv4 addresses.
-pub fun BuildSelfSignedEd25519CertDer(kp: Ed25519KeyPair, cn: String, sanDns: List[String], sanIps: List[String]) -> List[U8] ! String {
+pub fun BuildSelfSignedEd25519CertDer(
+	kp: Ed25519KeyPair,
+	cn: String,
+	sanDns: List[String],
+	sanIps: List[String]
+) -> List[U8] ! String {
 	BuildSelfSignedEd25519CertDerWithExtensions(kp, cn, sanDns, sanIps, -1, false, false, -1)
 }
 
 /// Builds a self-signed X.509 v3 Ed25519 certificate with optional KeyUsage bits, EKU serverAuth/clientAuth,
 /// and BasicConstraints pathLenConstraint (`-1` omits the field/extension flags false).
-pub fun BuildSelfSignedEd25519CertDerWithExtensions(kp: Ed25519KeyPair, cn: String, sanDns: List[String], sanIps: List[String], keyUsageBits: I64, ekuServerAuth: Bool, ekuClientAuth: Bool, pathLen: I64) -> List[U8] ! String {
+pub fun BuildSelfSignedEd25519CertDerWithExtensions(
+	kp: Ed25519KeyPair,
+	cn: String,
+	sanDns: List[String],
+	sanIps: List[String],
+	keyUsageBits: I64,
+	ekuServerAuth: Bool,
+	ekuClientAuth: Bool,
+	pathLen: I64
+) -> List[U8] ! String {
 	let tbsContent: List[U8] = []
 
 	// [0] EXPLICIT version v3 (INTEGER 2)
@@ -133,7 +165,10 @@ pub fun BuildSelfSignedEd25519CertDerWithExtensions(kp: Ed25519KeyPair, cn: Stri
 	let name = DerEncodeNameCn(cn)
 	AppendBytes(tbsContent, name)
 	// validity SEQUENCE { GeneralizedTime, GeneralizedTime }
-	let valContent = ConcatBytes(DerEncodeGeneralizedTime("20200101000000Z"), DerEncodeGeneralizedTime("20491231235959Z"))
+	let valContent = ConcatBytes(
+		DerEncodeGeneralizedTime("20200101000000Z"),
+		DerEncodeGeneralizedTime("20491231235959Z")
+	)
 	AppendBytes(tbsContent, DerWrap(0x30 as U8, valContent))
 	// subject Name
 	AppendBytes(tbsContent, name)
@@ -164,7 +199,7 @@ pub fun BuildSelfSignedEd25519CertDerWithExtensions(kp: Ed25519KeyPair, cn: Stri
 		var highest: I64 = -1
 		var bi: I64 = 0
 		for bi < nBytes * 8 {
-			if keyUsageBits >> bi & 1 != 0 {
+			if ((keyUsageBits >> bi) & 1) != 0 {
 				highest = bi
 			}
 			bi += 1
@@ -175,7 +210,11 @@ pub fun BuildSelfSignedEd25519CertDerWithExtensions(kp: Ed25519KeyPair, cn: Stri
 				nBytes = needed
 			}
 		}
-		let unused: I64 = if highest < 0 { 0 } else { nBytes * 8 - (highest + 1) }
+		let unused: I64 = if highest < 0 {
+			0
+		} else {
+			nBytes * 8 - (highest + 1)
+		}
 		let kuBitsContent: List[U8] = [unused as U8]
 		var byteIdx: I64 = 0
 		for byteIdx < nBytes {
@@ -183,8 +222,8 @@ pub fun BuildSelfSignedEd25519CertDerWithExtensions(kp: Ed25519KeyPair, cn: Stri
 			var bitInByte: I64 = 0
 			for bitInByte < 8 {
 				let logicalBit = byteIdx * 8 + bitInByte
-				if keyUsageBits >> logicalBit & 1 != 0 {
-					v = v | 0x80 >> bitInByte
+				if ((keyUsageBits >> logicalBit) & 1) != 0 {
+					v = v | (0x80 >> bitInByte)
 				}
 				bitInByte += 1
 			}
@@ -201,11 +240,17 @@ pub fun BuildSelfSignedEd25519CertDerWithExtensions(kp: Ed25519KeyPair, cn: Stri
 		let ekuList: List[U8] = []
 		if ekuServerAuth {
 			// 1.3.6.1.5.5.7.3.1
-			AppendBytes(ekuList, [0x06 as U8, 0x08 as U8, 0x2B as U8, 0x06 as U8, 0x01 as U8, 0x05 as U8, 0x05 as U8, 0x07 as U8, 0x03 as U8, 0x01 as U8])
+			AppendBytes(ekuList, [
+				0x06 as U8, 0x08 as U8, 0x2B as U8, 0x06 as U8, 0x01 as U8, 0x05 as U8, 0x05 as U8,
+				0x07 as U8, 0x03 as U8, 0x01 as U8
+			])
 		}
 		if ekuClientAuth {
 			// 1.3.6.1.5.5.7.3.2
-			AppendBytes(ekuList, [0x06 as U8, 0x08 as U8, 0x2B as U8, 0x06 as U8, 0x01 as U8, 0x05 as U8, 0x05 as U8, 0x07 as U8, 0x03 as U8, 0x02 as U8])
+			AppendBytes(ekuList, [
+				0x06 as U8, 0x08 as U8, 0x2B as U8, 0x06 as U8, 0x01 as U8, 0x05 as U8, 0x05 as U8,
+				0x07 as U8, 0x03 as U8, 0x02 as U8
+			])
 		}
 		let ekuVal = DerWrap(0x04 as U8, DerWrap(0x30 as U8, ekuList))
 		AppendBytes(extsContent, DerWrap(0x30 as U8, ConcatBytes(ekuOid, ekuVal)))

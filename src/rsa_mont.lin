@@ -33,7 +33,7 @@ fun BeBytesToLimbs64(b: List[U8], k64: I64) -> List[U64] {
 		let byteVal = b[n - 1 - i] as U64
 		let limbIdx = i / 8
 		let shift = (i % 8 * 8) as U64
-		out.Set(limbIdx, out[limbIdx] | byteVal << shift)
+		out.Set(limbIdx, out[limbIdx] | (byteVal << shift))
 		i += 1
 	}
 	out
@@ -46,7 +46,11 @@ fun Limbs64ToBeBytes(a: Slice[U64], outLen: I64) -> List[U8] {
 	for i >= 0 {
 		let limbIdx = i / 8
 		let shift = (i % 8 * 8) as U64
-		let v: U8 = if limbIdx < a.Len() { (a[limbIdx] >> shift & 0xFFu64) as U8 } else { 0u8 }
+		let v: U8 = if limbIdx < a.Len() {
+			((a[limbIdx] >> shift) & 0xFFu64) as U8
+		} else {
+			0u8
+		}
 		out.Push(v)
 		i -= 1
 	}
@@ -57,8 +61,12 @@ fun Limbs64ToBeBytes(a: Slice[U64], outLen: I64) -> List[U8] {
 fun FixedCmp64(a: Slice[U64], b: Slice[U64], k64: I64) -> I64 {
 	var i = k64 - 1
 	for i >= 0 {
-		if a[i] < b[i] { return -1 }
-		if a[i] > b[i] { return 1 }
+		if a[i] < b[i] {
+			return -1
+		}
+		if a[i] > b[i] {
+			return 1
+		}
 		i -= 1
 	}
 	0
@@ -111,11 +119,15 @@ fun MontMulInto64(a: Slice[U64], b: Slice[U64], m: Slice[U64], n0Inv: U64, k64: 
 		borrow = if tv < sub { 1u64 } else { 0u64 }
 		s += 1
 	}
-	let keepSub: U64 = if tmp[k64] != 0u64 || borrow == 0u64 { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+	let keepSub: U64 = if tmp[k64] != 0u64 || borrow == 0u64 {
+		0xFFFFFFFFFFFFFFFFu64
+	} else {
+		0u64
+	}
 	let keepTmp = ~keepSub
 	var c: I64 = 0
 	for c < k64 {
-		dst.Set(c, dst[c] & keepSub | tmp[c] & keepTmp)
+		dst.Set(c, (dst[c] & keepSub) | (tmp[c] & keepTmp))
 		c += 1
 	}
 }
@@ -137,7 +149,7 @@ fun ComputeR2Mod64(m: Slice[U64], k64: I64, dst: List[U64]) {
 		var j: I64 = 0
 		for j < k64 {
 			let v = dst[j]
-			let next = v << 1 | carry
+			let next = (v << 1) | carry
 			carry = v >> 63
 			dst.Set(j, next)
 			j += 1
@@ -162,9 +174,11 @@ fun BeBitAt(b: Slice[U8], msbToLsbBitLen: I64, bitFromLsb: I64) -> Bool {
 	_ = msbToLsbBitLen
 	let byteFromEnd = bitFromLsb / 8
 	let idx = b.Len() - 1 - byteFromEnd
-	if idx < 0 || idx >= b.Len() { return false }
+	if idx < 0 || idx >= b.Len() {
+		return false
+	}
 	let shift = (bitFromLsb % 8) as U8
-	b[idx] >> shift & 1u8 != 0u8
+	((b[idx] >> shift) & 1u8) != 0u8
 }
 
 fun BeBitLen(b: Slice[U8]) -> I64 {
@@ -172,7 +186,9 @@ fun BeBitLen(b: Slice[U8]) -> I64 {
 	for i < b.Len() && b[i] == 0u8 {
 		i += 1
 	}
-	if i >= b.Len() { return 0 }
+	if i >= b.Len() {
+		return 0
+	}
 	var top = b[i] as I64
 	var bits: I64 = (b.Len() - 1 - i) * 8
 	for top > 0 {
@@ -186,11 +202,15 @@ fun BeBitLen(b: Slice[U8]) -> I64 {
 /// Returns `.None` if modulus is even, empty, or `sig >= modulus`.
 pub fun RsaModPowMont(sig: List[U8], exp: List[U8], modulus: List[U8]) -> ?List[U8] {
 	let modLen = modulus.Len()
-	if modLen == 0 || modulus[modLen - 1] & 1u8 == 0u8 { return .None }
+	if modLen == 0 || (modulus[modLen - 1] & 1u8) == 0u8 {
+		return .None
+	}
 	let k64 = (modLen + 7) / 8
 	let m = BeBytesToLimbs64(modulus, k64)
 	let s = BeBytesToLimbs64(sig, k64)
-	if FixedCmp64(s.AsSlice(), m.AsSlice(), k64) >= 0 { return .None }
+	if FixedCmp64(s.AsSlice(), m.AsSlice(), k64) >= 0 {
+		return .None
+	}
 	let expBits = BeBitLen(exp.AsSlice())
 	if expBits == 0 {
 		let one = ZeroLimbs64(k64)

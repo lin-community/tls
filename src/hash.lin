@@ -137,7 +137,9 @@ pub fun HkdfSha256Extract(salt: List[U8], ikm: List[U8]) -> List[U8] {
 
 /// RFC 5869 HKDF-Expand using `std.crypto` HMAC-SHA256 (`prk.Len() >= 32`, `0 <= length <= 255 * 32`).
 pub fun HkdfSha256Expand(prk: List[U8], info: List[U8], length: I64) -> List[U8] ! String {
-	if prk.Len() < 32 { return .Err("hkdf-sha256: prk must be at least 32 bytes") }
+	if prk.Len() < 32 {
+		return .Err("hkdf-sha256: prk must be at least 32 bytes")
+	}
 	match stdcrypto.HkdfExpandSha256(prk.AsSlice(), info.AsSlice(), length) {
 		.Ok(v) => .Ok(v)
 		.Err(e) => .Err(e.message)
@@ -151,7 +153,9 @@ pub fun HkdfSha384Extract(salt: List[U8], ikm: List[U8]) -> List[U8] {
 
 /// RFC 5869 HKDF-Expand using `std.crypto` HMAC-SHA384 (`prk.Len() >= 48`, `0 <= length <= 255 * 48`).
 pub fun HkdfSha384Expand(prk: List[U8], info: List[U8], length: I64) -> List[U8] ! String {
-	if prk.Len() < 48 { return .Err("hkdf-sha384: prk must be at least 48 bytes") }
+	if prk.Len() < 48 {
+		return .Err("hkdf-sha384: prk must be at least 48 bytes")
+	}
 	match stdcrypto.HkdfExpandSha384(prk.AsSlice(), info.AsSlice(), length) {
 		.Ok(v) => .Ok(v)
 		.Err(e) => .Err(e.message)
@@ -183,7 +187,13 @@ pub fun HkdfExpand(alg: HashAlg, prk: List[U8], info: List[U8], length: I64) -> 
 }
 
 /// Builds the RFC 8446 §7.1 `HkdfLabel` structure with the `"tls13 "` prefix and expands `secret`.
-pub fun HkdfExpandLabel(alg: HashAlg, secret: List[U8], label: String, context: List[U8], length: I64) -> List[U8] ! String {
+pub fun HkdfExpandLabel(
+	alg: HashAlg,
+	secret: List[U8],
+	label: String,
+	context: List[U8],
+	length: I64
+) -> List[U8] ! String {
 	let fullLabel = "tls13 " + label
 	if fullLabel.Len() > 255 || context.Len() > 255 {
 		return .Err("tls: HkdfLabel field too long")
@@ -198,7 +208,12 @@ pub fun HkdfExpandLabel(alg: HashAlg, secret: List[U8], label: String, context: 
 }
 
 /// Computes RFC 8446 §7.1 `Derive-Secret(Secret, Label, TranscriptHash)` where `transcriptHash` is already `Hash(Messages)`.
-pub fun DeriveSecretFromHash(alg: HashAlg, secret: List[U8], label: String, transcriptHash: List[U8]) -> List[U8] ! String {
+pub fun DeriveSecretFromHash(
+	alg: HashAlg,
+	secret: List[U8],
+	label: String,
+	transcriptHash: List[U8]
+) -> List[U8] ! String {
 	HkdfExpandLabel(alg, secret, label, transcriptHash, alg.DigestLen())
 }
 

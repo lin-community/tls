@@ -89,18 +89,23 @@ pub fun ClassifyTlsError(msg: String) -> TlsError {
 	if msg.Contains("invalid port") || msg.Contains("missing certificate") || msg.Contains("invalid config") {
 		return TlsError.New(.InvalidConfig, msg)
 	}
-	if msg.Contains("cert") || msg.Contains("unknown_ca") || msg.Contains("expired") || msg.Contains("hostname") || msg.Contains("x509:") || msg.Contains("pem:") {
+	if msg.Contains("cert") || msg.Contains("unknown_ca") || msg.Contains("expired") ||
+			msg.Contains("hostname") || msg.Contains("x509:") || msg.Contains("pem:") {
 		return TlsError.New(.CertificateInvalid, msg)
 	}
-	if msg.Contains("alert") { return TlsError.New(.AlertReceived, msg) }
+	if msg.Contains("alert") {
+		return TlsError.New(.AlertReceived, msg)
+	}
 	if msg.Contains("timeout") || msg.Contains("timed out") {
 		return TlsError.New(.Timeout, msg)
 	}
-	if msg.Contains("handshake") { return TlsError.New(.HandshakeFailed, msg) }
+	if msg.Contains("handshake") {
+		return TlsError.New(.HandshakeFailed, msg)
+	}
 	if msg.Contains("record") || msg.Contains("mac") || msg.Contains("decrypt") {
 		return TlsError.New(.RecordError, msg)
 	}
-	if msg.Contains("closed") || msg.Contains("EOF") {
+	if msg.Contains("closed") || msg.Contains("handed off") || msg.Contains("EOF") {
 		return TlsError.New(.Closed, msg)
 	}
 	TlsError.New(.Io, msg)

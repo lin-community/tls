@@ -21,9 +21,15 @@ def CipherSuite {
 	/// Parses a 16-bit wire codepoint into a `CipherSuite`.
 
 	pub fun FromCode(code: I64) -> ?CipherSuite {
-		if code == 0x1301 { return .Some(.TlsAes128GcmSha256) }
-		if code == 0x1302 { return .Some(.TlsAes256GcmSha384) }
-		if code == 0x1303 { return .Some(.TlsChacha20Poly1305Sha256) }
+		if code == 0x1301 {
+			return .Some(.TlsAes128GcmSha256)
+		}
+		if code == 0x1302 {
+			return .Some(.TlsAes256GcmSha384)
+		}
+		if code == 0x1303 {
+			return .Some(.TlsChacha20Poly1305Sha256)
+		}
 		.None
 	}
 
@@ -82,8 +88,12 @@ def NamedGroup {
 	/// Parses a 16-bit wire codepoint into a supported `NamedGroup`.
 
 	pub fun FromCode(code: I64) -> ?NamedGroup {
-		if code == 0x001d { return .Some(.X25519) }
-		if code == 0x11ec { return .Some(.X25519MlKem768) }
+		if code == 0x001d {
+			return .Some(.X25519)
+		}
+		if code == 0x11ec {
+			return .Some(.X25519MlKem768)
+		}
 		.None
 	}
 
@@ -128,7 +138,7 @@ pub fun ComputeRecordNonce(iv: List[U8], seq: U64) -> List[U8] {
 	var i: I64 = 0
 	for i < 8 {
 		let shift = ((7 - i) * 8) as U64
-		let sb = (seq >> shift & 0xFF as U64) as U8
+		let sb = ((seq >> shift) & (0xFF as U64)) as U8
 		nonce.Set(4 + i, nonce[4 + i] ^ sb)
 		i += 1
 	}

@@ -11,12 +11,18 @@ pub struct PemBlock {
 }
 
 fun FindSubstrFrom(haystack: String, needle: String, from: I64) -> I64 {
-	if needle.Len() == 0 { return from }
-	if needle.Len() > haystack.Len() { return -1 }
+	if needle.Len() == 0 {
+		return from
+	}
+	if needle.Len() > haystack.Len() {
+		return -1
+	}
 	var i = if from < 0 { 0 } else { from }
 	let limit = haystack.Len() - needle.Len()
 	for i <= limit {
-		if haystack.Slice(i, i + needle.Len()) == needle { return i }
+		if haystack.Slice(i, i + needle.Len()) == needle {
+			return i
+		}
 		i += 1
 	}
 	-1
@@ -28,15 +34,21 @@ pub fun DecodePemBlocks(pem: String) -> List[PemBlock] ! String {
 	var pos: I64 = 0
 	for pos < pem.Len() {
 		let beginIdx = FindSubstrFrom(pem, "-----BEGIN ", pos)
-		if beginIdx < 0 { break }
+		if beginIdx < 0 {
+			break
+		}
 		let labelStart = beginIdx + 11
 		let headerEnd = FindSubstrFrom(pem, "-----", labelStart)
-		if headerEnd < 0 { return .Err("tls: pem: malformed BEGIN header") }
+		if headerEnd < 0 {
+			return .Err("tls: pem: malformed BEGIN header")
+		}
 		let label = pem.Slice(labelStart, headerEnd)
 		let bodyStart = headerEnd + 5
 		let endMarker = "-----END " + label + "-----"
 		let endIdx = FindSubstrFrom(pem, endMarker, bodyStart)
-		if endIdx < 0 { return .Err("tls: pem: missing END footer for " + label) }
+		if endIdx < 0 {
+			return .Err("tls: pem: missing END footer for " + label)
+		}
 		let b64Body = pem.Slice(bodyStart, endIdx)
 		let der = match encoding.Base64Decode(b64Body) {
 			.Ok(v) => v
@@ -57,7 +69,11 @@ pub fun EncodePemBlock(label: String, der: List[U8]) -> String {
 	sb.Append("-----\n")
 	var i: I64 = 0
 	for i < b64.Len() {
-		let end = if i + 64 < b64.Len() { i + 64 } else { b64.Len() }
+		let end = if i + 64 < b64.Len() {
+			i + 64
+		} else {
+			b64.Len()
+		}
 		sb.Append(b64.Slice(i, end))
 		sb.Append("\n")
 		i = end
@@ -81,10 +97,14 @@ struct DerTlv {
 }
 
 fun ReadDerTlv(buf: List[U8], pos: I64, limit: I64) -> DerTlv ! String {
-	if pos < 0 || pos >= limit { return .Err("tls: der: unexpected end of input") }
+	if pos < 0 || pos >= limit {
+		return .Err("tls: der: unexpected end of input")
+	}
 	let tag = buf[pos]
 	var p = pos + 1
-	if p >= limit { return .Err("tls: der: missing length byte") }
+	if p >= limit {
+		return .Err("tls: der: missing length byte")
+	}
 	let first = buf[p] as I64
 	p += 1
 	var length: I64 = 0
@@ -95,15 +115,19 @@ fun ReadDerTlv(buf: List[U8], pos: I64, limit: I64) -> DerTlv ! String {
 		if numBytes == 0 || numBytes > 4 {
 			return .Err("tls: der: invalid length encoding")
 		}
-		if p + numBytes > limit { return .Err("tls: der: truncated length bytes") }
+		if p + numBytes > limit {
+			return .Err("tls: der: truncated length bytes")
+		}
 		var i: I64 = 0
 		for i < numBytes {
-			length = length << 8 | buf[p + i] as I64
+			length = (length << 8) | (buf[p + i] as I64)
 			i += 1
 		}
 		p += numBytes
 	}
-	if p + length > limit { return .Err("tls: der: value exceeds bounds") }
+	if p + length > limit {
+		return .Err("tls: der: value exceeds bounds")
+	}
 	.Ok(DerTlv{
 		tag: tag
 		tlvStart: pos
@@ -122,7 +146,9 @@ fun StripLeadingZeroBytes(bytes: List[U8]) -> List[U8] {
 }
 
 fun DecodeDerOid(buf: List[U8], start: I64, end: I64) -> String ! String {
-	if start >= end { return .Err("tls: der: empty OID") }
+	if start >= end {
+		return .Err("tls: der: empty OID")
+	}
 	let first = buf[start] as I64
 	let c0 = if first < 40 {
 		0
@@ -141,11 +167,13 @@ fun DecodeDerOid(buf: List[U8], start: I64, end: I64) -> String ! String {
 		var val: I64 = 0
 		var more = true
 		for more {
-			if pos >= end { return .Err("tls: der: truncated OID subidentifier") }
+			if pos >= end {
+				return .Err("tls: der: truncated OID subidentifier")
+			}
 			let b = buf[pos] as I64
 			pos += 1
-			val = val << 7 | b & 0x7F
-			more = b & 0x80 != 0
+			val = (val << 7) | (b & 0x7F)
+			more = (b & 0x80) != 0
 		}
 		sb.Append(".")
 		sb.Append(val.ToString())
@@ -163,12 +191,12 @@ fun DerWrap(tag: U8, content: List[U8]) -> List[U8] {
 		out.Push(n as U8)
 	} else if n < 0x10000 {
 		out.Push(0x82 as U8)
-		out.Push((n >> 8 & 0xFF) as U8)
+		out.Push(((n >> 8) & 0xFF) as U8)
 		out.Push((n & 0xFF) as U8)
 	} else {
 		out.Push(0x83 as U8)
-		out.Push((n >> 16 & 0xFF) as U8)
-		out.Push((n >> 8 & 0xFF) as U8)
+		out.Push(((n >> 16) & 0xFF) as U8)
+		out.Push(((n >> 8) & 0xFF) as U8)
 		out.Push((n & 0xFF) as U8)
 	}
 	AppendBytes(out, content)
@@ -181,7 +209,7 @@ fun DerEncodeInteger(bytes: List[U8]) -> List[U8] {
 	if trimmed.Len() == 0 {
 		content.Push(0 as U8)
 	} else {
-		if trimmed[0] & 0x80 as U8 != 0 as U8 {
+		if (trimmed[0] & (0x80 as U8)) != 0 as U8 {
 			content.Push(0 as U8)
 		}
 		AppendBytes(content, trimmed)
@@ -240,7 +268,9 @@ pub struct X509Cert {
 }
 
 fun ParseTwoDigits(s: String, off: I64) -> I64 ! String {
-	if off + 2 > s.Len() { return .Err("tls: x509: truncated time field") }
+	if off + 2 > s.Len() {
+		return .Err("tls: x509: truncated time field")
+	}
 	let b0 = s.ByteAt(off)
 	let b1 = s.ByteAt(off + 1)
 	if b0 < b'0' || b0 > b'9' || b1 < b'0' || b1 > b'9' {
@@ -399,7 +429,8 @@ fun ParseSpki(buf: List[U8], spki: DerTlv) -> PublicKey ! String {
 }
 
 fun FormatIpv4Bytes(buf: List[U8], off: I64) -> String {
-	(buf[off] as I64).ToString() + "." + (buf[off + 1] as I64).ToString() + "." + (buf[off + 2] as I64).ToString() + "." + (buf[off + 3] as I64).ToString()
+	(buf[off] as I64).ToString() + "." + (buf[off + 1] as I64).ToString() + "." +
+		(buf[off + 2] as I64).ToString() + "." + (buf[off + 3] as I64).ToString()
 }
 
 fun ParseRsaPssHashParam(buf: List[U8], paramStart: I64, paramEnd: I64) -> RsaHashAlg {
@@ -412,9 +443,15 @@ fun ParseRsaPssHashParam(buf: List[U8], paramStart: I64, paramEnd: I64) -> RsaHa
 						if let .Ok(oidTlv) = ReadDerTlv(buf, hashAlg.valueStart, hashAlg.valueEnd) {
 							if oidTlv.tag == 0x06 as U8 {
 								if let .Ok(oid) = DecodeDerOid(buf, oidTlv.valueStart, oidTlv.valueEnd) {
-									if oid == "2.16.840.1.101.3.4.2.1" { return .Sha256 }
-									if oid == "2.16.840.1.101.3.4.2.2" { return .Sha384 }
-									if oid == "2.16.840.1.101.3.4.2.3" { return .Sha512 }
+									if oid == "2.16.840.1.101.3.4.2.1" {
+										return .Sha256
+									}
+									if oid == "2.16.840.1.101.3.4.2.2" {
+										return .Sha384
+									}
+									if oid == "2.16.840.1.101.3.4.2.3" {
+										return .Sha512
+									}
 								}
 							}
 						}
@@ -428,14 +465,20 @@ fun ParseRsaPssHashParam(buf: List[U8], paramStart: I64, paramEnd: I64) -> RsaHa
 
 /// Tests whether a DER BIT STRING TLV has the bit at zero-based MSB-first index `bitIndex` set.
 fun DerBitStringHasBit(buf: List[U8], tlv: DerTlv, bitIndex: I64) -> Bool {
-	if tlv.tag != 0x03 as U8 || tlv.valueStart >= tlv.valueEnd { return false }
+	if tlv.tag != 0x03 as U8 || tlv.valueStart >= tlv.valueEnd {
+		return false
+	}
 	let dataStart = tlv.valueStart + 1
 	let unused = buf[tlv.valueStart] as I64
 	let dataLen = tlv.valueEnd - dataStart
-	if dataLen <= 0 || unused < 0 || unused > 7 { return false }
+	if dataLen <= 0 || unused < 0 || unused > 7 {
+		return false
+	}
 	let totalBits = dataLen * 8 - unused
-	if bitIndex < 0 || bitIndex >= totalBits { return false }
+	if bitIndex < 0 || bitIndex >= totalBits {
+		return false
+	}
 	let byteIdx = dataStart + bitIndex / 8
-	let mask = (0x80 >> bitIndex % 8) as U8
-	buf[byteIdx] & mask != 0 as U8
+	let mask = (0x80 >> (bitIndex % 8)) as U8
+	(buf[byteIdx] & mask) != 0 as U8
 }

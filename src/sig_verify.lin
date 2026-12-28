@@ -13,8 +13,12 @@ pub fun EcdsaP256VerifyDigest(pubKey65: List[U8], digest: List[U8], sigDer: List
 		.Ok(pair) => pair
 		.Err(_) => return false
 	}
-	if FeIsZero(sig.r) || FeCmp(sig.r, ctx.n) >= 0 { return false }
-	if FeIsZero(sig.s) || FeCmp(sig.s, ctx.n) >= 0 { return false }
+	if FeIsZero(sig.r) || FeCmp(sig.r, ctx.n) >= 0 {
+		return false
+	}
+	if FeIsZero(sig.s) || FeCmp(sig.s, ctx.n) >= 0 {
+		return false
+	}
 
 	let zLen = if digest.Len() > 32 { 32 } else { digest.Len() }
 	let z = FeFromBeBytes(digest, 0, zLen)
@@ -40,7 +44,9 @@ pub fun EcdsaP256VerifyDigest(pubKey65: List[U8], digest: List[U8], sigDer: List
 
 	let g = P256PointFixed{ x: ctx.gxMont; y: ctx.gyMont; z: ctx.oneMontP }
 	let pt = P256DoubleScalarMultFixed(u1, g, u2, q, ctx, sc)
-	if FeIsZero(pt.z) { return false }
+	if FeIsZero(pt.z) {
+		return false
+	}
 
 	let z2 = ZeroFe()
 	FeMul(z2, pt.z, pt.z, ctx.p, ctx.n0invP, sc.mulT)
@@ -115,35 +121,51 @@ fun Mgf1(alg: RsaHashAlg, seed: List[U8], maskLen: I64) -> List[U8] {
 /// Uses `@NoGC U128` CIOS stack Montgomery (~4 KB / ~30 allocs vs `std.crypto`'s 458 KB).
 pub fun RsaPssVerify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U8], signature: List[U8]) -> Bool {
 	let k = pubKey.modulus.Len()
-	if k < 64 || signature.Len() != k { return false }
+	if k < 64 || signature.Len() != k {
+		return false
+	}
 	let em = match RsaModPowMont(signature, pubKey.exponent, pubKey.modulus) {
 		.Some(v) => v
 		.None => return false
 	}
 	let modBits = BeBitLen(pubKey.modulus.AsSlice())
-	if modBits < 512 { return false }
+	if modBits < 512 {
+		return false
+	}
 	let emBits = modBits - 1
 	let emLen = (emBits + 7) / 8
 	let hLen = RsaHashLen(alg)
 	let sLen = hLen
-	if emLen < hLen + sLen + 2 { return false }
+	if emLen < hLen + sLen + 2 {
+		return false
+	}
 	let emOffset = k - emLen
 	var z: I64 = 0
 	for z < emOffset {
-		if em[z] != 0u8 { return false }
+		if em[z] != 0u8 {
+			return false
+		}
 		z += 1
 	}
-	let emView = if emOffset == 0 { em } else { SliceBytes(em, emOffset, k) }
+	let emView = if emOffset == 0 {
+		em
+	} else {
+		SliceBytes(em, emOffset, k)
+	}
 
-	if emView[emLen - 1] != 0xBC as U8 { return false }
+	if emView[emLen - 1] != 0xBC as U8 {
+		return false
+	}
 	let dbLen = emLen - hLen - 1
 	let maskedDb = SliceBytes(emView, 0, dbLen)
 	let h = SliceBytes(emView, dbLen, dbLen + hLen)
 
 	let unusedBits = 8 * emLen - emBits
 	if unusedBits > 0 {
-		let topMask = (0xFF << 8 - unusedBits & 0xFF) as U8
-		if maskedDb[0] & topMask != 0 as U8 { return false }
+		let topMask = ((0xFF << (8 - unusedBits)) & 0xFF) as U8
+		if (maskedDb[0] & topMask) != 0 as U8 {
+			return false
+		}
 	}
 
 	let dbMask = Mgf1(alg, h, dbLen)
@@ -161,10 +183,14 @@ pub fun RsaPssVerify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U8], s
 	let zeroEnd = dbLen - sLen - 1
 	i = 0
 	for i < zeroEnd {
-		if db[i] != 0 as U8 { return false }
+		if db[i] != 0 as U8 {
+			return false
+		}
 		i += 1
 	}
-	if db[zeroEnd] != 0x01 as U8 { return false }
+	if db[zeroEnd] != 0x01 as U8 {
+		return false
+	}
 	let salt = SliceBytes(db, dbLen - sLen, dbLen)
 
 	let mHash = RsaHashDigest(alg, message)
@@ -179,7 +205,9 @@ pub fun RsaPssVerify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U8], s
 /// Uses `@NoGC U128` CIOS stack Montgomery (~4 KB / ~30 allocs vs `std.crypto`'s 458 KB).
 pub fun RsaPkcs1v15Verify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U8], signature: List[U8]) -> Bool {
 	let k = pubKey.modulus.Len()
-	if k < 64 || signature.Len() != k { return false }
+	if k < 64 || signature.Len() != k {
+		return false
+	}
 	let em = match RsaModPowMont(signature, pubKey.exponent, pubKey.modulus) {
 		.Some(v) => v
 		.None => return false
@@ -197,7 +225,9 @@ pub fun RsaPkcs1v15Verify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U
 	}
 	let mHash = RsaHashDigest(alg, message)
 	let tBytes = ConcatBytes(prefix, mHash)
-	if k < tBytes.Len() + 11 { return false }
+	if k < tBytes.Len() + 11 {
+		return false
+	}
 
 	let expected: List[U8] = [0x00 as U8, 0x01 as U8]
 	let psLen = k - tBytes.Len() - 3

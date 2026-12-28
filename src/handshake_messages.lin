@@ -2,14 +2,18 @@ import std.rand
 
 /// Parses a `ServerHello` (or `HelloRetryRequest`) handshake body.
 pub fun ParseServerHello(body: List[U8]) -> ParsedServerHello ! String {
-	if body.Len() < 38 { return .Err("tls: ServerHello too short") }
+	if body.Len() < 38 {
+		return .Err("tls: ServerHello too short")
+	}
 	var pos: I64 = 2 // legacy_version
 	let random = SliceBytes(body, pos, pos + 32)
 	pos += 32
 
 	let sidLen = body[pos] as I64
 	pos += 1
-	if pos + sidLen + 3 > body.Len() { return .Err("tls: ServerHello truncated") }
+	if pos + sidLen + 3 > body.Len() {
+		return .Err("tls: ServerHello truncated")
+	}
 	let sessionIdEcho = SliceBytes(body, pos, pos + sidLen)
 	pos += sidLen
 
@@ -82,7 +86,13 @@ pub fun ParseServerHello(body: List[U8]) -> ParsedServerHello ! String {
 }
 
 /// Builds a TLS 1.3 `ServerHello` handshake message (including 4-byte header).
-pub fun BuildServerHello(serverRandom: List[U8], sessionIdEcho: List[U8], suite: CipherSuite, group: NamedGroup, serverKeyExchange: List[U8]) -> List[U8] {
+pub fun BuildServerHello(
+	serverRandom: List[U8],
+	sessionIdEcho: List[U8],
+	suite: CipherSuite,
+	group: NamedGroup,
+	serverKeyExchange: List[U8]
+) -> List[U8] {
 	let exts = List[U8].WithCapacity(14 + serverKeyExchange.Len())
 	PushBeU16(exts, EXT_SUPPORTED_VERSIONS)
 	PushBeU16(exts, 2)
@@ -158,7 +168,9 @@ pub fun BuildEncryptedExtensions(alpn: String) -> List[U8] {
 
 /// Parses an `EncryptedExtensions` body and returns the negotiated ALPN protocol (or `""`).
 pub fun ParseEncryptedExtensions(body: List[U8]) -> String ! String {
-	if body.Len() < 2 { return .Err("tls: EncryptedExtensions too short") }
+	if body.Len() < 2 {
+		return .Err("tls: EncryptedExtensions too short")
+	}
 	let extLen = ReadBeU16(body, 0)
 	if 2 + extLen != body.Len() {
 		return .Err("tls: EncryptedExtensions invalid length")
@@ -202,10 +214,14 @@ pub fun BuildCertificateMessage(certChainDer: List[List[U8]]) -> List[U8] {
 
 /// Parses a TLS 1.3 `Certificate` handshake body into a list of parsed `X509Cert`s.
 pub fun ParseCertificateMessage(body: List[U8]) -> List[X509Cert] ! String {
-	if body.Len() < 4 { return .Err("tls: Certificate message too short") }
+	if body.Len() < 4 {
+		return .Err("tls: Certificate message too short")
+	}
 	let ctxLen = body[0] as I64
 	var pos = 1 + ctxLen
-	if pos + 3 > body.Len() { return .Err("tls: Certificate message truncated") }
+	if pos + 3 > body.Len() {
+		return .Err("tls: Certificate message truncated")
+	}
 	let listLen = ReadBeU24(body, pos)
 	pos += 3
 	if pos + listLen != body.Len() {
@@ -214,15 +230,21 @@ pub fun ParseCertificateMessage(body: List[U8]) -> List[X509Cert] ! String {
 	let end = pos + listLen
 	let certs: List[X509Cert] = []
 	for pos < end {
-		if pos + 3 > end { return .Err("tls: truncated CertificateEntry") }
+		if pos + 3 > end {
+			return .Err("tls: truncated CertificateEntry")
+		}
 		let certLen = ReadBeU24(body, pos)
 		pos += 3
-		if pos + certLen + 2 > end { return .Err("tls: truncated certificate bytes") }
+		if pos + certLen + 2 > end {
+			return .Err("tls: truncated certificate bytes")
+		}
 		let certDer = SliceBytes(body, pos, pos + certLen)
 		pos += certLen
 		let extLen = ReadBeU16(body, pos)
 		pos += 2
-		if pos + extLen > end { return .Err("tls: truncated certificate extensions") }
+		if pos + extLen > end {
+			return .Err("tls: truncated certificate extensions")
+		}
 		pos += extLen
 		let parsed = try ParseX509Der(certDer)
 		certs.Push(parsed)
@@ -233,7 +255,11 @@ pub fun ParseCertificateMessage(body: List[U8]) -> List[X509Cert] ! String {
 /// Builds the RFC 8446 §4.4.3 `CertificateVerify` signed content:
 /// `64 * 0x20 || contextString || 0x00 || transcriptHash`.
 pub fun BuildCertificateVerifyContent(isServer: Bool, transcriptHash: List[U8]) -> List[U8] {
-	let ctx = if isServer { "TLS 1.3, server CertificateVerify" } else { "TLS 1.3, client CertificateVerify" }
+	let ctx = if isServer {
+		"TLS 1.3, server CertificateVerify"
+	} else {
+		"TLS 1.3, client CertificateVerify"
+	}
 	let ctxBytes = ctx.Bytes()
 	let content = List[U8].WithCapacity(64 + ctxBytes.Len() + 1 + transcriptHash.Len())
 	var i: I64 = 0
@@ -248,7 +274,11 @@ pub fun BuildCertificateVerifyContent(isServer: Bool, transcriptHash: List[U8]) 
 }
 
 /// Builds a TLS 1.3 `CertificateVerify` handshake message signed with Ed25519.
-pub fun BuildCertificateVerifyEd25519(ed25519Seed: List[U8], isServer: Bool, transcriptHash: List[U8]) -> List[U8] ! String {
+pub fun BuildCertificateVerifyEd25519(
+	ed25519Seed: List[U8],
+	isServer: Bool,
+	transcriptHash: List[U8]
+) -> List[U8] ! String {
 	let content = BuildCertificateVerifyContent(isServer, transcriptHash)
 	let sig = try Ed25519Sign(ed25519Seed, content)
 	let bodyLen = 4 + sig.Len()
@@ -262,8 +292,15 @@ pub fun BuildCertificateVerifyEd25519(ed25519Seed: List[U8], isServer: Bool, tra
 }
 
 /// Verifies a peer's `CertificateVerify` handshake body against `leafCert.publicKey` and `transcriptHash`.
-pub fun VerifyCertificateVerifyMessage(body: List[U8], leafCert: X509Cert, isServer: Bool, transcriptHash: List[U8]) -> Unit ! String {
-	if body.Len() < 4 { return .Err("tls: CertificateVerify too short") }
+pub fun VerifyCertificateVerifyMessage(
+	body: List[U8],
+	leafCert: X509Cert,
+	isServer: Bool,
+	transcriptHash: List[U8]
+) -> Unit ! String {
+	if body.Len() < 4 {
+		return .Err("tls: CertificateVerify too short")
+	}
 	let scheme = ReadBeU16(body, 0)
 	let sigLen = ReadBeU16(body, 2)
 	if 4 + sigLen != body.Len() {

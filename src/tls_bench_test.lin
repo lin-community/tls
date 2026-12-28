@@ -220,7 +220,10 @@ fun BenchHkdfExpandSha256_32B(b: ^testing.Bench) {
 
 @Bench
 fun BenchLoopbackTls13Throughput1MB(b: ^testing.Bench) {
-	let srvCfg0 = TlsBenchMust[TlsServerConfig](TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]), "server cfg")
+	let srvCfg0 = TlsBenchMust[TlsServerConfig](
+		TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]),
+		"server cfg"
+	)
 	var srvCfg = srvCfg0
 	srvCfg.alpnProtocols = ["http/1.1"]
 	let rootCert = TlsBenchMust[X509Cert](ParseX509Der(srvCfg.certChainDer[0]), "root cert")
@@ -259,7 +262,9 @@ fun BenchLoopbackTls13Throughput1MB(b: ^testing.Bench) {
 					return false
 				}
 			}
-			if part.Len() == 0 { break }
+			if part.Len() == 0 {
+				break
+			}
 			pending += part.Len()
 			for pending >= total {
 				pending -= total
@@ -314,13 +319,18 @@ fun BenchLoopbackTls13Throughput1MB(b: ^testing.Bench) {
 fun BenchBuildClientHelloPq(b: ^testing.Bench) {
 	let random = TlsBenchPayload(32)
 	let sid = TlsBenchPayload(32)
-	let suites: List[CipherSuite] = [.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256]
+	let suites: List[CipherSuite] = [
+		.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256
+	]
 	let groups: List[NamedGroup] = [.X25519MlKem768, .X25519]
 	let alpn: List[String] = ["h2", "http/1.1"]
-	let entries: List[KeyShareEntry] = [KeyShareEntry{
-		group: NamedGroup.X25519MlKem768.Code()
-		keyExchange: TlsBenchPayload(1216)
-	}, KeyShareEntry{ group: NamedGroup.X25519.Code(); keyExchange: TlsBenchPayload(32) }]
+	let entries: List[KeyShareEntry] = [
+		KeyShareEntry{
+			group: NamedGroup.X25519MlKem768.Code()
+			keyExchange: TlsBenchPayload(1216)
+		},
+		KeyShareEntry{ group: NamedGroup.X25519.Code(); keyExchange: TlsBenchPayload(32) }
+	]
 	let cookie: List[U8] = []
 	b.Iter(() => {
 		let ch = BuildClientHello(random, sid, suites, "api.example.com", alpn, groups, entries, cookie)

@@ -89,7 +89,11 @@ fun TestAesGcmLazyFallbackAndFastCrossCheck(t: ^testing.Test) {
 						return
 					}
 				}
-				t.Assert(ConstantTimeEqual(got, want), "AES-GCM Seal mismatch for key=" + k.Len().ToString() + " sz=" + sz.ToString() + " aad=" + asz.ToString())
+				t.Assert(
+					ConstantTimeEqual(got, want),
+					"AES-GCM Seal mismatch for key=" + k.Len().ToString() + " sz=" +
+						sz.ToString() + " aad=" + asz.ToString()
+				)
 				let dec = match fastC.Open(nonce, got, aad) {
 					.Ok(v) => v
 					.Err(e) => {
@@ -171,7 +175,11 @@ fun TestX25519BaseAndEd25519SignFe51CrossCheckAndTorsionVerify(t: ^testing.Test)
 	}
 
 	// RFC 8032 §7.1 test vectors 1, 2, 3 cross-check for Ed25519Sign (both 32B seed & 64B expanded key).
-	let seeds: List[String] = ["9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b44ad22"]
+	let seeds: List[String] = [
+		"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+		"4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+		"c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b44ad22"
+	]
 	let msgs: List[String] = ["", "72", "af82"]
 	var vIdx: I64 = 0
 	for vIdx < seeds.Len() {
@@ -228,7 +236,14 @@ fun TestX25519BaseAndEd25519SignFe51CrossCheckAndTorsionVerify(t: ^testing.Test)
 	}
 
 	// Adversarial small-order / torsion point checks on Ed25519Verify (must ALL be rejected).
-	let smallOrderHex: List[String] = ["0000000000000000000000000000000000000000000000000000000000000000", "0100000000000000000000000000000000000000000000000000000000000000", "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"]
+	let smallOrderHex: List[String] = [
+		"0000000000000000000000000000000000000000000000000000000000000000",
+		"0100000000000000000000000000000000000000000000000000000000000000",
+		"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+		"c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+		"26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+		"26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"
+	]
 	let emptyMsg: List[U8] = []
 	for ptHex in smallOrderHex {
 		let pt = match HexToBytes(ptHex) {
@@ -250,7 +265,10 @@ fun TestX25519BaseAndEd25519SignFe51CrossCheckAndTorsionVerify(t: ^testing.Test)
 			.Ok(k) => k
 			.Err(_) => return
 		}
-		t.Assert(!Ed25519Verify(validKp.publicKey, emptyMsg, forged), "Ed25519Verify must reject small-order R: " + ptHex)
+		t.Assert(
+			!Ed25519Verify(validKp.publicKey, emptyMsg, forged),
+			"Ed25519Verify must reject small-order R: " + ptHex
+		)
 		// Also verify crypto.Ed25519Verify agrees
 		t.Assert(!crypto.Ed25519Verify(pt, emptyMsg, forged), "crypto.Ed25519Verify must reject small-order")
 	}
@@ -274,7 +292,9 @@ fun TestX25519BaseAndEd25519SignFe51CrossCheckAndTorsionVerify(t: ^testing.Test)
 
 @Test
 fun TestRecordCipherReuseBuffersAndParts(t: ^testing.Test) {
-	let suites: List[CipherSuite] = [.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256]
+	let suites: List[CipherSuite] = [
+		.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256
+	]
 	for suite in suites {
 		let secret = ZeroBytes(suite.Hash().DigestLen())
 		secret.Set(0, 0x77u8)
@@ -298,7 +318,17 @@ fun TestRecordCipherReuseBuffersAndParts(t: ^testing.Test) {
 		let part2 = TestWave4aSeqBytes(16284, 2)
 		var iter: I64 = 0
 		for iter < 4 {
-			match SealInnerPartsInto(enc.suite, enc.aesCipher, enc.chachaKey, enc.iv, enc.seqBox, CONTENT_APPLICATION_DATA, part1.AsSlice(), part2.AsSlice(), recBuf) {
+			match SealInnerPartsInto(
+				enc.suite,
+				enc.aesCipher,
+				enc.chachaKey,
+				enc.iv,
+				enc.seqBox,
+				CONTENT_APPLICATION_DATA,
+				part1.AsSlice(),
+				part2.AsSlice(),
+				recBuf
+			) {
 				.Ok(_) => {}
 				.Err(e) => {
 					t.Fail(e)

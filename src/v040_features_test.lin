@@ -1,0 +1,1102 @@
+//! Tests for `tls` 0.4.0 features:
+//! - `std.io.Reader` / `std.io.Writer` contract alignment on `TlsStream` (`ReadIo`/`WriteIo`) and `TlsIoStream`
+//! - B1 `TlsStream.TakeRawHandoff()` wire/plaintext/key continuity & non-closing `Close()`
+//! - `ClientHelloProfile` wire format (extension order, RFC 8701 GREASE, 32-byte `sessionId`, ALPN, cipher suites)
+//! - Server `ClientHelloInspector` `.Accept` and `.Fallback(rawClientHelloBytes, tcp)` transparent handoff
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.io
+import std.net
+import std.testing
+
+fun MakeSeqBytesV040(n: I64, start: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push((start + i & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestStdIoContractOnTlsStreamAndTlsIoStream(t: ^testing.Test) {
+	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	srvCfg.alpnProtocols = ["h2"]
+	let rootCert = match ParseX509Der(srvCfg.certChainDer[0]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	var listener = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port = listener.Port() as I64
+
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var stream = match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer {
+			stream.Close()
+		}
+
+		// Contract checks directly on TlsStream.ReadIo / WriteIo
+		let scratch: List[U8] = []
+		match stream.ReadIo(scratch, -1) {
+			.Ok(_) => return false
+			.Err(e) => if e.kind != .InvalidInput {
+				return false
+			}
+		}
+		match stream.ReadIo(scratch, 0) {
+			.Ok(n) => if n != 0 || scratch.Len() != 0 {
+				return false
+			}
+			.Err(_) => return false
+		}
+		let empty: List[U8] = []
+		match stream.WriteIo(empty.AsSlice()) {
+			.Ok(n) => if n != 0 {
+				return false
+			}
+			.Err(_) => return false
+		}
+
+		// Read 20000 bytes via ReadIo (crosses 16 KiB TLS record boundary)
+		let recv = List[U8].WithCapacity(20000)
+		for recv.Len() < 20000 {
+			let n = match stream.ReadIo(recv, 20000 - recv.Len()) {
+				.Ok(v) => v
+				.Err(_) => return false
+			}
+			if n == 0 {
+				return false
+			}
+		}
+		match stream.WriteIo(recv.AsSlice()) {
+			.Ok(n) => if n != 20000 {
+				return false
+			}
+			.Err(_) => return false
+		}
+		true
+	}
+
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.rootCas = [rootCert]
+	cliCfg.alpnProtocols = ["h2"]
+	cliCfg.enablePostQuantum = false
+
+	let cli = match TlsClient.Connect("localhost", port, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("TlsClient.Connect failed: " + e)
+			return
+		}
+	}
+	var cliIo = cli.IntoIo()
+
+	// Contract checks on TlsIoStream: io.Reader / io.Writer
+	let checkBuf: List[U8] = []
+	match cliIo.Read(checkBuf, -42) {
+		.Ok(_) => t.Fail("TlsIoStream.Read(-42) must return InvalidInput")
+		.Err(e) => t.Assert(e.kind == .InvalidInput, "expected InvalidInput, got " + e.ToString())
+	}
+	match cliIo.Read(checkBuf, 0) {
+		.Ok(n) => {
+			t.Equal(n, 0)
+			t.Equal(checkBuf.Len(), 0)
+		}
+		.Err(e) => t.Fail("TlsIoStream.Read(0) failed: " + e.ToString())
+	}
+
+	let payload = MakeSeqBytesV040(20000, 3)
+	match io.WriteAll(var cliIo, payload.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => {
+			cliIo.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("io.WriteAll failed: " + e.ToString())
+			return
+		}
+	}
+
+	let echoed = List[U8].WithCapacity(20000)
+	match io.ReadExact(var cliIo, echoed, 20000) {
+		.Ok(_) => {}
+		.Err(e) => {
+			cliIo.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("io.ReadExact failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(ConstantTimeEqual(echoed, payload), "std.io echoed payload mismatch")
+
+	// Peer closes cleanly -> next Read returns 0 (EOF)
+	let eofBuf: List[U8] = []
+	match cliIo.Read(eofBuf, 64) {
+		.Ok(n) => t.Equal(n, 0)
+		.Err(e) => t.Fail("expected clean EOF, got error: " + e.ToString())
+	}
+
+	cliIo.Close()
+	listener.Close()
+	t.Assert(srvTask.Join(), "server std.io contract task failed")
+}
+
+@Test
+fun TestTakeRawHandoffContinuityAcrossCipherSuites(t: ^testing.Test) {
+	let suites: List[CipherSuite] = [
+		.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256
+	]
+	for suite in suites {
+		var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		srvCfg.alpnProtocols = ["h2"]
+		srvCfg.cipherSuites = [suite]
+		let rootCert = match ParseX509Der(srvCfg.certChainDer[0]) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+
+		var listener = match ListenV4(0u16) {
+			.Ok(l) => l
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+		let port = listener.Port() as I64
+
+		let srvTask = spawn {
+			let tcp = match listener.Accept() {
+				.Ok(s) => s
+				.Err(_) => return false
+			}
+			var stream = match TlsServer.Accept(tcp, srvCfg) {
+				.Ok(s) => s
+				.Err(_) => return false
+			}
+			// Simulate a caller with `defer { streamCopy.Close() }` on a shallow value copy
+			var streamCopy = stream
+
+			// Read only 6 bytes of the first record so unreadPlain is non-empty!
+			let head = match stream.Read(6) {
+				.Ok(v) => v
+				.Err(_) => return false
+			}
+			if BytesToString(head) != "HELLO-" {
+				return false
+			}
+
+			var handoff = match stream.TakeRawHandoff() {
+				.Ok(h) => h
+				.Err(_) => return false
+			}
+			if !stream.IsHandedOff() || !streamCopy.IsHandedOff() {
+				return false
+			}
+
+			// Close both original and value copy: MUST NOT send close_notify and MUST NOT close tcp!
+			stream.Close()
+			streamCopy.Close()
+
+			// Subsequent Read / Write / ReadIo / WriteIo / TakeRawHandoff MUST return .Err(...)
+			if let .Ok(_) = stream.Read(16) {
+				return false
+			}
+			if let .Ok(_) = stream.Write(StringToBytes("x")) {
+				return false
+			}
+			let dummyBuf: List[U8] = []
+			if let .Ok(_) = stream.ReadIo(dummyBuf, 16) {
+				return false
+			}
+			if let .Ok(_) = stream.WriteIo("x".Bytes()) {
+				return false
+			}
+			if let .Ok(_) = stream.TakeRawHandoff() {
+				return false
+			}
+			if let .Ok(_) = streamCopy.Read(16) {
+				return false
+			}
+
+			// Verify exported metadata & unreadPlain
+			if handoff.alpn != "h2" {
+				return false
+			}
+			if handoff.cipherSuite != suite.Code() as U16 {
+				return false
+			}
+			if handoff.readKey.Len() != suite.KeyLen() || handoff.writeKey.Len() != suite.KeyLen() {
+				return false
+			}
+			if handoff.readIv.Len() != 12 || handoff.writeIv.Len() != 12 {
+				return false
+			}
+			if handoff.readSeq != 1u64 || handoff.writeSeq != 0u64 {
+				return false
+			}
+			if BytesToString(handoff.unreadPlain) != "PARTIAL-RECORD" {
+				return false
+			}
+
+			// Reconstruct RecordCiphers from handed-off keys/IVs/seq and continue speaking TLS 1.3
+			// directly over handoff.unreadWire + handoff.tcp!
+			var readCipher = match RecordCipher.FromTrafficKeys(suite, TrafficKeys{ key: handoff.readKey; iv: handoff.readIv }) {
+				.Ok(c) => c
+				.Err(_) => return false
+			}
+			readCipher.SetSequenceNumber(handoff.readSeq)
+			var writeCipher = match RecordCipher.FromTrafficKeys(suite, TrafficKeys{ key: handoff.writeKey; iv: handoff.writeIv }) {
+				.Ok(c) => c
+				.Err(_) => return false
+			}
+			writeCipher.SetSequenceNumber(handoff.writeSeq)
+
+			// Seed a fresh WireReader with any unreadWire bytes already buffered before handoff
+			var rawWire = WireReader{ tcp: handoff.tcp; buf: handoff.unreadWire; off: 0 }
+			let rec2 = match rawWire.ReadRawRecord() {
+				.Ok(r) => r
+				.Err(_) => {
+					handoff.tcp.Close()
+					return false
+				}
+			}
+			let dec2 = match readCipher.DecryptRecord(rec2.header, rec2.payload) {
+				.Ok(d) => d
+				.Err(_) => {
+					handoff.tcp.Close()
+					return false
+				}
+			}
+			if dec2.contentType != CONTENT_APPLICATION_DATA ||
+					BytesToString(dec2.payload) != "SECOND-QUEUED-RECORD" {
+				handoff.tcp.Close()
+				return false
+			}
+
+			// Encrypt a reply record using handed-off write key/IV/seq and send over handoff.tcp
+			let replyRec = match writeCipher.EncryptRecord(CONTENT_APPLICATION_DATA, StringToBytes("HANDOFF-REPLY-OK")) {
+				.Ok(r) => r
+				.Err(_) => {
+					handoff.tcp.Close()
+					return false
+				}
+			}
+			if let .Err(_) = SendAllTcp(handoff.tcp, replyRec) {
+				handoff.tcp.Close()
+				return false
+			}
+			// Send close_notify cleanly so client sees EOF after reading reply
+			let alertRec = match writeCipher.EncryptRecord(CONTENT_ALERT, [ALERT_WARNING, ALERT_CLOSE_NOTIFY]) {
+				.Ok(r) => r
+				.Err(_) => {
+					handoff.tcp.Close()
+					return false
+				}
+			}
+			_ = SendAllTcp(handoff.tcp, alertRec)
+			handoff.tcp.Close()
+			true
+		}
+
+		var cliCfg = TlsClientConfig.Default()
+		cliCfg.rootCas = [rootCert]
+		cliCfg.alpnProtocols = ["h2"]
+		cliCfg.cipherSuites = [suite]
+		cliCfg.enablePostQuantum = false
+
+		var cli = match TlsClient.Connect("localhost", port, cliCfg) {
+			.Ok(s) => s
+			.Err(e) => {
+				listener.Close()
+				_ = srvTask.Join()
+				t.Fail("TlsClient.Connect failed for " + suite.Name() + ": " + e)
+				return
+			}
+		}
+		if let .Err(e) = cli.WriteString("HELLO-PARTIAL-RECORD") {
+			cli.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("write 1 failed: " + e)
+			return
+		}
+		if let .Err(e) = cli.WriteString("SECOND-QUEUED-RECORD") {
+			cli.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("write 2 failed: " + e)
+			return
+		}
+		let reply = match cli.ReadString(128) {
+			.Ok(s) => s
+			.Err(e) => {
+				cli.Close()
+				listener.Close()
+				_ = srvTask.Join()
+				t.Fail("client ReadString after server handoff failed: " + e)
+				return
+			}
+		}
+		t.Equal(reply, "HANDOFF-REPLY-OK")
+		cli.Close()
+		listener.Close()
+		t.Assert(srvTask.Join(), "handoff continuity failed for " + suite.Name())
+	}
+}
+
+@Test
+fun TestTakeRawHandoffBothSidesRawTcpAndClosedRejection(t: ^testing.Test) {
+	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let rootCert = match ParseX509Der(srvCfg.certChainDer[0]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	var listener = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port = listener.Port() as I64
+
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var stream = match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		let ping = match stream.ReadString(64) {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		if ping != "TLS-PING" {
+			return false
+		}
+		if let .Err(_) = stream.WriteString("TLS-PONG") {
+			return false
+		}
+
+		let h = match stream.TakeRawHandoff() {
+			.Ok(v) => v
+			.Err(_) => return false
+		}
+		// Close must be a no-op so no close_notify pollutes the raw TCP stream!
+		stream.Close()
+
+		var rawTcp = h.tcp
+		let buf = CloneBytes(h.unreadWire)
+		for buf.Len() < 12 {
+			match rawTcp.Read(buf, 12 - buf.Len()) {
+				.Ok(n) => if n == 0 {
+					rawTcp.Close()
+					return false
+				}
+				.Err(_) => {
+					rawTcp.Close()
+					return false
+				}
+			}
+		}
+		if BytesToString(buf) != "RAW-TCP-DATA" {
+			rawTcp.Close()
+			return false
+		}
+		_ = SendAllTcp(rawTcp, StringToBytes("RAW-TCP-ECHO"))
+		rawTcp.Close()
+		true
+	}
+
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.rootCas = [rootCert]
+	cliCfg.enablePostQuantum = false
+
+	var cli = match TlsClient.Connect("localhost", port, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(cli.WriteString("TLS-PING").IsOk(), "write TLS-PING failed")
+	let pong = match cli.ReadString(64) {
+		.Ok(s) => s
+		.Err(e) => {
+			cli.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(pong, "TLS-PONG")
+
+	let cliHandoff = match cli.TakeRawHandoff() {
+		.Ok(h) => h
+		.Err(e) => {
+			cli.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail(e)
+			return
+		}
+	}
+	cli.Close()
+	t.Assert(SendAllTcp(cliHandoff.tcp, StringToBytes("RAW-TCP-DATA")).IsOk(), "raw tcp send failed")
+
+	var cliRawTcp = cliHandoff.tcp
+	let got = CloneBytes(cliHandoff.unreadWire)
+	for got.Len() < 12 {
+		match cliRawTcp.Read(got, 12 - got.Len()) {
+			.Ok(n) => if n == 0 {
+				break
+			}
+			.Err(e) => {
+				cliRawTcp.Close()
+				listener.Close()
+				_ = srvTask.Join()
+				t.Fail("raw tcp read failed: " + e.ToString())
+				return
+			}
+		}
+	}
+	t.Equal(BytesToString(got), "RAW-TCP-ECHO")
+	cliRawTcp.Close()
+	listener.Close()
+	t.Assert(srvTask.Join(), "both-sides handoff server failed")
+
+	// Also verify TakeRawHandoff on a closed stream fails cleanly
+	var listener2 = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port2 = listener2.Port() as I64
+	let srvTask2 = spawn {
+		let tcp = match listener2.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var s = match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(v) => v
+			.Err(_) => return false
+		}
+		s.Close()
+		true
+	}
+	var cli2 = match TlsClient.Connect("localhost", port2, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			listener2.Close()
+			_ = srvTask2.Join()
+			t.Fail(e)
+			return
+		}
+	}
+	cli2.Close()
+	if let .Ok(_) = cli2.TakeRawHandoff() {
+		t.Fail("TakeRawHandoff on closed stream must fail")
+	}
+	listener2.Close()
+	t.Assert(srvTask2.Join(), "closed handoff server failed")
+}
+
+@Test
+fun TestClientHelloProfileWireFormatAndEndToEndHandshake(t: ^testing.Test) {
+	// GREASE helpers
+	t.Assert(IsGreaseValue(0x0a0a), "0x0a0a must be GREASE")
+	t.Assert(IsGreaseValue(0xfafa), "0xfafa must be GREASE")
+	t.Assert(!IsGreaseValue(0x1301), "0x1301 must not be GREASE")
+	t.Assert(!IsGreaseValue(0x0a1a), "mismatched bytes must not be GREASE")
+	let randG = match RandomGreaseValue() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(IsGreaseValue(randG), "RandomGreaseValue must return valid RFC 8701 GREASE")
+
+	let customSid = MakeSeqBytesV040(32, 0xA0)
+	let customOrder: List[I64] = [
+		EXT_KEY_SHARE, EXT_ALPN, EXT_SERVER_NAME, EXT_SUPPORTED_VERSIONS, EXT_SIGNATURE_ALGORITHMS,
+		EXT_SUPPORTED_GROUPS
+	]
+	let profile = ClientHelloProfile{
+		extensionOrder: customOrder
+		grease: true
+		greaseValues: [0x1a1a, 0x3a3a, 0x5a5a, 0x7a7a, 0x9a9a]
+		sessionId: customSid
+		alpnProtocols: ["h2", "http/1.1"]
+		cipherSuites: [.TlsChacha20Poly1305Sha256, .TlsAes256GcmSha384]
+		extraCipherSuiteCodes: [0xc02f]
+		extraExtensions: [TlsExtension{ extType: 0x0017; data: [] }]
+	}
+
+	let clientRandom = MakeSeqBytesV040(32, 1)
+	let dummySid = ZeroBytes(32)
+	let xKp = match X25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let chMsg = BuildClientHelloWithProfile(
+		clientRandom,
+		dummySid,
+		[.TlsAes128GcmSha256],
+		"utls.example.com",
+		["http/1.1"],
+		[.X25519],
+		[KeyShareEntry{ group: NamedGroup.X25519.Code(); keyExchange: xKp.publicKey }],
+		[],
+		profile
+	)
+	t.Assert(chMsg.Len() > 4 && chMsg[0] == HS_CLIENT_HELLO, "must have ClientHello handshake header")
+	let body = SliceBytes(chMsg, 4, chMsg.Len())
+
+	let parsed = match ParseClientHello(body) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("ParseClientHello failed: " + e)
+			return
+		}
+	}
+	t.Assert(ConstantTimeEqual(parsed.sessionId, customSid), "custom 32B sessionId mismatch")
+	t.Assert(parsed.supportsTls13, "GREASE supported_versions must preserve TLS 1.3")
+	t.Equal(parsed.sniHost, "utls.example.com")
+	t.Equal(parsed.alpnProtocols.Len(), 2)
+	t.Equal(parsed.alpnProtocols[0], "h2")
+	t.Equal(parsed.alpnProtocols[1], "http/1.1")
+
+	// Cipher suites: GREASE 0x1a1a, 0x1303, 0x1302, 0xc02f
+	t.Equal(parsed.cipherSuites.Len(), 4)
+	t.Equal(parsed.cipherSuites[0], 0x1a1a)
+	t.Equal(parsed.cipherSuites[1], 0x1303)
+	t.Equal(parsed.cipherSuites[2], 0x1302)
+	t.Equal(parsed.cipherSuites[3], 0xc02f)
+
+	// Supported groups & key_share: GREASE 0x3a3a first, then X25519
+	t.Equal(parsed.supportedGroups.Len(), 2)
+	t.Equal(parsed.supportedGroups[0], 0x3a3a)
+	t.Equal(parsed.supportedGroups[1], NamedGroup.X25519.Code())
+	t.Equal(parsed.keyShares.Len(), 2)
+	t.Equal(parsed.keyShares[0].group, 0x3a3a)
+	t.Equal(parsed.keyShares[0].keyExchange.Len(), 1)
+	t.Equal(parsed.keyShares[1].group, NamedGroup.X25519.Code())
+
+	// Exact wire extension order: lead GREASE 0x7a7a -> customOrder -> extra 0x0017 -> trail GREASE 0x9a9a
+	let wireExts = match ParseClientHelloExtensions(body) {
+		.Ok(es) => es
+		.Err(e) => {
+			t.Fail("ParseClientHelloExtensions failed: " + e)
+			return
+		}
+	}
+	t.Equal(wireExts.Len(), 9)
+	t.Equal(wireExts[0].extType, 0x7a7a)
+	t.Equal(wireExts[0].data.Len(), 0)
+	t.Equal(wireExts[1].extType, EXT_KEY_SHARE)
+	t.Equal(wireExts[2].extType, EXT_ALPN)
+	t.Equal(wireExts[3].extType, EXT_SERVER_NAME)
+	t.Equal(wireExts[4].extType, EXT_SUPPORTED_VERSIONS)
+	t.Equal(wireExts[5].extType, EXT_SIGNATURE_ALGORITHMS)
+	t.Equal(wireExts[6].extType, EXT_SUPPORTED_GROUPS)
+	t.Equal(wireExts[7].extType, 0x0017)
+	t.Equal(wireExts[8].extType, 0x9a9a)
+	t.Equal(wireExts[8].data.Len(), 1)
+	t.Equal(parsed.extensionTypes.Len(), 9)
+	t.Equal(parsed.extensionTypes[0], 0x7a7a)
+	t.Equal(parsed.extensionTypes[1], EXT_KEY_SHARE)
+
+	// End-to-end TLS 1.3 handshake using ClientHelloProfile + Server inspector verifying received wire fields
+	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	srvCfg.alpnProtocols = ["h2", "http/1.1"]
+	srvCfg.cipherSuites = [.TlsChacha20Poly1305Sha256, .TlsAes128GcmSha256]
+	let rootCert = match ParseX509Der(srvCfg.certChainDer[0]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	var listener = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port = listener.Port() as I64
+
+	let expectedSid = CloneBytes(customSid)
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		let inspector: ClientHelloInspector = (ch, rawWire, fbTcp) => {
+			if rawWire.Len() < 5 || rawWire[0] != CONTENT_HANDSHAKE {
+				return .Fallback(rawWire, fbTcp)
+			}
+			if !ConstantTimeEqual(ch.sessionId, expectedSid) {
+				return .Fallback(rawWire, fbTcp)
+			}
+			if ch.extensionTypes.Len() < 3 || ch.extensionTypes[0] != 0x7a7a ||
+					ch.extensionTypes[1] != EXT_KEY_SHARE {
+				return .Fallback(rawWire, fbTcp)
+			}
+			.Accept
+		}
+		var stream = match TlsServer.AcceptWithInspector(tcp, srvCfg, .Some(inspector)) {
+			.Ok(.Accepted(s)) => s
+			.Ok(.Fallback(_, fbTcp)) => {
+				var ft = fbTcp
+				ft.Close()
+				return false
+			}
+			.Err(_) => return false
+		}
+		defer {
+			stream.Close()
+		}
+		let msg = match stream.ReadString(64) {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		if msg != "UTLS-OK" {
+			return false
+		}
+		stream.WriteString("SERVER-ACCEPTED").IsOk()
+	}
+
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.rootCas = [rootCert]
+	cliCfg.enablePostQuantum = false
+	cliCfg.clientHelloProfile = .Some(profile)
+
+	var cli = match TlsClient.Connect("localhost", port, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("TlsClient.Connect with ClientHelloProfile failed: " + e)
+			return
+		}
+	}
+	t.Equal(cli.NegotiatedAlpn(), "h2")
+	t.Equal(cli.CipherSuite().Code(), 0x1303)
+	t.Assert(cli.WriteString("UTLS-OK").IsOk(), "write failed")
+	let resp = match cli.ReadString(64) {
+		.Ok(s) => s
+		.Err(e) => {
+			cli.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(resp, "SERVER-ACCEPTED")
+	cli.Close()
+	listener.Close()
+	t.Assert(srvTask.Join(), "ClientHelloProfile server task failed")
+
+	// Reject >32-byte sessionId in TlsClient.Handshake
+	var badListener = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let badPort = badListener.Port() as I64
+	let badSrv = spawn {
+		if let .Ok(s) = badListener.Accept() {
+			var sm = s
+			sm.Close()
+		}
+	}
+	var badCfg = TlsClientConfig.Default()
+	badCfg.insecureSkipVerify = true
+	badCfg.clientHelloProfile = .Some(ClientHelloProfile{ sessionId: MakeSeqBytesV040(33, 0) })
+	if let .Ok(s) = TlsClient.Connect("localhost", badPort, badCfg) {
+		var sm = s
+		sm.Close()
+		t.Fail("sessionId > 32 bytes must be rejected")
+	}
+	badListener.Close()
+	badSrv.Join()
+}
+
+@Test
+fun TestServerClientHelloInspectorFallbackTransparentTlsRelay(t: ^testing.Test) {
+	// Server B: real camouflage / fallback TLS 1.3 origin server
+	var fallbackSrvCfg = match TlsServerConfig.SelfSignedEd25519("fallback.local", ["fallback.local"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	fallbackSrvCfg.alpnProtocols = ["http/1.1"]
+	let fallbackRoot = match ParseX509Der(fallbackSrvCfg.certChainDer[0]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var fallbackListener = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let fallbackPort = fallbackListener.Port() as I64
+	let fallbackSrvTask = spawn {
+		let tcp = match fallbackListener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var stream = match TlsServer.Accept(tcp, fallbackSrvCfg) {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer {
+			stream.Close()
+		}
+		let req = match stream.ReadString(128) {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		if req != "GET /camouflage HTTP/1.1" {
+			return false
+		}
+		stream.WriteString("HELLO-FROM-FALLBACK-SERVER-B").IsOk()
+	}
+
+	// Server A: REALITY-style front server with a DIFFERENT cert & secret sessionId check
+	var frontSrvCfg = match TlsServerConfig.SelfSignedEd25519("front.local", ["front.local"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			fallbackListener.Close()
+			_ = fallbackSrvTask.Join()
+			t.Fail(e)
+			return
+		}
+	}
+	var frontListener = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			fallbackListener.Close()
+			_ = fallbackSrvTask.Join()
+			t.Fail(e)
+			return
+		}
+	}
+	let frontPort = frontListener.Port() as I64
+
+	let secretToken = MakeSeqBytesV040(32, 0xEE)
+	let frontSrvTask = spawn {
+		let tcp = match frontListener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		let inspector: ClientHelloInspector = (ch, rawWire, fbTcp) => {
+			if ConstantTimeEqual(ch.sessionId, secretToken) {
+				.Accept
+			} else {
+				.Fallback(rawWire, fbTcp)
+			}
+		}
+		match TlsServer.AcceptWithInspector(tcp, frontSrvCfg, .Some(inspector)) {
+			.Ok(.Fallback(rawClientHello, clientTcp)) => {
+				var cTcp = clientTcp
+				if rawClientHello.Len() < 5 || rawClientHello[0] != CONTENT_HANDSHAKE {
+					cTcp.Close()
+					return false
+				}
+				// Dial camouflage Server B and replay rawClientHello verbatim
+				let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), fallbackPort as U16)
+				var upstream = match net.TcpStream.Connect(addr) {
+					.Ok(u) => u
+					.Err(_) => {
+						cTcp.Close()
+						return false
+					}
+				}
+				if let .Err(_) = SendAllTcp(upstream, rawClientHello) {
+					upstream.Close()
+					cTcp.Close()
+					return false
+				}
+				// Pump bytes bidirectionally between clientTcp and upstream Server B
+				let cForSpawn = clientTcp
+				let uForSpawn = upstream
+				let c2u = spawn {
+					var cRead = cForSpawn
+					var uWrite = uForSpawn
+					let buf = List[U8].WithCapacity(4096)
+					for true {
+						buf.Clear()
+						match cRead.Read(buf, 4096) {
+							.Ok(n) => {
+								if n == 0 {
+									break
+								}
+								if let .Err(_) = SendAllTcp(uWrite, buf) {
+									break
+								}
+							}
+							.Err(_) => break
+						}
+					}
+					uWrite.Close()
+				}
+				var uRead = upstream
+				let buf2 = List[U8].WithCapacity(4096)
+				for true {
+					buf2.Clear()
+					match uRead.Read(buf2, 4096) {
+						.Ok(n) => {
+							if n == 0 {
+								break
+							}
+							if let .Err(_) = SendAllTcp(cTcp, buf2) {
+								break
+							}
+						}
+						.Err(_) => break
+					}
+				}
+				cTcp.Close()
+				c2u.Join()
+				true
+			}
+			.Ok(.Accepted(s)) => {
+				var sm = s
+				sm.Close()
+				false
+			}
+			.Err(_) => false
+		}
+	}
+
+	// Client connects to front Server A WITHOUT secretToken, trusting Server B's cert for "fallback.local"
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.serverName = "fallback.local"
+	cliCfg.rootCas = [fallbackRoot]
+	cliCfg.alpnProtocols = ["http/1.1"]
+	cliCfg.enablePostQuantum = false
+
+	var cli = match TlsClient.Connect("127.0.0.1", frontPort, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			frontListener.Close()
+			fallbackListener.Close()
+			_ = frontSrvTask.Join()
+			_ = fallbackSrvTask.Join()
+			t.Fail("Client handshake through .Fallback relay failed: " + e)
+			return
+		}
+	}
+	t.Equal(cli.NegotiatedAlpn(), "http/1.1")
+	t.Assert(cli.WriteString("GET /camouflage HTTP/1.1").IsOk(), "write through fallback failed")
+	let resp = match cli.ReadString(128) {
+		.Ok(s) => s
+		.Err(e) => {
+			cli.Close()
+			frontListener.Close()
+			fallbackListener.Close()
+			_ = frontSrvTask.Join()
+			_ = fallbackSrvTask.Join()
+			t.Fail("read through fallback failed: " + e)
+			return
+		}
+	}
+	t.Equal(resp, "HELLO-FROM-FALLBACK-SERVER-B")
+	cli.Close()
+	frontListener.Close()
+	fallbackListener.Close()
+	t.Assert(frontSrvTask.Join(), "front fallback relay failed")
+	t.Assert(fallbackSrvTask.Join(), "fallback origin server failed")
+}
+
+@Test
+fun TestServerClientHelloInspectorFallbackPreservesTrailingWireBytes(t: ^testing.Test) {
+	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var listener = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port = listener.Port() as I64
+
+	let xKp = match X25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			listener.Close()
+			t.Fail(e)
+			return
+		}
+	}
+	let ch = BuildClientHello(
+		MakeSeqBytesV040(32, 1),
+		MakeSeqBytesV040(32, 2),
+		[.TlsAes128GcmSha256],
+		"probe.local",
+		[],
+		[.X25519],
+		[KeyShareEntry{ group: NamedGroup.X25519.Code(); keyExchange: xKp.publicKey }],
+		[]
+	)
+	let chRec = EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0301, ch)
+	let trailing = StringToBytes("TRAILING-WIRE-BYTES")
+	let combined = ConcatBytes(chRec, trailing)
+
+	let expectedRecLen = chRec.Len()
+	let expectedCombined = CloneBytes(combined)
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		let inspector: ClientHelloInspector = (chParsed, rawWire, fbTcp) => {
+			if chParsed.sniHost != "probe.local" {
+				return .Accept
+			}
+			.Fallback(rawWire, fbTcp)
+		}
+		match TlsServer.AcceptWithInspector(tcp, srvCfg, .Some(inspector)) {
+			.Ok(.Fallback(rawBytes, fbTcp)) => {
+				// rawBytes must start with the exact ClientHello record; any remaining trailing bytes
+				// either already arrived in rawBytes or can be read continuously from fbTcp.
+				let all = CloneBytes(rawBytes)
+				var mutTcp = fbTcp
+				for all.Len() < expectedCombined.Len() {
+					match mutTcp.Read(all, expectedCombined.Len() - all.Len()) {
+						.Ok(n) => if n == 0 {
+							break
+						}
+						.Err(_) => break
+					}
+				}
+				if rawBytes.Len() < expectedRecLen {
+					mutTcp.Close()
+					return false
+				}
+				if !ConstantTimeEqual(all, expectedCombined) {
+					mutTcp.Close()
+					return false
+				}
+				_ = SendAllTcp(mutTcp, StringToBytes("FALLBACK-ALIVE"))
+				mutTcp.Close()
+				true
+			}
+			_ => false
+		}
+	}
+
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)
+	var cliTcp = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(SendAllTcp(cliTcp, combined).IsOk(), "send combined failed")
+	let reply = List[U8].WithCapacity(32)
+	for reply.Len() < 14 {
+		match cliTcp.Read(reply, 14 - reply.Len()) {
+			.Ok(n) => if n == 0 {
+				break
+			}
+			.Err(e) => {
+				cliTcp.Close()
+				listener.Close()
+				_ = srvTask.Join()
+				t.Fail(e.ToString())
+				return
+			}
+		}
+	}
+	t.Equal(BytesToString(reply), "FALLBACK-ALIVE")
+	cliTcp.Close()
+	listener.Close()
+	t.Assert(srvTask.Join(), "trailing wire bytes fallback server failed")
+}

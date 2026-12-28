@@ -45,8 +45,14 @@ fun WaitPeerClose(tcp: net.TcpStream) {
 @Test
 fun TestSha384AndTlsKeyScheduleRfc8448(t: ^testing.Test) {
 	// FIPS 180-4 SHA-384 standard vectors
-	t.Equal(BytesToHex(Sha384([])), "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b")
-	t.Equal(BytesToHex(Sha384(StringToBytes("abc"))), "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+	t.Equal(
+		BytesToHex(Sha384([])),
+		"38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+	)
+	t.Equal(
+		BytesToHex(Sha384(StringToBytes("abc"))),
+		"cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+	)
 
 	// Official RFC 8448 Section 3 (Simple 1-RTT Handshake) key schedule vectors
 	let shared = MustHex(t, "8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d")
@@ -61,8 +67,14 @@ fun TestSha384AndTlsKeyScheduleRfc8448(t: ^testing.Test) {
 		return
 	}
 	t.Equal(BytesToHex(ks.handshakeSecret), "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac")
-	t.Equal(BytesToHex(ks.clientHandshakeTrafficSecret), "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")
-	t.Equal(BytesToHex(ks.serverHandshakeTrafficSecret), "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38")
+	t.Equal(
+		BytesToHex(ks.clientHandshakeTrafficSecret),
+		"b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21"
+	)
+	t.Equal(
+		BytesToHex(ks.serverHandshakeTrafficSecret),
+		"b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38"
+	)
 
 	let sHsKeys = match DeriveTrafficKeys(.TlsAes128GcmSha256, ks.serverHandshakeTrafficSecret) {
 		.Ok(k) => k
@@ -107,7 +119,9 @@ fun TestSha384AndTlsKeyScheduleRfc8448(t: ^testing.Test) {
 
 @Test
 fun TestRecordLayerEncryptDecryptSequenceAndTamper(t: ^testing.Test) {
-	let suites: List[CipherSuite] = [.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256]
+	let suites: List[CipherSuite] = [
+		.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256
+	]
 	for suite in suites {
 		let secret = ZeroBytes(suite.Hash().DigestLen())
 		secret.Set(0, 0x42 as U8)
@@ -142,7 +156,10 @@ fun TestRecordLayerEncryptDecryptSequenceAndTamper(t: ^testing.Test) {
 				return
 			}
 		}
-		t.Assert(!ConstantTimeEqual(rec0, rec1), "identical plaintexts must encrypt differently across sequence numbers")
+		t.Assert(
+			!ConstantTimeEqual(rec0, rec1),
+			"identical plaintexts must encrypt differently across sequence numbers"
+		)
 		t.Assert(enc.SequenceNumber() == 2 as U64, "encoder sequence number must be 2")
 
 		// Decrypt in order
@@ -158,7 +175,7 @@ fun TestRecordLayerEncryptDecryptSequenceAndTamper(t: ^testing.Test) {
 
 		// Tampered ciphertext byte must fail authentication (and NOT advance seq)
 		let tampered = CloneBytes(rec1)
-		tampered.Set(10, tampered[10] ^ 0x01 as U8)
+		tampered.Set(10, tampered[10] ^ (0x01 as U8))
 		if let .Ok(_) = dec.DecryptRecord(SliceBytes(tampered, 0, 5), SliceBytes(tampered, 5, tampered.Len())) {
 			t.Fail("tampered ciphertext should fail AEAD tag check")
 		}
@@ -222,7 +239,7 @@ fun TestX25519MlKem768HybridKeyExchange(t: ^testing.Test) {
 
 	// Tampered ML-KEM ciphertext must trigger FIPS 203 implicit rejection -> different shared secret
 	let badShare = CloneBytes(srv.serverShare)
-	badShare.Set(100, badShare[100] ^ 0x55 as U8)
+	badShare.Set(100, badShare[100] ^ (0x55 as U8))
 	let badSecret = match X25519MlKem768ClientDecaps(kp, badShare) {
 		.Ok(s) => s
 		.Err(e) => {
@@ -230,7 +247,10 @@ fun TestX25519MlKem768HybridKeyExchange(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Assert(!ConstantTimeEqual(badSecret, srv.sharedSecret), "tampered ML-KEM ciphertext must produce distinct implicit rejection secret")
+	t.Assert(
+		!ConstantTimeEqual(badSecret, srv.sharedSecret),
+		"tampered ML-KEM ciphertext must produce distinct implicit rejection secret"
+	)
 }
 
 @Test
@@ -295,18 +315,33 @@ fun TestEcdsaP256AndRsaVerifyVectors(t: ^testing.Test) {
 	let badMsg = StringToBytes("lin-tls-verify-tamper")
 
 	// OpenSSL 3.5 generated ECDSA P-256 + SHA-256 vector
-	let p256Pub = MustHex(t, "04ec42986ba1b239aad4f6287a803a74e4ae2a7db2500999e995a3d21a2c147797dd9b0d2138f5baca2d3394d38ab132d698f35314c88f751a61eeb30a33d0e282")
-	let p256Sig = MustHex(t, "30450221009dc8e7e1e518dace07e0b80db40127300723c11a6cb5c19822776194a4ff7d2002200dfbea5654e7fc2e4541dadb495703b0aa1aad7af57e44c6956087ce0e4d932a")
+	let p256Pub = MustHex(
+		t,
+		"04ec42986ba1b239aad4f6287a803a74e4ae2a7db2500999e995a3d21a2c147797dd9b0d2138f5baca2d3394d38ab132d698f35314c88f751a61eeb30a33d0e282"
+	)
+	let p256Sig = MustHex(
+		t,
+		"30450221009dc8e7e1e518dace07e0b80db40127300723c11a6cb5c19822776194a4ff7d2002200dfbea5654e7fc2e4541dadb495703b0aa1aad7af57e44c6956087ce0e4d932a"
+	)
 	t.Assert(EcdsaP256VerifySha256(p256Pub, msg, p256Sig), "ECDSA P-256 valid signature must verify")
 	t.Assert(!EcdsaP256VerifySha256(p256Pub, badMsg, p256Sig), "ECDSA P-256 tampered message must fail")
 
 	// OpenSSL 3.5 generated RSA-1024 PSS-SHA256 & PKCS#1 v1.5 SHA-256 vectors
 	let rsaKey = RsaPublicKey{
-		modulus: MustHex(t, "c6802b9a70c57b2461bbe56936fa6e7fbbb6a6700ccfb516baeae779a8f1211748dc371adcec38ab6edc485c653b9b2f8174c06e0d9c681f0c706a6268f3bac8436fa7f8fb7215ca2b0955a44c2e55cbf53843d2448bd452852eec4a111fa0e0ed2dd12fd7c2c0ee113f693aded23738745372a4642041f0081645192d5f3203")
+		modulus: MustHex(
+			t,
+			"c6802b9a70c57b2461bbe56936fa6e7fbbb6a6700ccfb516baeae779a8f1211748dc371adcec38ab6edc485c653b9b2f8174c06e0d9c681f0c706a6268f3bac8436fa7f8fb7215ca2b0955a44c2e55cbf53843d2448bd452852eec4a111fa0e0ed2dd12fd7c2c0ee113f693aded23738745372a4642041f0081645192d5f3203"
+		)
 		exponent: MustHex(t, "010001")
 	}
-	let rsaPssSig = MustHex(t, "10f5090ba879deae2662bc5b87112fa10c187e21feea03e4e73766fe88c054c6629490cffba9bca542864461881a0cd057547b9a44b3b5d1b9b07822be4199eef22f9e3a3b9c399329bd86ce4a257b990a3c71dd390447473cb17f64c9a2fb53e2709992455c15888f80c5c8c058eacecd919da36a6701c6f2ca01e14a69cdb1")
-	let rsaPkcs1Sig = MustHex(t, "56a290ed16b6be56a0bc33e2dc649c1f57a4823640021b7645835eaa8aa96d48c405df3b556c841626aa66630d1005b8f030565dde4922cc465173e8dbd30473c44b1a64073990d66f80b9b08e993cfb572f9e081d437427cbf1087b2539ccfaec80ec86868e91e8dca16feb5e6bfb38427bfae69e0ac493516e9479387e155e")
+	let rsaPssSig = MustHex(
+		t,
+		"10f5090ba879deae2662bc5b87112fa10c187e21feea03e4e73766fe88c054c6629490cffba9bca542864461881a0cd057547b9a44b3b5d1b9b07822be4199eef22f9e3a3b9c399329bd86ce4a257b990a3c71dd390447473cb17f64c9a2fb53e2709992455c15888f80c5c8c058eacecd919da36a6701c6f2ca01e14a69cdb1"
+	)
+	let rsaPkcs1Sig = MustHex(
+		t,
+		"56a290ed16b6be56a0bc33e2dc649c1f57a4823640021b7645835eaa8aa96d48c405df3b556c841626aa66630d1005b8f030565dde4922cc465173e8dbd30473c44b1a64073990d66f80b9b08e993cfb572f9e081d437427cbf1087b2539ccfaec80ec86868e91e8dca16feb5e6bfb38427bfae69e0ac493516e9479387e155e"
+	)
 	t.Assert(RsaPssVerify(rsaKey, .Sha256, msg, rsaPssSig), "RSA-PSS-SHA256 valid signature must verify")
 	t.Assert(!RsaPssVerify(rsaKey, .Sha256, badMsg, rsaPssSig), "RSA-PSS-SHA256 tampered message must fail")
 	t.Assert(RsaPkcs1v15Verify(rsaKey, .Sha256, msg, rsaPkcs1Sig), "RSA-PKCS1v15-SHA256 valid signature must verify")
@@ -394,7 +429,9 @@ fun TestLoopbackTls13HandshakeAllSuitesAndPostQuantum(t: ^testing.Test) {
 	// 1. X25519MLKEM768 + TLS_AES_128_GCM_SHA256
 	// 2. X25519 + TLS_AES_256_GCM_SHA384
 	// 3. X25519 + TLS_CHACHA20_POLY1305_SHA256
-	let testSuites: List[CipherSuite] = [.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256]
+	let testSuites: List[CipherSuite] = [
+		.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256
+	]
 	let testPq: List[Bool] = [true, false, false]
 
 	var caseIdx: I64 = 0
@@ -438,10 +475,14 @@ fun TestLoopbackTls13HandshakeAllSuitesAndPostQuantum(t: ^testing.Test) {
 					.Ok(c) => c
 					.Err(_) => return false
 				}
-				if chunk.Len() == 0 { break }
+				if chunk.Len() == 0 {
+					break
+				}
 				AppendBytes(received, chunk)
 			}
-			if received.Len() != 20000 { return false }
+			if received.Len() != 20000 {
+				return false
+			}
 			if let .Err(_) = tlsConn.WriteString("ACK:" + received.Len().ToString()) {
 				return false
 			}
@@ -475,7 +516,10 @@ fun TestLoopbackTls13HandshakeAllSuitesAndPostQuantum(t: ^testing.Test) {
 		}
 		t.Assert(cli.CipherSuite().Code() == suite.Code(), "negotiated cipher suite mismatch")
 		if usePq {
-			t.Assert(cli.NegotiatedGroup().Code() == NamedGroup.X25519MlKem768.Code(), "expected X25519MLKEM768 hybrid group")
+			t.Assert(
+				cli.NegotiatedGroup().Code() == NamedGroup.X25519MlKem768.Code(),
+				"expected X25519MLKEM768 hybrid group"
+			)
 		} else {
 			t.Assert(cli.NegotiatedGroup().Code() == NamedGroup.X25519.Code(), "expected X25519 group")
 		}
@@ -619,12 +663,13 @@ fun TestLoopbackHttpsGetAndPostChunkedAndContentLength(t: ^testing.Test) {
 			.Err(_) => return false
 		}
 		let req2 = s2.ReadString(4096).Ok() ?? ""
-		if !req2.StartsWith("POST /echo HTTP/1.1\r\n") || !req2.Contains("{\"ok\":true}") {
+		if !req2.StartsWith("POST /echo HTTP/1.1\r\n") || !req2.Contains(#"{"ok":true}"#) {
 			s2.Close()
 			return false
 		}
-		let respBody = "echo:{\"ok\":true}"
-		let resp2 = "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: " + respBody.Len().ToString() + "\r\nConnection: close\r\n\r\n" + respBody
+		let respBody = #"echo:{"ok":true}"#
+		let resp2 = "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: " +
+			respBody.Len().ToString() + "\r\nConnection: close\r\n\r\n" + respBody
 		_ = s2.WriteString(resp2)
 		s2.Close()
 		true
@@ -648,7 +693,12 @@ fun TestLoopbackHttpsGetAndPostChunkedAndContentLength(t: ^testing.Test) {
 	t.Equal(r1.alpn, "http/1.1")
 	t.Assert(r1.negotiatedGroup.Code() == NamedGroup.X25519MlKem768.Code(), "expected PQ hybrid over HTTPS")
 
-	let r2 = match HttpsPostWithConfig("https://localhost:" + port.ToString() + "/echo", "application/json", StringToBytes("{\"ok\":true}"), cliCfg) {
+	let r2 = match HttpsPostWithConfig(
+		"https://localhost:" + port.ToString() + "/echo",
+		"application/json",
+		StringToBytes(#"{"ok":true}"#),
+		cliCfg
+	) {
 		.Ok(r) => r
 		.Err(e) => {
 			listener.Close()
@@ -659,7 +709,7 @@ fun TestLoopbackHttpsGetAndPostChunkedAndContentLength(t: ^testing.Test) {
 	}
 
 	t.Equal(r2.statusCode, 201)
-	t.Equal(r2.BodyString(), "echo:{\"ok\":true}")
+	t.Equal(r2.BodyString(), #"echo:{"ok":true}"#)
 
 	listener.Close()
 	t.Assert(srvTask.Join(), "HTTPS loopback server failed")
@@ -693,7 +743,10 @@ fun TestAeadNistAndRfc8439VectorsAndSbox(t: ^testing.Test) {
 	}
 	t.Equal(BytesToHex(tagOnly), "58e2fccefa7e3061367f1d57a4e7455a")
 
-	let pt = MustHex(t, "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+	let pt = MustHex(
+		t,
+		"d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"
+	)
 	let aad = MustHex(t, "feedfacedeadbeeffeedfacedeadbeefabaddad2")
 	let sealed = match AesGcmSeal(key, nonce, pt, aad) {
 		.Ok(v) => v
@@ -702,7 +755,10 @@ fun TestAeadNistAndRfc8439VectorsAndSbox(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Equal(BytesToHex(sealed), "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47")
+	t.Equal(
+		BytesToHex(sealed),
+		"42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47"
+	)
 	let opened = match AesGcmOpen(key, nonce, sealed, aad) {
 		.Ok(v) => v
 		.Err(e) => {
@@ -721,14 +777,17 @@ fun TestAeadNistAndRfc8439VectorsAndSbox(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Equal(BytesToHex(sealed8), "61353b4c2806934a777ff51fa22a4755699b2a714fcdc6f83766e5f97b6c742373806900e49f24b22b097544d4896b424989b5e1ebac0f07c23f45983612d2e79e3b0785561be14aaca2fccb")
+	t.Equal(
+		BytesToHex(sealed8),
+		"61353b4c2806934a777ff51fa22a4755699b2a714fcdc6f83766e5f97b6c742373806900e49f24b22b097544d4896b424989b5e1ebac0f07c23f45983612d2e79e3b0785561be14aaca2fccb"
+	)
 	match AesGcmOpen(key, nonce8, sealed8, aad) {
 		.Ok(v) => t.Equal(BytesToHex(v), BytesToHex(pt))
 		.Err(e) => t.Fail(e)
 	}
 	// Tampered tag must fail
 	let badSealed = CloneBytes(sealed)
-	badSealed.Set(badSealed.Len() - 1, badSealed[badSealed.Len() - 1] ^ 1 as U8)
+	badSealed.Set(badSealed.Len() - 1, badSealed[badSealed.Len() - 1] ^ (1 as U8))
 	match AesGcmOpen(key, nonce, badSealed, aad) {
 		.Ok(_) => t.Fail("tampered AES-GCM tag must be rejected")
 		.Err(_) => {}
@@ -746,7 +805,10 @@ fun TestAeadNistAndRfc8439VectorsAndSbox(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Equal(BytesToHex(ccSealed), "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691")
+	t.Equal(
+		BytesToHex(ccSealed),
+		"d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691"
+	)
 	match ChaCha20Poly1305Open(ccKey, ccNonce, ccSealed, ccAad) {
 		.Ok(v) => t.Equal(BytesToString(v), BytesToString(ccPt))
 		.Err(e) => t.Fail(e)
@@ -783,7 +845,12 @@ fun TestCurve25519TlsVectorsAndX509NegativeCases(t: ^testing.Test) {
 	t.Equal(BytesToHex(kp.publicKey), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
 
 	// X.509 negative cases: malformed PEM/DER, bad signature, missing roots, issuer mismatch
-	if let .Ok(_) = ParseX509PemBundle("-----BEGIN CERTIFICATE-----\nnotbase64***\n-----END CERTIFICATE-----\n") {
+	if let .Ok(_) = ParseX509PemBundle("""
+		-----BEGIN CERTIFICATE-----
+		notbase64***
+		-----END CERTIFICATE-----
+
+		""") {
 		t.Fail("malformed PEM must fail")
 	}
 	if let .Ok(_) = ParseX509Der([0x30 as U8, 0x05 as U8, 0x01 as U8]) {
@@ -808,7 +875,7 @@ fun TestCurve25519TlsVectorsAndX509NegativeCases(t: ^testing.Test) {
 	}
 	// Flip one signature bit in DER -> ParseX509Der yields a cert with invalid signature
 	let badDer = CloneBytes(der)
-	badDer.Set(badDer.Len() - 1, badDer[badDer.Len() - 1] ^ 1 as U8)
+	badDer.Set(badDer.Len() - 1, badDer[badDer.Len() - 1] ^ (1 as U8))
 	let badCert = match ParseX509Der(badDer) {
 		.Ok(c) => c
 		.Err(e) => {
@@ -1232,7 +1299,12 @@ fun TestAlpnMismatchRejected(t: ^testing.Test) {
 // Security Regression Tests: Plaintext Alert / CCS Bound & X.509 Hardening
 // ============================================================================
 
-fun BuildCustomCertDerForTest(kp: Ed25519KeyPair, cn: String, extraExtDer: List[U8], outerSigAlgDer: List[U8]) -> List[U8] ! String {
+fun BuildCustomCertDerForTest(
+	kp: Ed25519KeyPair,
+	cn: String,
+	extraExtDer: List[U8],
+	outerSigAlgDer: List[U8]
+) -> List[U8] ! String {
 	let tbsContent: List[U8] = []
 	AppendBytes(tbsContent, DerWrap(0xA0 as U8, DerEncodeInteger([2 as U8])))
 	AppendBytes(tbsContent, DerEncodeInteger([1 as U8]))
@@ -1240,7 +1312,10 @@ fun BuildCustomCertDerForTest(kp: Ed25519KeyPair, cn: String, extraExtDer: List[
 	AppendBytes(tbsContent, edAlg)
 	let name = DerEncodeNameCn(cn)
 	AppendBytes(tbsContent, name)
-	let valContent = ConcatBytes(DerEncodeGeneralizedTime("20200101000000Z"), DerEncodeGeneralizedTime("20491231235959Z"))
+	let valContent = ConcatBytes(
+		DerEncodeGeneralizedTime("20200101000000Z"),
+		DerEncodeGeneralizedTime("20491231235959Z")
+	)
 	AppendBytes(tbsContent, DerWrap(0x30 as U8, valContent))
 	AppendBytes(tbsContent, name)
 	let spki = DerWrap(0x30 as U8, ConcatBytes(edAlg, DerEncodeBitString(kp.publicKey)))
@@ -1259,7 +1334,11 @@ fun BuildCustomCertDerForTest(kp: Ed25519KeyPair, cn: String, extraExtDer: List[
 
 	let tbsDer = DerWrap(0x30 as U8, tbsContent)
 	let sig = try Ed25519Sign(kp.seed, tbsDer)
-	let outerAlg = if outerSigAlgDer.Len() > 0 { outerSigAlgDer } else { edAlg }
+	let outerAlg = if outerSigAlgDer.Len() > 0 {
+		outerSigAlgDer
+	} else {
+		edAlg
+	}
 
 	let certContent: List[U8] = []
 	AppendBytes(certContent, tbsDer)
@@ -1308,7 +1387,9 @@ fun TestPlaintextCloseNotifyAndExcessiveCcsRejected(t: ^testing.Test) {
 			.Ok(v) => v
 			.Err(_) => return false
 		}
-		if req != "ping" { return false }
+		if req != "ping" {
+			return false
+		}
 		// Inject unencrypted TLS alert record containing close_notify directly over TCP
 		let rawAlert = EncodePlaintextRecord(CONTENT_ALERT, 0x0303, [ALERT_WARNING, ALERT_CLOSE_NOTIFY])
 		match SendAllTcp(tcp, rawAlert) {
@@ -1367,7 +1448,9 @@ fun TestPlaintextCloseNotifyAndExcessiveCcsRejected(t: ^testing.Test) {
 			.Ok(v) => v
 			.Err(_) => return false
 		}
-		if req != "hello" { return false }
+		if req != "hello" {
+			return false
+		}
 		let ccsRec = EncodePlaintextRecord(CONTENT_CHANGE_CIPHER_SPEC, 0x0303, [1 as U8])
 		match SendAllTcp(tcp, ConcatBytes(ccsRec, ccsRec)) {
 			.Ok(_) => {}
@@ -1441,7 +1524,9 @@ fun TestPlaintextCloseNotifyAndExcessiveCcsRejected(t: ^testing.Test) {
 			.Ok(v) => v
 			.Err(_) => return false
 		}
-		if req != "ccs" { return false }
+		if req != "ccs" {
+			return false
+		}
 		let ccsRec = EncodePlaintextRecord(CONTENT_CHANGE_CIPHER_SPEC, 0x0303, [1 as U8])
 		let threeCcs = ConcatBytes(ConcatBytes(ccsRec, ccsRec), ccsRec)
 		match SendAllTcp(tcp, threeCcs) {
@@ -1501,7 +1586,10 @@ fun TestX509UnknownCriticalExtensionRejected(t: ^testing.Test) {
 	}
 	match ParseX509Der(critDer) {
 		.Ok(_) => t.Fail("unknown critical extension 2.5.29.30 must be rejected")
-		.Err(e) => t.Assert(e.Contains("2.5.29.30") && e.Contains("critical"), "expected critical extension error for 2.5.29.30, got: " + e)
+		.Err(e) => t.Assert(
+			e.Contains("2.5.29.30") && e.Contains("critical"),
+			"expected critical extension error for 2.5.29.30, got: " + e
+		)
 	}
 
 	// Non-critical NameConstraints (explicit critical = FALSE) MUST be accepted
@@ -1544,7 +1632,10 @@ fun TestX509MismatchedTbsSigAlgRejected(t: ^testing.Test) {
 	}
 
 	// Different OID in outer signatureAlgorithm (ecdsa-with-SHA256 1.2.840.10045.4.3.2) vs TBS Ed25519
-	let ecdsaSha256Oid: List[U8] = [0x06 as U8, 0x08 as U8, 0x2A as U8, 0x86 as U8, 0x48 as U8, 0xCE as U8, 0x3D as U8, 0x04 as U8, 0x03 as U8, 0x02 as U8]
+	let ecdsaSha256Oid: List[U8] = [
+		0x06 as U8, 0x08 as U8, 0x2A as U8, 0x86 as U8, 0x48 as U8, 0xCE as U8, 0x3D as U8,
+		0x04 as U8, 0x03 as U8, 0x02 as U8
+	]
 	let outerEcdsaAlg = DerWrap(0x30 as U8, ecdsaSha256Oid)
 	let mismatchOidDer = match BuildCustomCertDerForTest(kp, "mismatch.local", [], outerEcdsaAlg) {
 		.Ok(d) => d
@@ -1601,7 +1692,10 @@ fun TestX509SanIpsOnlyDoesNotFallbackToSubjectCn(t: ^testing.Test) {
 	t.Equal(ipOnlyCert.sanDns.Len(), 0)
 	t.Equal(ipOnlyCert.sanIps.Len(), 1)
 	t.Assert(VerifyHostname(ipOnlyCert, "127.0.0.1"), "IP SAN must match 127.0.0.1")
-	t.Assert(!VerifyHostname(ipOnlyCert, "example.com"), "cert with sanIps only must NOT fall back to subjectCn for DNS host")
+	t.Assert(
+		!VerifyHostname(ipOnlyCert, "example.com"),
+		"cert with sanIps only must NOT fall back to subjectCn for DNS host"
+	)
 	match VerifyCertificateChain([ipOnlyCert], [ipOnlyCert], "example.com", 1750000000) {
 		.Ok(_) => t.Fail("chain verify must reject DNS hostname when only IP SAN is present")
 		.Err(e) => t.Assert(e.Contains("hostname"), "expected hostname error, got: " + e)
@@ -1633,10 +1727,16 @@ fun TestX509SanIpsOnlyDoesNotFallbackToSubjectCn(t: ^testing.Test) {
 @Test
 fun TestLiveInteropTlsClient(t: ^testing.Test) {
 	let host = os.Env("LIN_TLS_TEST_HOST")
-	if host.Len() == 0 { return }
+	if host.Len() == 0 {
+		return
+	}
 
 	let portStr = os.Env("LIN_TLS_TEST_PORT")
-	let port = if portStr.Len() > 0 { ParseDecimalI64(portStr) ?? 443 } else { 443 }
+	let port = if portStr.Len() > 0 {
+		ParseDecimalI64(portStr) ?? 443
+	} else {
+		443
+	}
 	let path = os.Env("LIN_TLS_TEST_PATH")
 	let reqPath = if path.Len() > 0 { path } else { "/" }
 	let sni = os.Env("LIN_TLS_TEST_SNI")
@@ -1679,7 +1779,9 @@ fun TestLiveInteropTlsClient(t: ^testing.Test) {
 @Test
 fun TestLiveInteropTlsServer(t: ^testing.Test) {
 	let portStr = os.Env("LIN_TLS_SERVER_PORT")
-	if portStr.Len() == 0 { return }
+	if portStr.Len() == 0 {
+		return
+	}
 	let port = ParseDecimalI64(portStr) ?? 0
 	if port <= 0 {
 		t.Fail("invalid LIN_TLS_SERVER_PORT")
@@ -2110,26 +2212,41 @@ fun TestTlsClientAllowsServerWithoutAlpnAndRejectsUnofferedAlpn(t: ^testing.Test
 @Test
 fun TestEcdsaP256FixedLimbVectorsAndEdgeCases(t: ^testing.Test) {
 	// Second P-256 key: SHA-384 and SHA-256 vectors plus repeated-call scratch reuse safety.
-	let pubKey = MustHex(t, "0457c90a990302eeb36529665b44ff800c1e84bf2bcbe922fbb3396b1d848f05195c796527d3181f33fad303c444179b4469bef236c1bcfeaeeeae9e99818f0e6a")
+	let pubKey = MustHex(
+		t,
+		"0457c90a990302eeb36529665b44ff800c1e84bf2bcbe922fbb3396b1d848f05195c796527d3181f33fad303c444179b4469bef236c1bcfeaeeeae9e99818f0e6a"
+	)
 	let msg384 = StringToBytes("lin-tls-p256-sha384-vector")
-	let sig384 = MustHex(t, "3045022100eaed68f990b8a2c40e3642548dae00ffa14033f3be9a704a0f7e370e12797fa40220797ae3b49a605eabb323a9f6556ade569e091b6b65b550be2a7f5ecad0a2ce4b")
+	let sig384 = MustHex(
+		t,
+		"3045022100eaed68f990b8a2c40e3642548dae00ffa14033f3be9a704a0f7e370e12797fa40220797ae3b49a605eabb323a9f6556ade569e091b6b65b550be2a7f5ecad0a2ce4b"
+	)
 	t.Assert(EcdsaP256VerifySha384(pubKey, msg384, sig384), "ECDSA P-256 SHA-384 valid signature must verify")
-	t.Assert(!EcdsaP256VerifySha384(pubKey, StringToBytes("lin-tls-p256-sha384-tamper"), sig384), "ECDSA P-256 SHA-384 tampered message must fail")
+	t.Assert(
+		!EcdsaP256VerifySha384(pubKey, StringToBytes("lin-tls-p256-sha384-tamper"), sig384),
+		"ECDSA P-256 SHA-384 tampered message must fail"
+	)
 	let msg256 = StringToBytes("lin-tls-p256-sha256-vector-2")
-	let sig256 = MustHex(t, "3045022100e8e23a24bc5e1ca5ca8c33f04c32a631455a97208362109a9a160a03623bfc23022001281a5035fd5d7b056fe5af4f200f07381cb3544f530df8ee5d870fa3330b76")
+	let sig256 = MustHex(
+		t,
+		"3045022100e8e23a24bc5e1ca5ca8c33f04c32a631455a97208362109a9a160a03623bfc23022001281a5035fd5d7b056fe5af4f200f07381cb3544f530df8ee5d870fa3330b76"
+	)
 	t.Assert(EcdsaP256VerifySha256(pubKey, msg256, sig256), "ECDSA P-256 SHA-256 second vector must verify")
 	t.Assert(EcdsaP256VerifySha256(pubKey, msg256, sig256), "ECDSA P-256 repeated verify must remain stable")
 	t.Assert(EcdsaP256VerifySha384(pubKey, msg384, sig384), "ECDSA P-256 repeated SHA-384 verify must remain stable")
 
 	// Public key not on curve (flip one Y bit) must be rejected.
 	let badPub = CloneBytes(pubKey)
-	badPub.Set(64, badPub[64] ^ 1 as U8)
+	badPub.Set(64, badPub[64] ^ (1 as U8))
 	t.Assert(!EcdsaP256VerifySha256(badPub, msg256, sig256), "off-curve public key must be rejected")
 
 	// Malformed DER / zero r or s must be rejected.
 	t.Assert(!EcdsaP256VerifySha256(pubKey, msg256, MustHex(t, "3006020100020101")), "r=0 signature must be rejected")
 	t.Assert(!EcdsaP256VerifySha256(pubKey, msg256, MustHex(t, "3006020101020100")), "s=0 signature must be rejected")
-	t.Assert(!EcdsaP256VerifySha256(pubKey, msg256, SliceBytes(sig256, 0, sig256.Len() - 1)), "truncated DER signature must be rejected")
+	t.Assert(
+		!EcdsaP256VerifySha256(pubKey, msg256, SliceBytes(sig256, 0, sig256.Len() - 1)),
+		"truncated DER signature must be rejected"
+	)
 	t.Assert(!EcdsaP256VerifySha256(SliceBytes(pubKey, 0, 64), msg256, sig256), "short public key must be rejected")
 }
 
@@ -2327,7 +2444,9 @@ fun TestIpv4LoopbackTls13RealHandshakeSendRecv(t: ^testing.Test) {
 			.Ok(v) => v
 			.Err(_) => return false
 		}
-		if req != "ping-v4" { return false }
+		if req != "ping-v4" {
+			return false
+		}
 		match conn.WriteString("pong-v4") {
 			.Ok(_) => {}
 			.Err(_) => return false
@@ -2416,7 +2535,9 @@ fun TestIpv6LoopbackTls13RealHandshakeSendRecv(t: ^testing.Test) {
 			.Ok(v) => v
 			.Err(_) => return false
 		}
-		if req != "ping-v6" { return false }
+		if req != "ping-v6" {
+			return false
+		}
 		match conn.WriteString("pong-v6") {
 			.Ok(_) => {}
 			.Err(_) => return false
@@ -2534,11 +2655,21 @@ fun TestTlsHttpTransportHttpsLoopbackSelfSignedEd25519(t: ^testing.Test) {
 			.Ok(v) => v
 			.Err(_) => return false
 		}
-		if !req.StartsWith("POST /transport?x=1 HTTP/1.1\r\n") { return false }
-		if !req.Contains("Host: localhost:" + port.ToString()) { return false }
-		if !req.Contains("X-Test: 1") { return false }
-		if !req.Contains("Content-Length: 5") { return false }
-		if !req.Contains("\r\n\r\nhello") { return false }
+		if !req.StartsWith("POST /transport?x=1 HTTP/1.1\r\n") {
+			return false
+		}
+		if !req.Contains("Host: localhost:" + port.ToString()) {
+			return false
+		}
+		if !req.Contains("X-Test: 1") {
+			return false
+		}
+		if !req.Contains("Content-Length: 5") {
+			return false
+		}
+		if !req.Contains("\r\n\r\nhello") {
+			return false
+		}
 		let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Reply: yes\r\nContent-Length: 12\r\nConnection: close\r\n\r\ntransport-ok"
 		match conn.WriteString(resp) {
 			.Ok(_) => {}
@@ -2611,7 +2742,9 @@ fun TestTlsHttpTransportHttpsLoopbackCustomCaPem(t: ^testing.Test) {
 			.Ok(v) => v
 			.Err(_) => return false
 		}
-		if !req.StartsWith("GET /ca HTTP/1.1\r\n") { return false }
+		if !req.StartsWith("GET /ca HTTP/1.1\r\n") {
+			return false
+		}
 		let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nca-ok"
 		match conn.WriteString(resp) {
 			.Ok(_) => {}
@@ -2676,8 +2809,12 @@ fun TestTlsHttpTransportIpv6LoopbackHttps(t: ^testing.Test) {
 			.Ok(v) => v
 			.Err(_) => return false
 		}
-		if !req.StartsWith("GET /v6 HTTP/1.1\r\n") { return false }
-		if !req.Contains("Host: [::1]:" + port.ToString()) { return false }
+		if !req.StartsWith("GET /v6 HTTP/1.1\r\n") {
+			return false
+		}
+		if !req.Contains("Host: [::1]:" + port.ToString()) {
+			return false
+		}
 		let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nipv6"
 		match conn.WriteString(resp) {
 			.Ok(_) => {}
@@ -2729,10 +2866,16 @@ fun TestTlsHttpTransportHttpSchemeLoopback(t: ^testing.Test) {
 			.Ok(n) => n
 			.Err(_) => return false
 		}
-		if got <= 0 { return false }
+		if got <= 0 {
+			return false
+		}
 		let text = String.FromBytes(buf.AsSlice())
-		if !text.StartsWith("GET /plain HTTP/1.1\r\n") { return false }
-		if !text.Contains("Host: 127.0.0.1:" + port.ToString()) { return false }
+		if !text.StartsWith("GET /plain HTTP/1.1\r\n") {
+			return false
+		}
+		if !text.Contains("Host: 127.0.0.1:" + port.ToString()) {
+			return false
+		}
 		let resp = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nplain!"
 		match io.WriteAll[net.TcpStream](var conn, resp.Bytes()) {
 			.Ok(_) => {}
@@ -2984,7 +3127,9 @@ fun TestTlsHttpTransportEnforcesHeaderAndBodyHardCaps(t: ^testing.Test) {
 			.Ok(v) => v
 			.Err(_) => return false
 		}
-		if !req.StartsWith("GET /big-hdr HTTP/1.1\r\n") { return false }
+		if !req.StartsWith("GET /big-hdr HTTP/1.1\r\n") {
+			return false
+		}
 		let sb = StringBuilder.New()
 		sb.Append("HTTP/1.1 200 OK\r\nX-Pad: ")
 		var i: I64 = 0
@@ -3042,7 +3187,9 @@ fun TestTlsHttpTransportEnforcesHeaderAndBodyHardCaps(t: ^testing.Test) {
 			.Ok(v) => v
 			.Err(_) => return false
 		}
-		if !req.StartsWith("GET /big-body HTTP/1.1\r\n") { return false }
+		if !req.StartsWith("GET /big-body HTTP/1.1\r\n") {
+			return false
+		}
 		let body = StringBuilder.New()
 		var i: I64 = 0
 		for i < 1000 {
@@ -3119,7 +3266,9 @@ fun TestLoopbackTls13Fragmented256KiBIntegrity(t: ^testing.Test) {
 				.Ok(p) => p
 				.Err(_) => return false
 			}
-			if part.Len() == 0 { return false }
+			if part.Len() == 0 {
+				return false
+			}
 			buf.AppendSlice(part.AsSlice())
 		}
 		match conn.WriteAll(buf) {
@@ -3169,7 +3318,9 @@ fun TestLoopbackTls13Fragmented256KiBIntegrity(t: ^testing.Test) {
 				return
 			}
 		}
-		if part.Len() == 0 { break }
+		if part.Len() == 0 {
+			break
+		}
 		received.AppendSlice(part.AsSlice())
 	}
 	t.Assert(received.AsSlice() == sent.AsSlice(), "256 KiB fragmented TLS 1.3 loopback payload mismatch")
@@ -3409,7 +3560,10 @@ fun TestTlsStreamLiveWriteTimeoutSetterLoopback(t: ^testing.Test) {
 	let rawElapsedMs = started.Elapsed().AsMillis()
 	t.Assert(rawTimedOut, "expected live write timeout on idle peer, got: " + rawErr + " iter=" + iter.ToString())
 	t.Assert(rawElapsedMs >= 40, "write timeout fired too early: " + rawElapsedMs.ToString() + "ms")
-	t.Assert(rawElapsedMs < 2000, "write timeout was not bounded: " + rawElapsedMs.ToString() + "ms iter=" + iter.ToString())
+	t.Assert(
+		rawElapsedMs < 2000,
+		"write timeout was not bounded: " + rawElapsedMs.ToString() + "ms iter=" + iter.ToString()
+	)
 
 	// The TLS write path also propagates the timed-out write as a TLS error.
 	// The raw loop above stops at the first timed-out 64 KiB write, leaving up to 64 KiB of
@@ -3433,7 +3587,11 @@ fun TestTlsStreamLiveWriteTimeoutSetterLoopback(t: ^testing.Test) {
 		}
 		tries += 1
 	}
-	t.Assert(tlsTimedOut, "expected TlsStream.WriteAll to time out after send buffer is full, got: " + tlsErrMsg + " iter=" + tries.ToString())
+	t.Assert(
+		tlsTimedOut,
+		"expected TlsStream.WriteAll to time out after send buffer is full, got: " + tlsErrMsg +
+			" iter=" + tries.ToString()
+	)
 	let tlsElapsedMs = tlsStart.Elapsed().AsMillis()
 	t.Assert(tlsElapsedMs < 2000, "TLS write timeout was not bounded: " + tlsElapsedMs.ToString() + "ms")
 	cli.Close()

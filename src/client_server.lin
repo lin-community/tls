@@ -6,16 +6,6 @@ import std.net
 import std.strings
 import std.time
 
-def TlsIoStream: io.Writer {
-	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
-		if data.Len() == 0 { return .Ok(0) }
-		match self.inner.WriteAllSlice(data) {
-			.Ok(_) => .Ok(data.Len())
-			.Err(msg) => .Err(io.IoError.New(.Other, msg))
-		}
-	}
-}
-
 pub struct TlsClient {}
 
 def TlsClient {
@@ -31,15 +21,23 @@ def TlsClient {
 			.Err(e) => {
 				// Defensive loopback fallback if system DNS omits localhost.
 				if host.ToAsciiLower() == "localhost" {
-					let loopback: List[net.IpAddr] = [net.IpAddr.LocalhostV4(), net.IpAddr.LocalhostV6()]
+					let loopback: List[net.IpAddr] = [
+						net.IpAddr.LocalhostV4(), net.IpAddr.LocalhostV6()
+					]
 					loopback
 				} else {
 					return .Err("tls: resolve failed for " + host + ": " + e.ToString())
 				}
 			}
 		}
-		if addrs.Len() == 0 { return .Err("tls: no addresses resolved for " + host) }
-		let connectTimeoutMs = if config.readTimeoutMs > 0 { config.readTimeoutMs } else { 30000 }
+		if addrs.Len() == 0 {
+			return .Err("tls: no addresses resolved for " + host)
+		}
+		let connectTimeoutMs = if config.readTimeoutMs > 0 {
+			config.readTimeoutMs
+		} else {
+			30000
+		}
 		let connectOpts = net.ConnectOptions{
 			timeout: time.Duration.FromMillis(connectTimeoutMs)
 			noDelay: true
@@ -58,7 +56,11 @@ def TlsClient {
 						tcp.SetWriteTimeout(time.Duration.FromMillis(config.writeTimeoutMs))
 					}
 					_ = tcp.SetNoDelay(true)
-					let verifyName = if config.serverName.Len() > 0 { config.serverName } else { host }
+					let verifyName = if config.serverName.Len() > 0 {
+						config.serverName
+					} else {
+						host
+					}
 					match TlsClient.Handshake(tcp, verifyName, config) {
 						.Ok(stream) => return .Ok(stream)
 						.Err(e) => {
@@ -93,19 +95,72 @@ def TlsClient {
 		if config.writeTimeoutMs > 0 {
 			tcpTimeouts.SetWriteTimeout(time.Duration.FromMillis(config.writeTimeoutMs))
 		}
-		let suites = if config.cipherSuites.Len() > 0 {
+		let baseSuites = if config.cipherSuites.Len() > 0 {
 			config.cipherSuites
 		} else {
-			let defaults: List[CipherSuite] = [.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256]
+			let defaults: List[CipherSuite] = [
+				.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256
+			]
 			defaults
 		}
-		let groups: List[NamedGroup] = if config.enablePostQuantum { [.X25519MlKem768, .X25519] } else { [.X25519] }
+		let suites = match config.clientHelloProfile {
+			.Some(p) => if p.cipherSuites.Len() > 0 {
+				p.cipherSuites
+			} else {
+				baseSuites
+			}
+			.None => baseSuites
+		}
+		let offeredAlpn = match config.clientHelloProfile {
+			.Some(p) => if p.alpnProtocols.Len() > 0 {
+				p.alpnProtocols
+			} else {
+				config.alpnProtocols
+			}
+			.None => config.alpnProtocols
+		}
+		let groups: List[NamedGroup] = if config.enablePostQuantum {
+			[.X25519MlKem768, .X25519]
+		} else {
+			[.X25519]
+		}
 
 		let clientRandom = try TlsRandomBytes(32)
-		let sessionId = try TlsRandomBytes(32)
+		let sessionId = match config.clientHelloProfile {
+			.Some(p) => if p.sessionId.Len() > 32 {
+				return .Err("tls: ClientHelloProfile sessionId exceeds 32 bytes")
+			} else if p.sessionId.Len() > 0 {
+				CloneBytes(p.sessionId)
+			} else {
+				try TlsRandomBytes(32)
+			}
+			.None => try TlsRandomBytes(32)
+		}
 		var shares = try GenerateClientKeyShares(config.enablePostQuantum)
 		let emptyCookie: List[U8] = []
-		let ch1 = BuildClientHello(clientRandom, sessionId, suites, serverName, config.alpnProtocols, groups, shares.entries, emptyCookie)
+		let ch1 = match config.clientHelloProfile {
+			.Some(p) => BuildClientHelloWithProfile(
+				clientRandom,
+				sessionId,
+				suites,
+				serverName,
+				offeredAlpn,
+				groups,
+				shares.entries,
+				emptyCookie,
+				p
+			)
+			.None => BuildClientHello(
+				clientRandom,
+				sessionId,
+				suites,
+				serverName,
+				offeredAlpn,
+				groups,
+				shares.entries,
+				emptyCookie
+			)
+		}
 
 		var transcript = Transcript.New()
 		transcript.Update(ch1)
@@ -138,7 +193,9 @@ def TlsClient {
 						x25519Priv: xKp.privateKey
 						x25519Pub: xKp.publicKey
 						pqKeyPair: .None
-						entries: [KeyShareEntry{ group: NamedGroup.X25519.Code(); keyExchange: xKp.publicKey }]
+						entries: [
+							KeyShareEntry{ group: NamedGroup.X25519.Code(); keyExchange: xKp.publicKey }
+						]
 					}
 					retryEntries.Push(shares.entries[0])
 				}
@@ -148,13 +205,37 @@ def TlsClient {
 						x25519Priv: pq.x25519Priv
 						x25519Pub: []
 						pqKeyPair: .Some(pq)
-						entries: [KeyShareEntry{ group: NamedGroup.X25519MlKem768.Code(); keyExchange: pq.clientShare }]
+						entries: [
+							KeyShareEntry{ group: NamedGroup.X25519MlKem768.Code(); keyExchange: pq.clientShare }
+						]
 					}
 					retryEntries.Push(shares.entries[0])
 				}
 			}
 
-			let ch2 = BuildClientHello(clientRandom, sessionId, suites, serverName, config.alpnProtocols, groups, retryEntries, sh.cookie)
+			let ch2 = match config.clientHelloProfile {
+				.Some(p) => BuildClientHelloWithProfile(
+					clientRandom,
+					sessionId,
+					suites,
+					serverName,
+					offeredAlpn,
+					groups,
+					retryEntries,
+					sh.cookie,
+					p
+				)
+				.None => BuildClientHello(
+					clientRandom,
+					sessionId,
+					suites,
+					serverName,
+					offeredAlpn,
+					groups,
+					retryEntries,
+					sh.cookie
+				)
+			}
 			transcript.Update(ch2)
 			// Middlebox CCS before CH2 if sessionId echoed
 			try SendAllTcp(tcp, EncodePlaintextRecord(CONTENT_CHANGE_CIPHER_SPEC, 0x0303, [1 as U8]))
@@ -204,7 +285,7 @@ def TlsClient {
 		let negotiatedAlpn = try ParseEncryptedExtensions(eeMsg.body)
 		// RFC 7301: an absent ALPN extension from the server means no ALPN was negotiated.
 		// Only reject a non-empty selection that the client never offered.
-		if negotiatedAlpn.Len() > 0 && !ListContainsString(config.alpnProtocols, negotiatedAlpn) {
+		if negotiatedAlpn.Len() > 0 && !ListContainsString(offeredAlpn, negotiatedAlpn) {
 			return .Err("tls: server selected unoffered ALPN protocol: " + negotiatedAlpn)
 		}
 		transcript.Update(eeMsg.raw)
@@ -231,7 +312,11 @@ def TlsClient {
 
 		// Verify X.509 certificate chain & hostname unless explicitly disabled
 		if !config.insecureSkipVerify {
-			let roots = if config.rootCas.Len() > 0 { config.rootCas } else { LoadSystemRootCas() }
+			let roots = if config.rootCas.Len() > 0 {
+				config.rootCas
+			} else {
+				LoadSystemRootCas()
+			}
 			let nowUnix = time.SystemTime.Now().UnixSeconds()
 			try VerifyCertificateChain(peerCerts, roots, serverName, nowUnix)
 		}
@@ -283,6 +368,7 @@ def TlsClient {
 			hsOff: 0
 			eof: false
 			closedBox: [false]
+			handedOffBox: [false]
 			readTimeoutNsBox: [TimeoutMsToNanos(config.readTimeoutMs)]
 			writeTimeoutNsBox: [TimeoutMsToNanos(config.writeTimeoutMs)]
 		})
@@ -297,30 +383,58 @@ def TlsClient {
 	}
 }
 
+/// Decision returned by a server `ClientHelloInspector` callback.
+pub enum ClientHelloDecision {
+	/// Proceed with the standard TLS 1.3 handshake.
+	Accept
+	/// Abort the TLS 1.3 handshake without sending any response or closing `tcp`,
+	/// returning the verbatim raw ClientHello wire bytes and open `TcpStream` for fallback proxying.
+	Fallback(List[U8], net.TcpStream)
+}
+
+/// Optional server callback invoked after reading and parsing the initial `ClientHello`
+/// and before selecting cipher suites or sending `ServerHello`.
+/// Arguments: `(parsedClientHello, rawClientHelloWireBytes, tcp)`.
+pub type ClientHelloInspector = (ParsedClientHello, List[U8], net.TcpStream) -> ClientHelloDecision
+
+/// Outcome of `TlsServer.AcceptWithInspector`.
+pub enum TlsAcceptResult {
+	Accepted(TlsStream)
+	Fallback(List[U8], net.TcpStream)
+}
+
 fun ValidateServerHelloSuite(selected: CipherSuite, offered: List[CipherSuite]) -> Unit ! String {
 	for suite in offered {
-		if suite.Code() == selected.Code() { return .Ok(.()) }
+		if suite.Code() == selected.Code() {
+			return .Ok(.())
+		}
 	}
 	.Err("tls: ServerHello selected unoffered cipher suite " + selected.Name())
 }
 
 fun ListContainsI64(xs: List[I64], target: I64) -> Bool {
 	for x in xs {
-		if x == target { return true }
+		if x == target {
+			return true
+		}
 	}
 	false
 }
 
 fun ListContainsString(xs: List[String], target: String) -> Bool {
 	for x in xs {
-		if x == target { return true }
+		if x == target {
+			return true
+		}
 	}
 	false
 }
 
 fun FindKeyShare(entries: List[KeyShareEntry], groupCode: I64) -> ?List[U8] {
 	for e in entries {
-		if e.group == groupCode { return .Some(e.keyExchange) }
+		if e.group == groupCode {
+			return .Some(e.keyExchange)
+		}
 	}
 	.None
 }
@@ -332,6 +446,22 @@ def TlsServer {
 
 	/// Performs a TLS 1.3 server handshake on an accepted `TcpStream`.
 	pub fun Accept(tcp: net.TcpStream, config: TlsServerConfig) -> TlsStream ! String {
+		match TlsServer.AcceptWithInspector(tcp, config, .None) {
+			.Ok(.Accepted(stream)) => .Ok(stream)
+			.Ok(.Fallback(_, _)) => .Err("tls: ClientHello rejected by inspector (fallback)")
+			.Err(e) => .Err(e)
+		}
+	}
+
+	/// Performs a TLS 1.3 server handshake on an accepted `TcpStream`, invoking an optional
+	/// `ClientHelloInspector` before sending `ServerHello`. When the inspector returns
+	/// `.Fallback(rawClientHelloBytes, tcp)`, returns `.Ok(.Fallback(rawClientHelloBytes, tcp))`
+	/// with the TCP connection open and zero bytes written back to the peer.
+	pub fun AcceptWithInspector(
+		tcp: net.TcpStream,
+		config: TlsServerConfig,
+		inspector: ?ClientHelloInspector
+	) -> TlsAcceptResult ! String {
 		if config.certChainDer.Len() == 0 || config.ed25519Seed.Len() != 32 {
 			return .Err("tls: server config missing certificate chain or 32-byte Ed25519 seed")
 		}
@@ -344,11 +474,35 @@ def TlsServer {
 		}
 
 		var hsReader = HandshakeReader.New(WireReader.New(tcpMut))
-		let chMsg1 = try hsReader.NextMessage()
+		var chMsg1 = HandshakeMessage{ msgType: 0u8; body: []; raw: [] }
+		var rawClientHelloWire: List[U8] = []
+		match inspector {
+			.Some(_) => {
+				let captured = try hsReader.NextMessageCapturingRaw()
+				chMsg1 = captured.msg
+				rawClientHelloWire = captured.rawWire
+			}
+			.None => {
+				chMsg1 = try hsReader.NextMessage()
+			}
+		}
 		if chMsg1.msgType != HS_CLIENT_HELLO {
 			return .Err("tls: server expected ClientHello")
 		}
 		var ch = try ParseClientHello(chMsg1.body)
+		if let .Some(inspectFn) = inspector {
+			let fullRaw = if hsReader.wire.off < hsReader.wire.buf.Len() {
+				let combined = CloneBytes(rawClientHelloWire)
+				combined.AppendSlice(hsReader.wire.buf.AsSlice()[hsReader.wire.off..hsReader.wire.buf.Len()])
+				combined
+			} else {
+				rawClientHelloWire
+			}
+			match inspectFn(ch, fullRaw, tcpMut) {
+				.Accept => {}
+				.Fallback(fbBytes, fbTcp) => return .Ok(.Fallback(fbBytes, fbTcp))
+			}
+		}
 		if !ch.supportsTls13 {
 			return .Err("tls: protocol_version: client does not support TLS 1.3")
 		}
@@ -357,7 +511,9 @@ def TlsServer {
 		let serverSuites = if config.cipherSuites.Len() > 0 {
 			config.cipherSuites
 		} else {
-			let defaults: List[CipherSuite] = [.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256]
+			let defaults: List[CipherSuite] = [
+				.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256
+			]
 			defaults
 		}
 		var chosenSuiteOpt: ?CipherSuite = .None
@@ -516,7 +672,7 @@ def TlsServer {
 		let emptyPeer: List[X509Cert] = []
 		let emptyApp: List[U8] = []
 		let emptyHs: List[U8] = []
-		.Ok(TlsStream{
+		let stream = TlsStream{
 			wire: hsReader.wire
 			suite: suite
 			group: group
@@ -535,9 +691,11 @@ def TlsServer {
 			hsOff: 0
 			eof: false
 			closedBox: [false]
+			handedOffBox: [false]
 			readTimeoutNsBox: [TimeoutMsToNanos(config.readTimeoutMs)]
 			writeTimeoutNsBox: [TimeoutMsToNanos(config.writeTimeoutMs)]
-		})
+		}
+		.Ok(.Accepted(stream))
 	}
 
 	/// Structured-error variant of `Accept` returning `! TlsError`.

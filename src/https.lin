@@ -32,7 +32,9 @@ pub fun ParseHttpsUrl(url: String) -> HttpsUrl ! String {
 		ci += 1
 	}
 	let rest = url.Slice(8, url.Len())
-	if rest.Len() == 0 { return .Err("tls: https: empty host in URL") }
+	if rest.Len() == 0 {
+		return .Err("tls: https: empty host in URL")
+	}
 	var authEnd = rest.Len()
 	var fragPos = rest.Len()
 	var i: I64 = 0
@@ -48,7 +50,11 @@ pub fun ParseHttpsUrl(url: String) -> HttpsUrl ! String {
 		i += 1
 	}
 	let authority = rest.Slice(0, authEnd)
-	let rawPath = if authEnd >= fragPos { "" } else { rest.Slice(authEnd, fragPos) }
+	let rawPath = if authEnd >= fragPos {
+		""
+	} else {
+		rest.Slice(authEnd, fragPos)
+	}
 	let path = if rawPath.Len() == 0 {
 		"/"
 	} else if rawPath.ByteAt(0) == b'?' {
@@ -56,7 +62,9 @@ pub fun ParseHttpsUrl(url: String) -> HttpsUrl ! String {
 	} else {
 		rawPath
 	}
-	if authority.Len() == 0 { return .Err("tls: https: empty host in URL") }
+	if authority.Len() == 0 {
+		return .Err("tls: https: empty host in URL")
+	}
 	var ai: I64 = 0
 	for ai < authority.Len() {
 		if authority.ByteAt(ai) == b'@' {
@@ -77,23 +85,31 @@ pub fun ParseHttpsUrl(url: String) -> HttpsUrl ! String {
 			}
 			bi += 1
 		}
-		if closeIdx <= 1 { return .Err("tls: https: malformed IPv6 bracket in URL") }
+		if closeIdx <= 1 {
+			return .Err("tls: https: malformed IPv6 bracket in URL")
+		}
 		host = authority.Slice(1, closeIdx)
 		if closeIdx + 1 < authority.Len() {
 			if authority.ByteAt(closeIdx + 1) != b':' {
 				return .Err("tls: https: invalid authority after IPv6 host")
 			}
 			let portStr = authority.Slice(closeIdx + 2, authority.Len())
-			if portStr.Len() == 0 { return .Err("tls: https: empty port in URL") }
+			if portStr.Len() == 0 {
+				return .Err("tls: https: empty port in URL")
+			}
 			var p: I64 = 0
 			var j: I64 = 0
 			for j < portStr.Len() {
 				let b = portStr.ByteAt(j)
-				if b < b'0' || b > b'9' { return .Err("tls: https: invalid port in URL") }
+				if b < b'0' || b > b'9' {
+					return .Err("tls: https: invalid port in URL")
+				}
 				p = p * 10 + (b - b'0') as I64
 				j += 1
 			}
-			if p <= 0 || p > 65535 { return .Err("tls: https: port out of range") }
+			if p <= 0 || p > 65535 {
+				return .Err("tls: https: port out of range")
+			}
 			port = p
 		}
 	} else {
@@ -108,25 +124,45 @@ pub fun ParseHttpsUrl(url: String) -> HttpsUrl ! String {
 			}
 			i += 1
 		}
-		host = if colonIdx >= 0 { authority.Slice(0, colonIdx) } else { authority }
+		host = if colonIdx >= 0 {
+			authority.Slice(0, colonIdx)
+		} else {
+			authority
+		}
 		if colonIdx >= 0 {
 			let portStr = authority.Slice(colonIdx + 1, authority.Len())
-			if portStr.Len() == 0 { return .Err("tls: https: empty port in URL") }
+			if portStr.Len() == 0 {
+				return .Err("tls: https: empty port in URL")
+			}
 			var p: I64 = 0
 			var j: I64 = 0
 			for j < portStr.Len() {
 				let b = portStr.ByteAt(j)
-				if b < b'0' || b > b'9' { return .Err("tls: https: invalid port in URL") }
+				if b < b'0' || b > b'9' {
+					return .Err("tls: https: invalid port in URL")
+				}
 				p = p * 10 + (b - b'0') as I64
 				j += 1
 			}
-			if p <= 0 || p > 65535 { return .Err("tls: https: port out of range") }
+			if p <= 0 || p > 65535 {
+				return .Err("tls: https: port out of range")
+			}
 			port = p
 		}
 	}
-	if host.Len() == 0 { return .Err("tls: https: empty host in URL") }
-	let bracketHost = if host.Contains(":") { "[" + host + "]" } else { host }
-	let hostHeader = if port == 443 { bracketHost } else { bracketHost + ":" + port.ToString() }
+	if host.Len() == 0 {
+		return .Err("tls: https: empty host in URL")
+	}
+	let bracketHost = if host.Contains(":") {
+		"[" + host + "]"
+	} else {
+		host
+	}
+	let hostHeader = if port == 443 {
+		bracketHost
+	} else {
+		bracketHost + ":" + port.ToString()
+	}
 	.Ok(HttpsUrl{
 		host: host
 		port: port
@@ -177,13 +213,17 @@ fun TrimAsciiWs(s: String) -> String {
 	var start: I64 = 0
 	for start < s.Len() {
 		let b = s.ByteAt(start)
-		if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' { break }
+		if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' {
+			break
+		}
 		start += 1
 	}
 	var end = s.Len()
 	for end > start {
 		let b = s.ByteAt(end - 1)
-		if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' { break }
+		if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' {
+			break
+		}
 		end -= 1
 	}
 	s.Slice(start, end)
@@ -191,12 +231,16 @@ fun TrimAsciiWs(s: String) -> String {
 
 fun ParseDecimalI64(s: String) -> ?I64 {
 	let trimmed = TrimAsciiWs(s)
-	if trimmed.Len() == 0 { return .None }
+	if trimmed.Len() == 0 {
+		return .None
+	}
 	var v: I64 = 0
 	var i: I64 = 0
 	for i < trimmed.Len() {
 		let b = trimmed.ByteAt(i)
-		if b < b'0' || b > b'9' { return .None }
+		if b < b'0' || b > b'9' {
+			return .None
+		}
 		v = v * 10 + (b - b'0') as I64
 		i += 1
 	}
@@ -205,28 +249,42 @@ fun ParseDecimalI64(s: String) -> ?I64 {
 
 fun ParseHexI64(s: String) -> ?I64 {
 	let trimmed = TrimAsciiWs(s)
-	if trimmed.Len() == 0 { return .None }
+	if trimmed.Len() == 0 {
+		return .None
+	}
 	var v: I64 = 0
 	var i: I64 = 0
 	var digits: I64 = 0
 	for i < trimmed.Len() {
 		let b = trimmed.ByteAt(i)
-		if b == b';' { break }
+		if b == b';' {
+			break
+		}
 		let d = HexDigitValue(b)
-		if d < 0 { return .None }
+		if d < 0 {
+			return .None
+		}
 		// Reject values that would overflow a signed 64-bit chunk size.
-		if v > 576460752303423487 { return .None }
-		v = v << 4 | d
+		if v > 576460752303423487 {
+			return .None
+		}
+		v = (v << 4) | d
 		digits += 1
 		i += 1
 	}
-	if digits == 0 { return .None }
+	if digits == 0 {
+		return .None
+	}
 	.Some(v)
 }
 
 fun FindBytesSeq(buf: List[U8], start: I64, pat: List[U8]) -> I64 {
-	if pat.Len() == 0 { return start }
-	if buf.Len() < pat.Len() { return -1 }
+	if pat.Len() == 0 {
+		return start
+	}
+	if buf.Len() < pat.Len() {
+		return -1
+	}
 	var i = start
 	let limit = buf.Len() - pat.Len()
 	for i <= limit {
@@ -239,7 +297,9 @@ fun FindBytesSeq(buf: List[U8], start: I64, pat: List[U8]) -> I64 {
 			}
 			j += 1
 		}
-		if ok { return i }
+		if ok {
+			return i
+		}
 		i += 1
 	}
 	-1
@@ -252,7 +312,9 @@ pub fun DecodeChunkedBody(raw: List[U8]) -> List[U8] ! String {
 	var pos: I64 = 0
 	for true {
 		let lineEnd = FindBytesSeq(raw, pos, crlf)
-		if lineEnd < 0 { return .Err("tls: https: truncated chunked size line") }
+		if lineEnd < 0 {
+			return .Err("tls: https: truncated chunked size line")
+		}
 		let sizeSlice = raw.AsSlice()
 		let sizeLine = String.FromBytes(sizeSlice[pos..lineEnd])
 		let chunkSize = match ParseHexI64(sizeLine) {
@@ -264,10 +326,14 @@ pub fun DecodeChunkedBody(raw: List[U8]) -> List[U8] ! String {
 			// Consume optional trailers up to the terminating empty line.
 			for true {
 				let trailerEnd = FindBytesSeq(raw, pos, crlf)
-				if trailerEnd < 0 { return .Err("tls: https: truncated chunked trailers") }
+				if trailerEnd < 0 {
+					return .Err("tls: https: truncated chunked trailers")
+				}
 				let trailerLen = trailerEnd - pos
 				pos = trailerEnd + 2
-				if trailerLen == 0 { break }
+				if trailerLen == 0 {
+					break
+				}
 			}
 			break
 		}
@@ -295,7 +361,9 @@ fun DecodeChunkedStream(var stream: TlsStream, initial: List[U8], maxBodyBytes: 
 		var lineEnd = FindBytesSeq(buf, pos, crlf)
 		for lineEnd < 0 {
 			let more = try stream.Read(16384)
-			if more.Len() == 0 { return .Err("tls: https: truncated chunked size line") }
+			if more.Len() == 0 {
+				return .Err("tls: https: truncated chunked size line")
+			}
 			AppendBytes(buf, more)
 			lineEnd = FindBytesSeq(buf, pos, crlf)
 			if lineEnd < 0 && buf.Len() - pos > 8192 {
@@ -316,7 +384,9 @@ fun DecodeChunkedStream(var stream: TlsStream, initial: List[U8], maxBodyBytes: 
 				var trailerEnd = FindBytesSeq(buf, pos, crlf)
 				for trailerEnd < 0 {
 					let more = try stream.Read(8192)
-					if more.Len() == 0 { return .Err("tls: https: truncated chunked trailers") }
+					if more.Len() == 0 {
+						return .Err("tls: https: truncated chunked trailers")
+					}
 					AppendBytes(buf, more)
 					trailerEnd = FindBytesSeq(buf, pos, crlf)
 					if trailerEnd < 0 && buf.Len() - pos > DEFAULT_MAX_HEADER_BYTES {
@@ -329,7 +399,9 @@ fun DecodeChunkedStream(var stream: TlsStream, initial: List[U8], maxBodyBytes: 
 					return .Err("tls: https: chunked trailers exceed 64 KiB")
 				}
 				pos = trailerEnd + 2
-				if trailerLineLen == 0 { break }
+				if trailerLineLen == 0 {
+					break
+				}
 			}
 			break
 		}
@@ -339,7 +411,9 @@ fun DecodeChunkedStream(var stream: TlsStream, initial: List[U8], maxBodyBytes: 
 		let needEnd = pos + chunkSize + 2
 		for buf.Len() < needEnd {
 			let more = try stream.Read(16384)
-			if more.Len() == 0 { return .Err("tls: https: truncated chunk payload") }
+			if more.Len() == 0 {
+				return .Err("tls: https: truncated chunk payload")
+			}
 			AppendBytes(buf, more)
 		}
 		if buf[pos + chunkSize] != b'\r' || buf[pos + chunkSize + 1] != b'\n' {
@@ -361,7 +435,9 @@ fun ReadAllRemaining(var stream: TlsStream, buf: List[U8], maxBytes: I64) -> Uni
 	}
 	for true {
 		let chunk = try stream.Read(16384)
-		if chunk.Len() == 0 { break }
+		if chunk.Len() == 0 {
+			break
+		}
 		if buf.Len() + chunk.Len() > maxBytes {
 			return .Err("tls: https: HTTP response body exceeds 64 MiB limit")
 		}
@@ -371,16 +447,38 @@ fun ReadAllRemaining(var stream: TlsStream, buf: List[U8], maxBytes: I64) -> Uni
 }
 
 /// Performs an HTTP/1.1 request over TLS 1.3 (`method`, `url`, optional `headers`, `body`, `config`) with default 64 KiB/64 MiB limits.
-pub fun HttpsRequest(method: String, url: String, headers: Map[String, String], body: List[U8], config: TlsClientConfig) -> HttpsResponse ! String {
+pub fun HttpsRequest(
+	method: String,
+	url: String,
+	headers: Map[String, String],
+	body: List[U8],
+	config: TlsClientConfig
+) -> HttpsResponse ! String {
 	HttpsRequestWithLimits(method, url, headers, body, config, DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_BODY_BYTES)
 }
 
 /// Performs an HTTP/1.1 request over TLS 1.3 with explicit response header/body size limits.
-pub fun HttpsRequestWithLimits(method: String, url: String, headers: Map[String, String], body: List[U8], config: TlsClientConfig, maxHeaderBytes: I64, maxBodyBytes: I64) -> HttpsResponse ! String {
+pub fun HttpsRequestWithLimits(
+	method: String,
+	url: String,
+	headers: Map[String, String],
+	body: List[U8],
+	config: TlsClientConfig,
+	maxHeaderBytes: I64,
+	maxBodyBytes: I64
+) -> HttpsResponse ! String {
 	HttpsRequestWithLimitsSlice(method, url, headers, body.AsSlice(), config, maxHeaderBytes, maxBodyBytes)
 }
 
-fun HttpsRequestWithLimitsSlice(method: String, url: String, headers: Map[String, String], body: Slice[U8], config: TlsClientConfig, maxHeaderBytes: I64, maxBodyBytes: I64) -> HttpsResponse ! String {
+fun HttpsRequestWithLimitsSlice(
+	method: String,
+	url: String,
+	headers: Map[String, String],
+	body: Slice[U8],
+	config: TlsClientConfig,
+	maxHeaderBytes: I64,
+	maxBodyBytes: I64
+) -> HttpsResponse ! String {
 	if maxHeaderBytes <= 0 {
 		return .Err("tls: https: maxHeaderBytes must be positive")
 	}
@@ -492,11 +590,21 @@ fun HttpsRequestWithLimitsSlice(method: String, url: String, headers: Map[String
 		if isFirst {
 			isFirst = false
 			let sp1 = FindSubstrFrom(line, " ", 0)
-			if sp1 < 0 { return .Err("tls: https: malformed HTTP status line") }
+			if sp1 < 0 {
+				return .Err("tls: https: malformed HTTP status line")
+			}
 			let restLine = TrimAsciiWs(line.Slice(sp1 + 1, line.Len()))
 			let sp2 = FindSubstrFrom(restLine, " ", 0)
-			let codeStr = if sp2 < 0 { restLine } else { restLine.Slice(0, sp2) }
-			statusText = if sp2 < 0 { "" } else { TrimAsciiWs(restLine.Slice(sp2 + 1, restLine.Len())) }
+			let codeStr = if sp2 < 0 {
+				restLine
+			} else {
+				restLine.Slice(0, sp2)
+			}
+			statusText = if sp2 < 0 {
+				""
+			} else {
+				TrimAsciiWs(restLine.Slice(sp2 + 1, restLine.Len()))
+			}
 			statusCode = match ParseDecimalI64(codeStr) {
 				.Some(c) => c
 				.None => return .Err("tls: https: invalid HTTP status code: " + codeStr)
@@ -531,10 +639,16 @@ fun HttpsRequestWithLimitsSlice(method: String, url: String, headers: Map[String
 			}
 			for bodyBuf.Len() < wantLen {
 				let chunk = try stream.Read(16384)
-				if chunk.Len() == 0 { break }
+				if chunk.Len() == 0 {
+					break
+				}
 				AppendBytes(bodyBuf, chunk)
 			}
-			finalBody = if bodyBuf.Len() > wantLen { SliceBytes(bodyBuf, 0, wantLen) } else { bodyBuf }
+			finalBody = if bodyBuf.Len() > wantLen {
+				SliceBytes(bodyBuf, 0, wantLen)
+			} else {
+				bodyBuf
+			}
 		} else {
 			try ReadAllRemaining(var stream, bodyBuf, maxBodyBytes)
 			finalBody = bodyBuf
@@ -576,7 +690,12 @@ pub fun HttpsPost(url: String, contentType: String, body: List[U8]) -> HttpsResp
 }
 
 /// Performs an HTTPS POST request with `contentType`, `body`, and custom `TlsClientConfig`.
-pub fun HttpsPostWithConfig(url: String, contentType: String, body: List[U8], config: TlsClientConfig) -> HttpsResponse ! String {
+pub fun HttpsPostWithConfig(
+	url: String,
+	contentType: String,
+	body: List[U8],
+	config: TlsClientConfig
+) -> HttpsResponse ! String {
 	let headers: Map[String, String] = [:]
 	if contentType.Len() > 0 {
 		headers.Set("Content-Type", contentType)
