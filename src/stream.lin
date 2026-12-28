@@ -3,6 +3,7 @@
 
 @file:When(BuildTarget.HAS_NET)
 
+import core.mem
 import std.fs
 import std.io
 import std.net
@@ -47,14 +48,24 @@ def WireReader {
 		if self.off == 0 {
 			return
 		}
-		if self.off >= self.buf.Len() {
-			let empty: List[U8] = []
-			self.buf = empty
+		let total = self.buf.Len()
+		if self.off >= total {
+			self.buf.Clear()
 			self.off = 0
 			return
 		}
 		if self.off >= 4096 {
-			self.buf = SliceBytes(self.buf, self.off, self.buf.Len())
+			let rem = total - self.off
+			let buf = self.buf
+			fixed (buf) {
+				// SAFETY: `0 < self.off < total == buf.Len()`, `rem == total - self.off`;
+				// `mem.Move` handles overlapping `[off..total) -> [0..rem)` safely.
+				unsafe {
+					let p = buf.AsPtr() as *U8
+					mem.Move(p, p + self.off, rem)
+					buf.SetLen(rem)
+				}
+			}
 			self.off = 0
 		}
 	}
@@ -760,9 +771,11 @@ def TlsStream {
 			try SealInnerPartsInto(
 				wc.suite,
 				wc.aesCipher,
+				wc.chachaCipher,
 				wc.chachaKey,
 				wc.iv,
 				wc.seqBox,
+				wc.innerBuf,
 				CONTENT_APPLICATION_DATA,
 				s1,
 				s2,

@@ -74,61 +74,77 @@ fun FixedCmp64(a: Slice[U64], b: Slice[U64], k64: I64) -> I64 {
 
 @NoGC
 fun MontMulInto64(a: Slice[U64], b: Slice[U64], m: Slice[U64], n0Inv: U64, k64: I64, dst: List[U64], tmp: List[U64]) {
-	var z: I64 = 0
-	for z < k64 + 2 {
-		tmp.Set(z, 0u64)
-		z += 1
+	if k64 <= 0 || a.Len() < k64 || b.Len() < k64 || m.Len() < k64 || dst.Len() < k64 ||
+			tmp.Len() < 2 || tmp.Len() - 2 < k64 {
+		return
 	}
-	var i: I64 = 0
-	for i < k64 {
-		let ai = a[i] as U128
-		var carry: U64 = 0u64
-		var j: I64 = 0
-		for j < k64 {
-			let prod = tmp[j] as U128 + ai * b[j] as U128 + carry as U128
-			tmp.Set(j, prod.Low())
-			carry = prod.High()
-			j += 1
-		}
-		let sum = tmp[k64] as U128 + carry as U128
-		tmp.Set(k64, sum.Low())
-		tmp.Set(k64 + 1, tmp[k64 + 1] + sum.High())
+	fixed (a, b, m, dst, tmp) {
+		// SAFETY: All 5 buffers are pinned by `fixed`; subtraction-form guard `tmp.Len() - 2 >= k64`
+		// and `a/b/m/dst.Len() >= k64` guarantee every index in `0..k64` and `0..k64+2` is in-bounds.
+		// Strictly constant-time: zero secret-dependent branches or table lookups.
+		unsafe {
+			let ap = a.AsPtr()
+			let bp = b.AsPtr()
+			let mp = m.AsPtr()
+			let dp = dst.AsPtr()
+			let tp = tmp.AsPtr()
+			var z: I64 = 0
+			for z < k64 + 2 {
+				tp[z] = 0u64
+				z += 1
+			}
+			var i: I64 = 0
+			for i < k64 {
+				let ai = ap[i] as U128
+				var carry: U64 = 0u64
+				var j: I64 = 0
+				for j < k64 {
+					let prod = tp[j] as U128 + ai * bp[j] as U128 + carry as U128
+					tp[j] = prod.Low()
+					carry = prod.High()
+					j += 1
+				}
+				let sum = tp[k64] as U128 + carry as U128
+				tp[k64] = sum.Low()
+				tp[k64 + 1] = tp[k64 + 1] + sum.High()
 
-		let u = (tmp[0] * n0Inv) as U128
-		let prod0 = tmp[0] as U128 + u * m[0] as U128
-		var carry2 = prod0.High()
-		var r: I64 = 1
-		for r < k64 {
-			let prod = tmp[r] as U128 + u * m[r] as U128 + carry2 as U128
-			tmp.Set(r - 1, prod.Low())
-			carry2 = prod.High()
-			r += 1
+				let u = (tp[0] * n0Inv) as U128
+				let prod0 = tp[0] as U128 + u * mp[0] as U128
+				var carry2 = prod0.High()
+				var r: I64 = 1
+				for r < k64 {
+					let prod = tp[r] as U128 + u * mp[r] as U128 + carry2 as U128
+					tp[r - 1] = prod.Low()
+					carry2 = prod.High()
+					r += 1
+				}
+				let sum2 = tp[k64] as U128 + carry2 as U128
+				tp[k64 - 1] = sum2.Low()
+				tp[k64] = tp[k64 + 1] + sum2.High()
+				tp[k64 + 1] = 0u64
+				i += 1
+			}
+			var borrow: U64 = 0u64
+			var s: I64 = 0
+			for s < k64 {
+				let tv = tp[s] as U128
+				let sub = mp[s] as U128 + borrow as U128
+				dp[s] = (tv - sub).Low()
+				borrow = if tv < sub { 1u64 } else { 0u64 }
+				s += 1
+			}
+			let keepSub: U64 = if tp[k64] != 0u64 || borrow == 0u64 {
+				0xFFFFFFFFFFFFFFFFu64
+			} else {
+				0u64
+			}
+			let keepTmp = ~keepSub
+			var c: I64 = 0
+			for c < k64 {
+				dp[c] = (dp[c] & keepSub) | (tp[c] & keepTmp)
+				c += 1
+			}
 		}
-		let sum2 = tmp[k64] as U128 + carry2 as U128
-		tmp.Set(k64 - 1, sum2.Low())
-		tmp.Set(k64, tmp[k64 + 1] + sum2.High())
-		tmp.Set(k64 + 1, 0u64)
-		i += 1
-	}
-	var borrow: U64 = 0u64
-	var s: I64 = 0
-	for s < k64 {
-		let tv = tmp[s] as U128
-		let sub = m[s] as U128 + borrow as U128
-		dst.Set(s, (tv - sub).Low())
-		borrow = if tv < sub { 1u64 } else { 0u64 }
-		s += 1
-	}
-	let keepSub: U64 = if tmp[k64] != 0u64 || borrow == 0u64 {
-		0xFFFFFFFFFFFFFFFFu64
-	} else {
-		0u64
-	}
-	let keepTmp = ~keepSub
-	var c: I64 = 0
-	for c < k64 {
-		dst.Set(c, (dst[c] & keepSub) | (tmp[c] & keepTmp))
-		c += 1
 	}
 }
 
@@ -136,36 +152,63 @@ fun MontMulInto64(a: Slice[U64], b: Slice[U64], m: Slice[U64], n0Inv: U64, k64: 
 /// (zero heap division, pure `@NoGC` arithmetic).
 @NoGC
 fun ComputeR2Mod64(m: Slice[U64], k64: I64, dst: List[U64]) {
-	var z: I64 = 0
-	for z < k64 {
-		dst.Set(z, 0u64)
-		z += 1
+	if k64 <= 0 || m.Len() < k64 || dst.Len() < k64 {
+		return
 	}
-	dst.Set(0, 1u64)
-	let totalBits = k64 * 128
-	var bit: I64 = 0
-	for bit < totalBits {
-		var carry: U64 = 0u64
-		var j: I64 = 0
-		for j < k64 {
-			let v = dst[j]
-			let next = (v << 1) | carry
-			carry = v >> 63
-			dst.Set(j, next)
-			j += 1
-		}
-		if carry != 0u64 || FixedCmp64(dst.AsSlice(), m, k64) >= 0 {
-			var borrow: U64 = 0u64
-			var s: I64 = 0
-			for s < k64 {
-				let av = dst[s] as U128
-				let sub = m[s] as U128 + borrow as U128
-				dst.Set(s, (av - sub).Low())
-				borrow = if av < sub { 1u64 } else { 0u64 }
-				s += 1
+	fixed (m, dst) {
+		// SAFETY: `m` and `dst` are pinned by `fixed` and verified `Len() >= k64`.
+		unsafe {
+			let mp = m.AsPtr()
+			let dp = dst.AsPtr()
+			var z: I64 = 0
+			for z < k64 {
+				dp[z] = 0u64
+				z += 1
+			}
+			dp[0] = 1u64
+			let totalBits = k64 * 128
+			var bit: I64 = 0
+			for bit < totalBits {
+				var carry: U64 = 0u64
+				var j: I64 = 0
+				for j < k64 {
+					let v = dp[j]
+					let next = (v << 1) | carry
+					carry = v >> 63
+					dp[j] = next
+					j += 1
+				}
+				var ge = carry != 0u64
+				if !ge {
+					var ci = k64 - 1
+					for ci >= 0 {
+						if dp[ci] < mp[ci] {
+							break
+						}
+						if dp[ci] > mp[ci] {
+							ge = true
+							break
+						}
+						if ci == 0 {
+							ge = true
+						}
+						ci -= 1
+					}
+				}
+				if ge {
+					var borrow: U64 = 0u64
+					var s: I64 = 0
+					for s < k64 {
+						let av = dp[s] as U128
+						let sub = mp[s] as U128 + borrow as U128
+						dp[s] = (av - sub).Low()
+						borrow = if av < sub { 1u64 } else { 0u64 }
+						s += 1
+					}
+				}
+				bit += 1
 			}
 		}
-		bit += 1
 	}
 }
 

@@ -59,29 +59,19 @@ def AesGcmCipher {
 		}
 	}
 
-	/// Encrypts `first || second || innerType` with 12-byte `nonce` and `aad`, appending
-	/// `ciphertext || 16-byte tag` directly into `out`.
-	fun SealInnerAppend(
+	/// Encrypts pre-assembled `innerPlaintext` with 12-byte `nonce` and `aad`, appending
+	/// `ciphertext || 16-byte tag` directly into `out` (zero intermediate allocation).
+	fun SealSliceAppend(
 		self,
 		nonce: Slice[U8],
-		first: Slice[U8],
-		second: Slice[U8],
-		innerType: U8,
+		innerPlaintext: Slice[U8],
 		aad: Slice[U8],
 		out: List[U8],
 	) -> Unit ! String {
 		if nonce.Len() != 12 {
 			return .Err("aes-gcm: nonce must be 12 bytes")
 		}
-		let pt = List[U8].WithCapacity(first.Len() + second.Len() + 1)
-		if first.Len() > 0 {
-			pt.AppendSlice(first)
-		}
-		if second.Len() > 0 {
-			pt.AppendSlice(second)
-		}
-		pt.Push(innerType)
-		match self.stdInner.SealInto(out, nonce, pt.AsSlice(), aad) {
+		match self.stdInner.SealInto(out, nonce, innerPlaintext, aad) {
 			.Ok(_) => .Ok(.())
 			.Err(e) => .Err(e.message)
 		}

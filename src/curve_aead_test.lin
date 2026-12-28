@@ -288,9 +288,11 @@ fun TestRecordCipherReuseBuffersAndParts(t: ^testing.Test) {
 			match SealInnerPartsInto(
 				enc.suite,
 				enc.aesCipher,
+				enc.chachaCipher,
 				enc.chachaKey,
 				enc.iv,
 				enc.seqBox,
+				enc.innerBuf,
 				CONTENT_APPLICATION_DATA,
 				part1.AsSlice(),
 				part2.AsSlice(),

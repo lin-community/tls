@@ -121,7 +121,8 @@ pub fun EncodePlaintextRecord(contentType: U8, legacyVersion: I64, payload: List
 	out
 }
 
-/// Stateful per-direction TLS 1.3 AEAD record protector (caches expanded cipher state and 64-bit sequence counter).
+/// Stateful per-direction TLS 1.3 AEAD record protector (caches expanded cipher state, reusable
+/// inner-plaintext scratch buffer, and 64-bit sequence counter).
 /// Sequence counter is stored in a shared 1-element list so `defer { stream.Close() }` sees live sequence numbers.
 pub struct RecordCipher {
 	suite: CipherSuite
@@ -131,6 +132,7 @@ pub struct RecordCipher {
 	rawKey: List[U8]
 	iv: List[U8]
 	seqBox: List[U64]
+	innerBuf: List[U8]
 }
 
 def RecordCipher {
@@ -147,6 +149,7 @@ def RecordCipher {
 			return .Err("tls: record: IV must be 12 bytes")
 		}
 		let seqBox: List[U64] = [0 as U64]
+		let innerBuf = List[U8].New()
 		match suite {
 			.TlsAes128GcmSha256 => {
 				let aes = try AesGcmCipher.New(keys.key)
@@ -159,6 +162,7 @@ def RecordCipher {
 					rawKey: CloneBytes(keys.key)
 					iv: CloneBytes(keys.iv)
 					seqBox: seqBox
+					innerBuf: innerBuf
 				})
 			}
 			.TlsAes256GcmSha384 => {
@@ -172,6 +176,7 @@ def RecordCipher {
 					rawKey: CloneBytes(keys.key)
 					iv: CloneBytes(keys.iv)
 					seqBox: seqBox
+					innerBuf: innerBuf
 				})
 			}
 			.TlsChacha20Poly1305Sha256 => {
@@ -190,6 +195,7 @@ def RecordCipher {
 					rawKey: CloneBytes(keys.key)
 					iv: CloneBytes(keys.iv)
 					seqBox: seqBox
+					innerBuf: innerBuf
 				})
 			}
 		}
@@ -213,9 +219,11 @@ def RecordCipher {
 		EncryptRecordRange(
 			self.suite,
 			self.aesCipher,
+			self.chachaCipher,
 			self.chachaKey,
 			self.iv,
 			self.seqBox,
+			self.innerBuf,
 			innerType,
 			plaintext.AsSlice(),
 			0,
@@ -289,10 +297,9 @@ def RecordCipher {
 			out.Clear()
 			return .Err("tls: record: inner plaintext exceeds 16384 bytes")
 		}
-		var trim = out.Len() - end
-		for trim > 0 {
-			_ = out.Pop()
-			trim -= 1
+		// SAFETY: `0 <= end < out.Len()`, shrinking length in-place avoids per-byte Pop() loop.
+		unsafe {
+			out.SetLen(end)
 		}
 		.Ok(contentType)
 	}
@@ -317,13 +324,15 @@ fun ComputeRecordNonceArray(iv: List[U8], seq: U64) -> Array[U8, 12] {
 }
 
 /// Encrypts `first || second || innerType` directly into reusable `out` (5-byte TLS header + ciphertext + 16B tag)
-/// via `std.crypto` AES-GCM / ChaCha20-Poly1305.
+/// via cached `std.crypto` AES-GCM / ChaCha20-Poly1305 and reusable `innerBuf` (zero intermediate plaintext alloc).
 fun SealInnerPartsInto(
 	suite: CipherSuite,
 	aesCipher: ?AesGcmCipher,
+	chachaCipher: ?stdcrypto.ChaCha20Poly1305,
 	chachaKey: List[U8],
 	iv: List[U8],
 	seqBox: List[U64],
+	innerBuf: List[U8],
 	innerType: U8,
 	first: Slice[U8],
 	second: Slice[U8],
@@ -346,39 +355,49 @@ fun SealInnerPartsInto(
 	]
 	let nonceArr = ComputeRecordNonceArray(iv, seq)
 
+	innerBuf.Clear()
+	innerBuf.Reserve(innerLen)
+	if first.Len() > 0 {
+		innerBuf.AppendSlice(first)
+	}
+	if second.Len() > 0 {
+		innerBuf.AppendSlice(second)
+	}
+	innerBuf.Push(innerType)
+
+	out.Clear()
+	out.Reserve(totalLen)
+	out.AppendSlice(aadArr.AsSlice())
+
 	match suite {
-		.TlsChacha20Poly1305Sha256 => {
-			let inner = List[U8].WithCapacity(innerLen)
-			if first.Len() > 0 {
-				inner.AppendSlice(first)
+		.TlsChacha20Poly1305Sha256 => match chachaCipher {
+			.Some(cc) => {
+				match cc.SealInto(out, nonceArr.AsSlice(), innerBuf.AsSlice(), aadArr.AsSlice()) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e.message)
+				}
+				seqBox.Set(0, seq + 1 as U64)
+				.Ok(.())
 			}
-			if second.Len() > 0 {
-				inner.AppendSlice(second)
+			.None => {
+				var cc = match stdcrypto.ChaCha20Poly1305.New(chachaKey.AsSlice()) {
+					.Ok(c) => c
+					.Err(e) => return .Err(e.message)
+				}
+				defer {
+					cc.Zeroize()
+				}
+				match cc.SealInto(out, nonceArr.AsSlice(), innerBuf.AsSlice(), aadArr.AsSlice()) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e.message)
+				}
+				seqBox.Set(0, seq + 1 as U64)
+				.Ok(.())
 			}
-			inner.Push(innerType)
-			var cc = match stdcrypto.ChaCha20Poly1305.New(chachaKey.AsSlice()) {
-				.Ok(c) => c
-				.Err(e) => return .Err(e.message)
-			}
-			defer {
-				cc.Zeroize()
-			}
-			out.Clear()
-			out.Reserve(totalLen)
-			out.AppendSlice(aadArr.AsSlice())
-			match cc.SealInto(out, nonceArr.AsSlice(), inner.AsSlice(), aadArr.AsSlice()) {
-				.Ok(_) => {}
-				.Err(e) => return .Err(e.message)
-			}
-			seqBox.Set(0, seq + 1 as U64)
-			.Ok(.())
 		}
 		_ => match aesCipher {
 			.Some(c) => {
-				out.Clear()
-				out.Reserve(totalLen)
-				out.AppendSlice(aadArr.AsSlice())
-				try c.SealInnerAppend(nonceArr.AsSlice(), first, second, innerType, aadArr.AsSlice(), out)
+				try c.SealSliceAppend(nonceArr.AsSlice(), innerBuf.AsSlice(), aadArr.AsSlice(), out)
 				seqBox.Set(0, seq + 1 as U64)
 				.Ok(.())
 			}
@@ -392,9 +411,11 @@ fun SealInnerPartsInto(
 fun EncryptRecordRange(
 	suite: CipherSuite,
 	aesCipher: ?AesGcmCipher,
+	chachaCipher: ?stdcrypto.ChaCha20Poly1305,
 	chachaKey: List[U8],
 	iv: List[U8],
 	seqBox: List[U64],
+	innerBuf: List[U8],
 	innerType: U8,
 	plaintext: Slice[U8],
 	start: I64,
@@ -417,6 +438,18 @@ fun EncryptRecordRange(
 	} else {
 		empty.AsSlice()
 	}
-	try SealInnerPartsInto(suite, aesCipher, chachaKey, iv, seqBox, innerType, part, empty.AsSlice(), out)
+	try SealInnerPartsInto(
+		suite,
+		aesCipher,
+		chachaCipher,
+		chachaKey,
+		iv,
+		seqBox,
+		innerBuf,
+		innerType,
+		part,
+		empty.AsSlice(),
+		out,
+	)
 	.Ok(out)
 }
