@@ -25,7 +25,7 @@ pub const EXT_KEY_SHARE: I64 = 0x0033
 const HRR_RANDOM: Slice[U8] = [
 	0xcfu8, 0x21u8, 0xadu8, 0x74u8, 0xe5u8, 0x9au8, 0x61u8, 0x11u8, 0xbeu8, 0x1du8, 0x8cu8, 0x02u8,
 	0x1eu8, 0x65u8, 0xb8u8, 0x91u8, 0xc2u8, 0xa2u8, 0x11u8, 0x16u8, 0x7au8, 0xbbu8, 0x8cu8, 0x5eu8,
-	0x07u8, 0x9eu8, 0x09u8, 0xe2u8, 0xc8u8, 0xa8u8, 0x33u8, 0x9cu8
+	0x07u8, 0x9eu8, 0x09u8, 0xe2u8, 0xc8u8, 0xa8u8, 0x33u8, 0x9cu8,
 ]
 
 /// Returns the 32-byte RFC 8446 §4.1.3 HelloRetryRequest sentinel random.
@@ -79,7 +79,7 @@ pub fun IsGreaseValue(code: I64) -> Bool {
 
 /// Generates a random RFC 8701 GREASE 16-bit codepoint (`0x?a?a`) using `std.rand.RandomU64`.
 pub fun RandomGreaseValue() -> I64 ! String {
-	let r = match rand.RandomU64() {
+	let r = match rand.U64() {
 		.Ok(v) => v
 		.Err(_) => return .Err("tls: CSPRNG failure")
 	}
@@ -107,7 +107,7 @@ def TlsClientConfig {
 		let alpn: List[String] = []
 		let roots: List[X509Cert] = []
 		let suites: List[CipherSuite] = [
-			.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256
+			.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256,
 		]
 		TlsClientConfig{
 			serverName: ""
@@ -162,7 +162,7 @@ def TlsServerConfig {
 		}
 		let alpn: List[String] = []
 		let suites: List[CipherSuite] = [
-			.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256
+			.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256,
 		]
 		.Ok(TlsServerConfig{
 			certChainDer: chainDer
@@ -191,7 +191,7 @@ def TlsServerConfig {
 		let chainDer: List[List[U8]] = [certDer]
 		let alpn: List[String] = []
 		let suites: List[CipherSuite] = [
-			.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256
+			.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256,
 		]
 		.Ok(TlsServerConfig{
 			certChainDer: chainDer
@@ -208,7 +208,7 @@ def TlsServerConfig {
 	pub fun SelfSignedEd25519Typed(
 		cn: String,
 		sanDns: List[String],
-		sanIps: List[String]
+		sanIps: List[String],
 	) -> TlsServerConfig ! TlsError {
 		match TlsServerConfig.SelfSignedEd25519(cn, sanDns, sanIps) {
 			.Ok(v) => .Ok(v)
@@ -306,7 +306,7 @@ pub fun BuildClientHello(
 	alpnProtocols: List[String],
 	supportedGroups: List[NamedGroup],
 	keyShares: List[KeyShareEntry],
-	cookie: List[U8]
+	cookie: List[U8],
 ) -> List[U8] {
 	// Extensions
 	var extsCap: I64 = 128 + cookie.Len() + sniHost.Len()
@@ -346,7 +346,7 @@ pub fun BuildClientHello(
 	let sigAlgs: List[I64] = [
 		SIG_ED25519, SIG_ECDSA_SECP256R1_SHA256, SIG_RSA_PSS_RSAE_SHA256, SIG_RSA_PSS_RSAE_SHA384,
 		SIG_RSA_PSS_RSAE_SHA512, SIG_RSA_PSS_PSS_SHA256, SIG_RSA_PSS_PSS_SHA384,
-		SIG_RSA_PSS_PSS_SHA512
+		SIG_RSA_PSS_PSS_SHA512,
 	]
 	PushBeU16(exts, EXT_SIGNATURE_ALGORITHMS)
 	PushBeU16(exts, 2 + sigAlgs.Len() * 2)
@@ -449,7 +449,7 @@ fun EncodeBuiltinClientHelloExt(
 	cookie: List[U8],
 	grease: Bool,
 	greaseVersion: I64,
-	greaseGroup: I64
+	greaseGroup: I64,
 ) -> ?List[U8] {
 	if extType == EXT_SERVER_NAME {
 		if sniHost.Len() == 0 || IsIpv4Literal(sniHost) {
@@ -495,7 +495,7 @@ fun EncodeBuiltinClientHelloExt(
 		let sigAlgs: List[I64] = [
 			SIG_ED25519, SIG_ECDSA_SECP256R1_SHA256, SIG_RSA_PSS_RSAE_SHA256,
 			SIG_RSA_PSS_RSAE_SHA384, SIG_RSA_PSS_RSAE_SHA512, SIG_RSA_PSS_PSS_SHA256,
-			SIG_RSA_PSS_PSS_SHA384, SIG_RSA_PSS_PSS_SHA512
+			SIG_RSA_PSS_PSS_SHA384, SIG_RSA_PSS_PSS_SHA512,
 		]
 		let d = List[U8].WithCapacity(2 + sigAlgs.Len() * 2)
 		PushBeU16(d, sigAlgs.Len() * 2)
@@ -570,7 +570,7 @@ pub fun BuildClientHelloWithProfile(
 	supportedGroups: List[NamedGroup],
 	keyShares: List[KeyShareEntry],
 	cookie: List[U8],
-	profile: ClientHelloProfile
+	profile: ClientHelloProfile,
 ) -> List[U8] {
 	let effectiveSuites = if profile.cipherSuites.Len() > 0 {
 		profile.cipherSuites
@@ -618,7 +618,7 @@ pub fun BuildClientHelloWithProfile(
 	let emitted: List[I64] = []
 	let defaultOrder: List[I64] = [
 		EXT_SERVER_NAME, EXT_SUPPORTED_VERSIONS, EXT_SUPPORTED_GROUPS, EXT_SIGNATURE_ALGORITHMS,
-		EXT_ALPN, EXT_COOKIE, EXT_KEY_SHARE
+		EXT_ALPN, EXT_COOKIE, EXT_KEY_SHARE,
 	]
 
 	var hasOrderGrease = false
@@ -653,7 +653,7 @@ pub fun BuildClientHelloWithProfile(
 				cookie,
 				profile.grease,
 				greaseVersion,
-				greaseGroup
+				greaseGroup,
 			) {
 				PushExtension(exts, code, payload)
 				emitted.Push(code)
@@ -682,7 +682,7 @@ pub fun BuildClientHelloWithProfile(
 			cookie,
 			profile.grease,
 			greaseVersion,
-			greaseGroup
+			greaseGroup,
 		) {
 			PushExtension(exts, code, payload)
 			emitted.Push(code)

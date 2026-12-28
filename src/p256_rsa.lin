@@ -16,7 +16,7 @@ pub struct RsaPublicKey {
 
 fun ZeroFe() -> List[U32] {
 	let f: List[U32] = [
-		0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32
+		0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32,
 	]
 	f
 }
@@ -24,7 +24,7 @@ fun ZeroFe() -> List[U32] {
 fun ZeroMulT() -> List[U32] {
 	let t: List[U32] = [
 		0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32,
-		0 as U32
+		0 as U32,
 	]
 	t
 }
@@ -49,50 +49,50 @@ struct P256Ctx {
 fun GetP256Ctx() -> P256Ctx {
 	let p: List[U32] = [
 		0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0 as U32, 0 as U32,
-		1 as U32, 0xFFFFFFFF as U32
+		1 as U32, 0xFFFFFFFF as U32,
 	]
 	let n: List[U32] = [
 		0xFC632551 as U32, 0xF3B9CAC2 as U32, 0xA7179E84 as U32, 0xBCE6FAAD as U32,
-		0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0xFFFFFFFF as U32
+		0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0xFFFFFFFF as U32,
 	]
 	let r2p: List[U32] = [
 		0x3 as U32, 0 as U32, 0xFFFFFFFF as U32, 0xFFFFFFFB as U32, 0xFFFFFFFE as U32,
-		0xFFFFFFFF as U32, 0xFFFFFFFD as U32, 0x4 as U32
+		0xFFFFFFFF as U32, 0xFFFFFFFD as U32, 0x4 as U32,
 	]
 	let r2n: List[U32] = [
 		0xBE79EEA2 as U32, 0x83244C95 as U32, 0x49BD6FA6 as U32, 0x4699799C as U32,
-		0x2B6BEC59 as U32, 0x2845B239 as U32, 0xF3D95620 as U32, 0x66E12D94 as U32
+		0x2B6BEC59 as U32, 0x2845B239 as U32, 0xF3D95620 as U32, 0x66E12D94 as U32,
 	]
 	let oneMontP: List[U32] = [
 		0x1 as U32, 0 as U32, 0 as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32,
-		0xFFFFFFFE as U32, 0 as U32
+		0xFFFFFFFE as U32, 0 as U32,
 	]
 	let oneMontN: List[U32] = [
 		0x039CDAAF as U32, 0x0C46353D as U32, 0x58E8617B as U32, 0x43190552 as U32, 0 as U32,
-		0 as U32, 0xFFFFFFFF as U32, 0 as U32
+		0 as U32, 0xFFFFFFFF as U32, 0 as U32,
 	]
 	let oneNormal: List[U32] = [
-		1 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32
+		1 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32, 0 as U32,
 	]
 	let expP: List[U32] = [
 		0xFFFFFFFD as U32, 0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0 as U32, 0 as U32,
-		1 as U32, 0xFFFFFFFF as U32
+		1 as U32, 0xFFFFFFFF as U32,
 	]
 	let expN: List[U32] = [
 		0xFC63254F as U32, 0xF3B9CAC2 as U32, 0xA7179E84 as U32, 0xBCE6FAAD as U32,
-		0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0xFFFFFFFF as U32
+		0xFFFFFFFF as U32, 0xFFFFFFFF as U32, 0 as U32, 0xFFFFFFFF as U32,
 	]
 	let bMont: List[U32] = [
 		0x29C4BDDF as U32, 0xD89CDF62 as U32, 0x78843090 as U32, 0xACF005CD as U32,
-		0xF7212ED6 as U32, 0xE5A220AB as U32, 0x04874834 as U32, 0xDC30061D as U32
+		0xF7212ED6 as U32, 0xE5A220AB as U32, 0x04874834 as U32, 0xDC30061D as U32,
 	]
 	let gxMont: List[U32] = [
 		0x18A9143C as U32, 0x79E730D4 as U32, 0x5FEDB601 as U32, 0x75BA95FC as U32,
-		0x77622510 as U32, 0x79FB732B as U32, 0xA53755C6 as U32, 0x18905F76 as U32
+		0x77622510 as U32, 0x79FB732B as U32, 0xA53755C6 as U32, 0x18905F76 as U32,
 	]
 	let gyMont: List[U32] = [
 		0xCE95560A as U32, 0xDDF25357 as U32, 0xBA19E45C as U32, 0x8B4AB8E4 as U32,
-		0xDD21F325 as U32, 0xD2E88688 as U32, 0x25885D85 as U32, 0x8571FF18 as U32
+		0xDD21F325 as U32, 0xD2E88688 as U32, 0x25885D85 as U32, 0x8571FF18 as U32,
 	]
 	P256Ctx{
 		p: p
@@ -362,7 +362,7 @@ fun FeInv(
 	n0inv: U32,
 	oneMont: List[U32],
 	t: List[U32],
-	base: List[U32]
+	base: List[U32],
 ) {
 	FeCopy(out, oneMont)
 	FeCopy(base, a)
@@ -387,7 +387,7 @@ fun P256DoubleInto(
 	inY: List[U32],
 	inZ: List[U32],
 	ctx: P256Ctx,
-	sc: P256Scratch
+	sc: P256Scratch,
 ) {
 	if FeIsZero(inZ) || FeIsZero(inY) {
 		FeZeroInPlace(outX)
@@ -451,7 +451,7 @@ fun P256AddInto(
 	bY: List[U32],
 	bZ: List[U32],
 	ctx: P256Ctx,
-	sc: P256Scratch
+	sc: P256Scratch,
 ) {
 	if FeIsZero(aZ) {
 		FeCopy(outX, bX)
@@ -521,7 +521,7 @@ fun P256DoubleScalarMultFixed(
 	u2: List[U32],
 	q: P256PointFixed,
 	ctx: P256Ctx,
-	sc: P256Scratch
+	sc: P256Scratch,
 ) -> P256PointFixed {
 	let gPlusQ = P256PointFixed{ x: ZeroFe(); y: ZeroFe(); z: ZeroFe() }
 	P256AddInto(gPlusQ.x, gPlusQ.y, gPlusQ.z, g.x, g.y, g.z, q.x, q.y, q.z, ctx, sc)

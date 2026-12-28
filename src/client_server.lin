@@ -1,6 +1,5 @@
 @file:When(BuildTarget.HAS_NET)
 
-import std.fs
 import std.io
 import std.net
 import std.strings
@@ -22,7 +21,7 @@ def TlsClient {
 				// Defensive loopback fallback if system DNS omits localhost.
 				if host.ToAsciiLower() == "localhost" {
 					let loopback: List[net.IpAddr] = [
-						net.IpAddr.LocalhostV4(), net.IpAddr.LocalhostV6()
+						net.IpAddr.LocalhostV4(), net.IpAddr.LocalhostV6(),
 					]
 					loopback
 				} else {
@@ -38,7 +37,7 @@ def TlsClient {
 		} else {
 			30000
 		}
-		let connectOpts = net.ConnectOptions{
+		let connectOpts = net.ConnectConfig{
 			timeout: time.Duration.FromMillis(connectTimeoutMs)
 			noDelay: true
 			keepAlive: false
@@ -99,7 +98,7 @@ def TlsClient {
 			config.cipherSuites
 		} else {
 			let defaults: List[CipherSuite] = [
-				.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256
+				.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256,
 			]
 			defaults
 		}
@@ -148,7 +147,7 @@ def TlsClient {
 				groups,
 				shares.entries,
 				emptyCookie,
-				p
+				p,
 			)
 			.None => BuildClientHello(
 				clientRandom,
@@ -158,7 +157,7 @@ def TlsClient {
 				offeredAlpn,
 				groups,
 				shares.entries,
-				emptyCookie
+				emptyCookie,
 			)
 		}
 
@@ -194,7 +193,7 @@ def TlsClient {
 						x25519Pub: xKp.publicKey
 						pqKeyPair: .None
 						entries: [
-							KeyShareEntry{ group: NamedGroup.X25519.Code(); keyExchange: xKp.publicKey }
+							KeyShareEntry{ group: NamedGroup.X25519.Code(); keyExchange: xKp.publicKey },
 						]
 					}
 					retryEntries.Push(shares.entries[0])
@@ -206,7 +205,7 @@ def TlsClient {
 						x25519Pub: []
 						pqKeyPair: .Some(pq)
 						entries: [
-							KeyShareEntry{ group: NamedGroup.X25519MlKem768.Code(); keyExchange: pq.clientShare }
+							KeyShareEntry{ group: NamedGroup.X25519MlKem768.Code(); keyExchange: pq.clientShare },
 						]
 					}
 					retryEntries.Push(shares.entries[0])
@@ -223,7 +222,7 @@ def TlsClient {
 					groups,
 					retryEntries,
 					sh.cookie,
-					p
+					p,
 				)
 				.None => BuildClientHello(
 					clientRandom,
@@ -233,7 +232,7 @@ def TlsClient {
 					offeredAlpn,
 					groups,
 					retryEntries,
-					sh.cookie
+					sh.cookie,
 				)
 			}
 			transcript.Update(ch2)
@@ -460,7 +459,7 @@ def TlsServer {
 	pub fun AcceptWithInspector(
 		tcp: net.TcpStream,
 		config: TlsServerConfig,
-		inspector: ?ClientHelloInspector
+		inspector: ?ClientHelloInspector,
 	) -> TlsAcceptResult ! String {
 		if config.certChainDer.Len() == 0 || config.ed25519Seed.Len() != 32 {
 			return .Err("tls: server config missing certificate chain or 32-byte Ed25519 seed")
@@ -512,7 +511,7 @@ def TlsServer {
 			config.cipherSuites
 		} else {
 			let defaults: List[CipherSuite] = [
-				.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256
+				.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256,
 			]
 			defaults
 		}

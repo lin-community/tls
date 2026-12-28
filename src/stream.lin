@@ -310,7 +310,7 @@ pub fun LoadSystemRootCas() -> List[X509Cert] {
 		"/usr/local/etc/openssl@3/cert.pem",
 		"/usr/local/etc/openssl/cert.pem",
 		"/opt/homebrew/etc/openssl@3/cert.pem",
-		"/opt/homebrew/etc/ca-certificates/cert.pem"
+		"/opt/homebrew/etc/ca-certificates/cert.pem",
 	]
 	for p in paths {
 		if let .Ok(pem) = fs.ReadText(p) {
@@ -572,7 +572,7 @@ def TlsStream {
 			let innerType = try self.readCipher.DecryptRecordInto(
 				self.readHdrBuf.AsSlice(),
 				self.readCtBuf.AsSlice(),
-				decBuf
+				decBuf,
 			)
 			if innerType == CONTENT_APPLICATION_DATA {
 				if decBuf.Len() > 0 {
@@ -725,7 +725,7 @@ def TlsStream {
 		if self.closedBox[0] {
 			return .Err("tls: stream is closed")
 		}
-		var wc = self.writeCipherBox[0]
+		let wc = self.writeCipherBox[0]
 		var off1: I64 = 0
 		var off2: I64 = 0
 		let empty: List[U8] = []
@@ -766,7 +766,7 @@ def TlsStream {
 				CONTENT_APPLICATION_DATA,
 				s1,
 				s2,
-				self.writeRecBuf
+				self.writeRecBuf,
 			)
 			try SendAllTcp(self.wire.tcp, self.writeRecBuf)
 			off1 += take1

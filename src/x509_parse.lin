@@ -132,7 +132,7 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 							.Ok(v) => v
 							.Err(e) => return .Err("tls: x509: invalid extension OID: " + e)
 						}
-						var next = eOidTlv.nextPos
+						let next = eOidTlv.nextPos
 						var valTlv = try ReadDerTlv(der, next, ext.valueEnd)
 						var isCritical = false
 						// Parse optional critical BOOLEAN (0x01)
@@ -543,7 +543,7 @@ pub fun VerifyCertificateChain(
 	chain: List[X509Cert],
 	roots: List[X509Cert],
 	hostname: String,
-	nowUnix: I64
+	nowUnix: I64,
 ) -> Unit ! String {
 	VerifyCertificateChainWithOptions(chain, roots, hostname, nowUnix, X509VerifyOptions.Default())
 }
@@ -553,7 +553,7 @@ pub fun VerifyCertificateChainTyped(
 	chain: List[X509Cert],
 	roots: List[X509Cert],
 	hostname: String,
-	nowUnix: I64
+	nowUnix: I64,
 ) -> Unit ! TlsError {
 	match VerifyCertificateChain(chain, roots, hostname, nowUnix) {
 		.Ok(v) => .Ok(v)

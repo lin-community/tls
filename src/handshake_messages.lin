@@ -91,7 +91,7 @@ pub fun BuildServerHello(
 	sessionIdEcho: List[U8],
 	suite: CipherSuite,
 	group: NamedGroup,
-	serverKeyExchange: List[U8]
+	serverKeyExchange: List[U8],
 ) -> List[U8] {
 	let exts = List[U8].WithCapacity(14 + serverKeyExchange.Len())
 	PushBeU16(exts, EXT_SUPPORTED_VERSIONS)
@@ -277,7 +277,7 @@ pub fun BuildCertificateVerifyContent(isServer: Bool, transcriptHash: List[U8]) 
 pub fun BuildCertificateVerifyEd25519(
 	ed25519Seed: List[U8],
 	isServer: Bool,
-	transcriptHash: List[U8]
+	transcriptHash: List[U8],
 ) -> List[U8] ! String {
 	let content = BuildCertificateVerifyContent(isServer, transcriptHash)
 	let sig = try Ed25519Sign(ed25519Seed, content)
@@ -296,7 +296,7 @@ pub fun VerifyCertificateVerifyMessage(
 	body: List[U8],
 	leafCert: X509Cert,
 	isServer: Bool,
-	transcriptHash: List[U8]
+	transcriptHash: List[U8],
 ) -> Unit ! String {
 	if body.Len() < 4 {
 		return .Err("tls: CertificateVerify too short")
@@ -351,7 +351,7 @@ pub fun BuildFinishedMessage(verifyData: List[U8]) -> List[U8] {
 
 /// Generates `n` cryptographically secure random bytes via `std.rand.RandomBytes`.
 pub fun TlsRandomBytes(n: I64) -> List[U8] ! String {
-	match rand.RandomBytes(n) {
+	match rand.Bytes(n) {
 		.Ok(bs) => .Ok(bs)
 		.Err(_) => .Err("tls: CSPRNG failure")
 	}

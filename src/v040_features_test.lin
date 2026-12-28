@@ -172,7 +172,7 @@ fun TestStdIoContractOnTlsStreamAndTlsIoStream(t: ^testing.Test) {
 @Test
 fun TestTakeRawHandoffContinuityAcrossCipherSuites(t: ^testing.Test) {
 	let suites: List[CipherSuite] = [
-		.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256
+		.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256,
 	]
 	for suite in suites {
 		var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
@@ -383,7 +383,7 @@ fun TestTakeRawHandoffContinuityAcrossCipherSuites(t: ^testing.Test) {
 
 @Test
 fun TestTakeRawHandoffBothSidesRawTcpAndClosedRejection(t: ^testing.Test) {
-	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail(e)
@@ -574,7 +574,7 @@ fun TestClientHelloProfileWireFormatAndEndToEndHandshake(t: ^testing.Test) {
 	let customSid = MakeSeqBytesV040(32, 0xA0)
 	let customOrder: List[I64] = [
 		EXT_KEY_SHARE, EXT_ALPN, EXT_SERVER_NAME, EXT_SUPPORTED_VERSIONS, EXT_SIGNATURE_ALGORITHMS,
-		EXT_SUPPORTED_GROUPS
+		EXT_SUPPORTED_GROUPS,
 	]
 	let profile = ClientHelloProfile{
 		extensionOrder: customOrder
@@ -605,7 +605,7 @@ fun TestClientHelloProfileWireFormatAndEndToEndHandshake(t: ^testing.Test) {
 		[.X25519],
 		[KeyShareEntry{ group: NamedGroup.X25519.Code(); keyExchange: xKp.publicKey }],
 		[],
-		profile
+		profile,
 	)
 	t.Assert(chMsg.Len() > 4 && chMsg[0] == HS_CLIENT_HELLO, "must have ClientHello handshake header")
 	let body = SliceBytes(chMsg, 4, chMsg.Len())
@@ -840,7 +840,7 @@ fun TestServerClientHelloInspectorFallbackTransparentTlsRelay(t: ^testing.Test) 
 	}
 
 	// Server A: REALITY-style front server with a DIFFERENT cert & secret sessionId check
-	var frontSrvCfg = match TlsServerConfig.SelfSignedEd25519("front.local", ["front.local"], ["127.0.0.1"]) {
+	let frontSrvCfg = match TlsServerConfig.SelfSignedEd25519("front.local", ["front.local"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			fallbackListener.Close()
@@ -988,7 +988,7 @@ fun TestServerClientHelloInspectorFallbackTransparentTlsRelay(t: ^testing.Test) 
 
 @Test
 fun TestServerClientHelloInspectorFallbackPreservesTrailingWireBytes(t: ^testing.Test) {
-	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail(e)
@@ -1020,7 +1020,7 @@ fun TestServerClientHelloInspectorFallbackPreservesTrailingWireBytes(t: ^testing
 		[],
 		[.X25519],
 		[KeyShareEntry{ group: NamedGroup.X25519.Code(); keyExchange: xKp.publicKey }],
-		[]
+		[],
 	)
 	let chRec = EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0301, ch)
 	let trailing = StringToBytes("TRAILING-WIRE-BYTES")

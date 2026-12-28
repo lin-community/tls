@@ -7,7 +7,7 @@ pub fun VerifyCertificateChainWithOptions(
 	roots: List[X509Cert],
 	hostname: String,
 	nowUnix: I64,
-	opts: X509VerifyOptions
+	opts: X509VerifyOptions,
 ) -> Unit ! String {
 	if chain.Len() == 0 {
 		return .Err("tls: x509: empty certificate chain")
@@ -135,7 +135,7 @@ pub fun BuildSelfSignedEd25519CertDer(
 	kp: Ed25519KeyPair,
 	cn: String,
 	sanDns: List[String],
-	sanIps: List[String]
+	sanIps: List[String],
 ) -> List[U8] ! String {
 	BuildSelfSignedEd25519CertDerWithExtensions(kp, cn, sanDns, sanIps, -1, false, false, -1)
 }
@@ -150,7 +150,7 @@ pub fun BuildSelfSignedEd25519CertDerWithExtensions(
 	keyUsageBits: I64,
 	ekuServerAuth: Bool,
 	ekuClientAuth: Bool,
-	pathLen: I64
+	pathLen: I64,
 ) -> List[U8] ! String {
 	let tbsContent: List[U8] = []
 
@@ -167,7 +167,7 @@ pub fun BuildSelfSignedEd25519CertDerWithExtensions(
 	// validity SEQUENCE { GeneralizedTime, GeneralizedTime }
 	let valContent = ConcatBytes(
 		DerEncodeGeneralizedTime("20200101000000Z"),
-		DerEncodeGeneralizedTime("20491231235959Z")
+		DerEncodeGeneralizedTime("20491231235959Z"),
 	)
 	AppendBytes(tbsContent, DerWrap(0x30 as U8, valContent))
 	// subject Name
@@ -242,14 +242,14 @@ pub fun BuildSelfSignedEd25519CertDerWithExtensions(
 			// 1.3.6.1.5.5.7.3.1
 			AppendBytes(ekuList, [
 				0x06 as U8, 0x08 as U8, 0x2B as U8, 0x06 as U8, 0x01 as U8, 0x05 as U8, 0x05 as U8,
-				0x07 as U8, 0x03 as U8, 0x01 as U8
+				0x07 as U8, 0x03 as U8, 0x01 as U8,
 			])
 		}
 		if ekuClientAuth {
 			// 1.3.6.1.5.5.7.3.2
 			AppendBytes(ekuList, [
 				0x06 as U8, 0x08 as U8, 0x2B as U8, 0x06 as U8, 0x01 as U8, 0x05 as U8, 0x05 as U8,
-				0x07 as U8, 0x03 as U8, 0x02 as U8
+				0x07 as U8, 0x03 as U8, 0x02 as U8,
 			])
 		}
 		let ekuVal = DerWrap(0x04 as U8, DerWrap(0x30 as U8, ekuList))

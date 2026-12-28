@@ -219,7 +219,7 @@ def RecordCipher {
 			innerType,
 			plaintext.AsSlice(),
 			0,
-			plaintext.Len()
+			plaintext.Len(),
 		)
 	}
 
@@ -327,7 +327,7 @@ fun SealInnerPartsInto(
 	innerType: U8,
 	first: Slice[U8],
 	second: Slice[U8],
-	out: List[U8]
+	out: List[U8],
 ) -> Unit ! String {
 	let ptLen = first.Len() + second.Len()
 	if ptLen > MAX_TLS_PLAINTEXT_LEN {
@@ -341,8 +341,8 @@ fun SealInnerPartsInto(
 	let ctLen = innerLen + 16
 	let totalLen = 5 + ctLen
 
-	var aadArr: Array[U8, 5] = [
-		CONTENT_APPLICATION_DATA, 0x03u8, 0x03u8, ((ctLen >> 8) & 0xFF) as U8, (ctLen & 0xFF) as U8
+	let aadArr: Array[U8, 5] = [
+		CONTENT_APPLICATION_DATA, 0x03u8, 0x03u8, ((ctLen >> 8) & 0xFF) as U8, (ctLen & 0xFF) as U8,
 	]
 	let nonceArr = ComputeRecordNonceArray(iv, seq)
 
@@ -398,7 +398,7 @@ fun EncryptRecordRange(
 	innerType: U8,
 	plaintext: Slice[U8],
 	start: I64,
-	end: I64
+	end: I64,
 ) -> List[U8] ! String {
 	let from = if start < 0 { 0 } else { start }
 	let limit = if end > plaintext.Len() {

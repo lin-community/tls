@@ -13,7 +13,7 @@ pub type TlsConfig = TlsClientConfig
 /// HTTP transport that routes `https://` through pure-Lin TLS 1.3 and `http://`
 /// through plain TCP. Never downgrades `https://` to plaintext.
 pub struct TlsHttpTransport {
-	pub opts: http.ClientOptions = http.ClientOptions{}
+	pub opts: http.ClientConfig = http.ClientConfig{}
 	pub tlsConfig: TlsConfig = TlsClientConfig.Default()
 	pub rootCaPem: String = ""
 }
@@ -25,7 +25,7 @@ def TlsHttpTransport {
 	}
 
 	/// Creates a transport with explicit `http.ClientOptions`.
-	pub fun WithOptions(opts: http.ClientOptions) -> TlsHttpTransport {
+	pub fun WithOptions(opts: http.ClientConfig) -> TlsHttpTransport {
 		TlsHttpTransport{ opts: opts }
 	}
 
@@ -35,7 +35,7 @@ def TlsHttpTransport {
 	}
 
 	/// Creates a transport with explicit `http.ClientOptions` and `TlsClientConfig`.
-	pub fun WithOptionsAndTlsConfig(opts: http.ClientOptions, tlsConfig: TlsClientConfig) -> TlsHttpTransport {
+	pub fun WithOptionsAndTlsConfig(opts: http.ClientConfig, tlsConfig: TlsClientConfig) -> TlsHttpTransport {
 		TlsHttpTransport{ opts: opts; tlsConfig: tlsConfig }
 	}
 }

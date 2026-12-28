@@ -192,7 +192,7 @@ pub fun HkdfExpandLabel(
 	secret: List[U8],
 	label: String,
 	context: List[U8],
-	length: I64
+	length: I64,
 ) -> List[U8] ! String {
 	let fullLabel = "tls13 " + label
 	if fullLabel.Len() > 255 || context.Len() > 255 {
@@ -212,7 +212,7 @@ pub fun DeriveSecretFromHash(
 	alg: HashAlg,
 	secret: List[U8],
 	label: String,
-	transcriptHash: List[U8]
+	transcriptHash: List[U8],
 ) -> List[U8] ! String {
 	HkdfExpandLabel(alg, secret, label, transcriptHash, alg.DigestLen())
 }

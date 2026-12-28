@@ -1,9 +1,9 @@
 //! Pure-Lin byte utilities, endian codecs, and `BigUint` arithmetic for RSA/ECDSA P-256.
-//! Constant-time comparison delegates to `std.crypto`; hex codecs delegate to `lin-community/crypto` 0.3.0.
+//! Constant-time comparison delegates to `std.crypto`; hex codecs delegate to `std.encoding`.
 
 import core.bits
-import crypto
 import std.crypto as stdcrypto
+import std.encoding
 
 /// Converts the raw bytes of `s` into a `List[U8]`.
 pub fun StringToBytes(s: String) -> List[U8] {
@@ -19,9 +19,10 @@ pub fun BytesToString(bytes: List[U8]) -> String {
 
 /// Encodes `bytes` as a lowercase hexadecimal string.
 pub fun BytesToHex(bytes: List[U8]) -> String {
-	crypto.BytesToHex(bytes)
+	encoding.HexEncode(bytes.AsSlice())
 }
 
+@NoGC
 fun HexDigitValue(b: U8) -> I64 {
 	if b >= b'0' && b <= b'9' {
 		return (b - b'0') as I64
@@ -37,7 +38,7 @@ fun HexDigitValue(b: U8) -> I64 {
 
 /// Decodes an even-length hexadecimal string (upper or lower case) into raw bytes.
 pub fun HexToBytes(hex: String) -> List[U8] ! String {
-	match crypto.HexToBytes(hex) {
+	match encoding.HexDecode(hex) {
 		.Ok(v) => .Ok(v)
 		.Err(e) => .Err(e.message)
 	}
@@ -50,11 +51,7 @@ pub fun ConstantTimeEqual(a: List[U8], b: List[U8]) -> Bool {
 
 fun Array32ToList(a: Array[U8, 32]) -> List[U8] {
 	let out = List[U8].WithCapacity(32)
-	var i: I64 = 0
-	for i < 32 {
-		out.Push(a[i])
-		i += 1
-	}
+	out.AppendSlice(a.AsSlice())
 	out
 }
 

@@ -1,6 +1,6 @@
 # tls
 
-纯 Lin 实现的 **RFC 8446 TLS 1.3** 客户端与服务端、X.509 v3 证书校验器、**X25519MLKEM768** 抗量子混合密钥交换，以及原生 **HTTPS/1.1** 客户端 —— 密码学原语复用 `lin-community/crypto` 0.1.7 与 `lin-community/pqc` 0.1.1，非测试源码零 `std.ffi`/`@Extern`/`@Link`（`[pure]`）。
+纯 Lin 实现的 **RFC 8446 TLS 1.3** 客户端与服务端、X.509 v3 证书校验器、**X25519MLKEM768** 抗量子混合密钥交换，以及原生 **HTTPS/1.1** 客户端 —— 基于硬件加速的 `std.crypto` / `std.encoding` 与 `lin-community/pqc`，非测试源码零 `std.ffi`/`@Extern`/`@Link`（`[pure]`）。
 
 ## 特性
 
@@ -110,7 +110,7 @@ stream.SetReadTimeout(time.Duration.Zero())
 - **EOF / 截断处理**：只有 TLS `close_notify` alert 才视为干净 EOF（返回空读结果）。对端突然 TCP 关闭或记录截断会返回错误，而不是静默表现为流结束。
 - **系统根证书存储（Windows）**：`LoadSystemRootCas` 从常见 Unix/macOS 路径读取 PEM 束。Windows CryptoAPI/注册表证书存储不是 PEM 文件，不会自动加载；在 Windows 上请通过 `TlsClientConfig.AddRootCaPem` 传入导出的 PEM 束。
 - **会话恢复**：不支持 PSK / session ticket 恢复、0-RTT 早期数据、握手后客户端认证（`CertificateRequest`）或 token binding。
-- **共享原语（`lin-community/crypto` 0.1.7 与 `lin-community/pqc` 0.1.1）**：SHA-256、HMAC-SHA256 与 HKDF-SHA256 在 TLS 握手/记录层 transcript 与 key schedule 中使用栈分配的 `std.hash`（`Array[U8, 32]`，零中间堆分配）；SHA-384/512、HMAC-SHA384、HKDF-SHA384、AES-128/256-GCM（可复用 `AesGcmCipher`）、ChaCha20-Poly1305、X25519 与 Ed25519（严格校验）委托给 `lin-community/crypto` 0.1.7。FIPS 202 SHA-3/SHAKE/Keccak sponge 与 FIPS 203 ML-KEM-512/768/1024 通过保留的公开包装（`sha3_wrapper.lin`、`mlkem.lin`）委托给 `lin-community/pqc` 0.1.1，以保持现有 `tls.KeccakSponge`/`Sha3_*`/`Shake*`/`MlKem*` 调用方兼容。TLS 特有部分保留在包内：P-256/RSA 校验（`p256_rsa.lin`）、`BigUint` 与字节序/字节辅助（`bytes.lin`），以及结合 `pqc` ML-KEM-768 与本地 X25519 的 X25519MLKEM768 混合胶水（`mlkem.lin`）。
+- **标准库密码原语（`std.crypto` / `std.encoding`）与 `lin-community/pqc`**：自 `0.5.0` 起彻底移除对 `lin-community/crypto` 的依赖；SHA-256/384/512、HMAC、HKDF、RFC 8446 AES-128/256-GCM（`AesGcmCipher`）、ChaCha20-Poly1305、X25519 与 Ed25519 统一委托给硬件加速的 `std.crypto`，十六进制编解码委托给 `std.encoding`。FIPS 202 SHA-3/SHAKE/Keccak sponge 与 FIPS 203 ML-KEM-512/768/1024 通过保留的公开包装（`sha3_wrapper.lin`、`mlkem.lin`）委托给 `lin-community/pqc`。TLS 特有部分保留在包内：P-256/RSA 校验（`p256_rsa.lin`）、`BigUint` 与字节序/字节辅助（`bytes.lin`），以及 X25519MLKEM768 混合胶水（`mlkem.lin`）。
 
 ## 互操作与测试
 

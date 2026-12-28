@@ -452,7 +452,7 @@ pub fun HttpsRequest(
 	url: String,
 	headers: Map[String, String],
 	body: List[U8],
-	config: TlsClientConfig
+	config: TlsClientConfig,
 ) -> HttpsResponse ! String {
 	HttpsRequestWithLimits(method, url, headers, body, config, DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_BODY_BYTES)
 }
@@ -465,7 +465,7 @@ pub fun HttpsRequestWithLimits(
 	body: List[U8],
 	config: TlsClientConfig,
 	maxHeaderBytes: I64,
-	maxBodyBytes: I64
+	maxBodyBytes: I64,
 ) -> HttpsResponse ! String {
 	HttpsRequestWithLimitsSlice(method, url, headers, body.AsSlice(), config, maxHeaderBytes, maxBodyBytes)
 }
@@ -477,7 +477,7 @@ fun HttpsRequestWithLimitsSlice(
 	body: Slice[U8],
 	config: TlsClientConfig,
 	maxHeaderBytes: I64,
-	maxBodyBytes: I64
+	maxBodyBytes: I64,
 ) -> HttpsResponse ! String {
 	if maxHeaderBytes <= 0 {
 		return .Err("tls: https: maxHeaderBytes must be positive")
@@ -694,7 +694,7 @@ pub fun HttpsPostWithConfig(
 	url: String,
 	contentType: String,
 	body: List[U8],
-	config: TlsClientConfig
+	config: TlsClientConfig,
 ) -> HttpsResponse ! String {
 	let headers: Map[String, String] = [:]
 	if contentType.Len() > 0 {
