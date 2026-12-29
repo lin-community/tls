@@ -128,6 +128,19 @@ fun ParseIpv4ToBytes(ip: String) -> List[U8] ! String {
 	.Ok(out)
 }
 
+/// Encodes a 32-byte Ed25519 private key seed as an unencrypted PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----`).
+pub fun EncodeEd25519Pkcs8Pem(seed: List[U8]) -> String ! String {
+	if seed.Len() != 32 {
+		return .Err("tls: ed25519 seed must be 32 bytes")
+	}
+	let pkcs8: List[U8] = [
+		0x30u8, 0x2eu8, 0x02u8, 0x01u8, 0x00u8, 0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8,
+		0x70u8, 0x04u8, 0x22u8, 0x04u8, 0x20u8,
+	]
+	pkcs8.AppendAll(seed)
+	.Ok(EncodePemBlock("PRIVATE KEY", pkcs8))
+}
+
 /// Builds a standards-compliant self-signed X.509 v3 Ed25519 certificate (DER bytes).
 /// Valid from `2020-01-01T00:00:00Z` to `2049-12-31T23:59:59Z` with `BasicConstraints CA:TRUE`
 /// and optional SAN DNS names and IPv4 addresses.
@@ -152,39 +165,77 @@ pub fun BuildSelfSignedEd25519CertDerWithExtensions(
 	ekuClientAuth: Bool,
 	pathLen: I64,
 ) -> List[U8] ! String {
+	BuildSignedEd25519CertDer(
+		kp,
+		cn,
+		kp.publicKey,
+		cn,
+		"20200101000000Z",
+		"20491231235959Z",
+		true,
+		sanDns,
+		sanIps,
+		keyUsageBits,
+		ekuServerAuth,
+		ekuClientAuth,
+		pathLen,
+	)
+}
+
+/// Builds an X.509 v3 Ed25519 certificate for `subjectPubKey` signed by `issuerKp` (`issuerCn`),
+/// with explicit UTC GeneralizedTime validity (`YYYYMMDDHHMMSSZ`), BasicConstraints `isCa`,
+/// optional KeyUsage bits, EKU `serverAuth`/`clientAuth`, SAN DNS/IPv4 entries, and `pathLen`.
+pub fun BuildSignedEd25519CertDer(
+	issuerKp: Ed25519KeyPair,
+	issuerCn: String,
+	subjectPubKey: List[U8],
+	subjectCn: String,
+	notBeforeUtc: String,
+	notAfterUtc: String,
+	isCa: Bool,
+	sanDns: List[String],
+	sanIps: List[String],
+	keyUsageBits: I64,
+	ekuServerAuth: Bool,
+	ekuClientAuth: Bool,
+	pathLen: I64,
+) -> List[U8] ! String {
+	if subjectPubKey.Len() != 32 {
+		return .Err("tls: subject Ed25519 public key must be 32 bytes")
+	}
 	let tbsContent: List[U8] = []
 
 	// [0] EXPLICIT version v3 (INTEGER 2)
 	AppendBytes(tbsContent, DerWrap(0xA0 as U8, DerEncodeInteger([2 as U8])))
-	// serialNumber INTEGER 1
-	AppendBytes(tbsContent, DerEncodeInteger([1 as U8]))
+	// serialNumber INTEGER 1 (or 2 for leaf)
+	let serialByte: U8 = if isCa { 1 as U8 } else { 2 as U8 }
+	AppendBytes(tbsContent, DerEncodeInteger([serialByte]))
 	// signature AlgorithmIdentifier (Ed25519)
 	let edAlg = DerEncodeAlgIdEd25519()
 	AppendBytes(tbsContent, edAlg)
 	// issuer Name
-	let name = DerEncodeNameCn(cn)
-	AppendBytes(tbsContent, name)
+	AppendBytes(tbsContent, DerEncodeNameCn(issuerCn))
 	// validity SEQUENCE { GeneralizedTime, GeneralizedTime }
-	let valContent = ConcatBytes(
-		DerEncodeGeneralizedTime("20200101000000Z"),
-		DerEncodeGeneralizedTime("20491231235959Z"),
-	)
+	let valContent = ConcatBytes(DerEncodeGeneralizedTime(notBeforeUtc), DerEncodeGeneralizedTime(notAfterUtc))
 	AppendBytes(tbsContent, DerWrap(0x30 as U8, valContent))
 	// subject Name
-	AppendBytes(tbsContent, name)
+	AppendBytes(tbsContent, DerEncodeNameCn(subjectCn))
 	// subjectPublicKeyInfo
-	let spki = DerWrap(0x30 as U8, ConcatBytes(edAlg, DerEncodeBitString(kp.publicKey)))
+	let spki = DerWrap(0x30 as U8, ConcatBytes(edAlg, DerEncodeBitString(subjectPubKey)))
 	AppendBytes(tbsContent, spki)
 
 	// Extensions [3] EXPLICIT SEQUENCE OF Extension
 	let extsContent: List[U8] = []
-	// BasicConstraints (2.5.29.19): CA=TRUE, optional pathLenConstraint, critical=TRUE
+	// BasicConstraints (2.5.29.19), critical=TRUE
 	let bcOid: List[U8] = [0x06 as U8, 0x03 as U8, 0x55 as U8, 0x1D as U8, 0x13 as U8]
 	let bcCrit: List[U8] = [0x01 as U8, 0x01 as U8, 0xFF as U8]
-	let bcInner: List[U8] = [0x01 as U8, 0x01 as U8, 0xFF as U8]
-	if pathLen >= 0 {
-		let plDer = DerEncodeInteger([pathLen as U8])
-		AppendBytes(bcInner, plDer)
+	let bcInner: List[U8] = []
+	if isCa {
+		AppendBytes(bcInner, [0x01 as U8, 0x01 as U8, 0xFF as U8])
+		if pathLen >= 0 {
+			let plDer = DerEncodeInteger([pathLen as U8])
+			AppendBytes(bcInner, plDer)
+		}
 	}
 	let bcVal = DerWrap(0x04 as U8, DerWrap(0x30 as U8, bcInner))
 	AppendBytes(extsContent, DerWrap(0x30 as U8, ConcatBytes(ConcatBytes(bcOid, bcCrit), bcVal)))
@@ -274,7 +325,7 @@ pub fun BuildSelfSignedEd25519CertDerWithExtensions(
 	AppendBytes(tbsContent, DerWrap(0xA3 as U8, DerWrap(0x30 as U8, extsContent)))
 
 	let tbsDer = DerWrap(0x30 as U8, tbsContent)
-	let sig = try Ed25519Sign(kp.seed, tbsDer)
+	let sig = try Ed25519Sign(issuerKp.seed, tbsDer)
 
 	let certContent: List[U8] = []
 	AppendBytes(certContent, tbsDer)

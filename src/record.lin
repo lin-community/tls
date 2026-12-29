@@ -32,6 +32,7 @@ pub const ALERT_PROTOCOL_VERSION: U8 = 70 as U8
 pub const ALERT_INTERNAL_ERROR: U8 = 80 as U8
 pub const ALERT_MISSING_EXTENSION: U8 = 109 as U8
 pub const ALERT_UNRECOGNIZED_NAME: U8 = 112 as U8
+pub const ALERT_CERTIFICATE_REQUIRED: U8 = 116 as U8
 pub const ALERT_NO_APPLICATION_PROTOCOL: U8 = 120 as U8
 
 /// Returns a human-readable name for a TLS alert description code.

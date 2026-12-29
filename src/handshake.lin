@@ -9,6 +9,7 @@ pub const HS_SERVER_HELLO: U8 = 2 as U8
 pub const HS_NEW_SESSION_TICKET: U8 = 4 as U8
 pub const HS_ENCRYPTED_EXTENSIONS: U8 = 8 as U8
 pub const HS_CERTIFICATE: U8 = 11 as U8
+pub const HS_CERTIFICATE_REQUEST: U8 = 13 as U8
 pub const HS_CERTIFICATE_VERIFY: U8 = 15 as U8
 pub const HS_FINISHED: U8 = 20 as U8
 pub const HS_KEY_UPDATE: U8 = 24 as U8
@@ -99,6 +100,10 @@ pub struct TlsClientConfig {
 	pub readTimeoutMs: I64
 	pub writeTimeoutMs: I64
 	pub clientHelloProfile: ?ClientHelloProfile = .None
+	/// Optional PEM-encoded client certificate chain for RFC 8446 TLS 1.3 mutual TLS (mTLS).
+	pub clientCertPem: String = ""
+	/// Optional PEM-encoded client private key (Ed25519, ECDSA P-256, or RSA) for TLS 1.3 mTLS.
+	pub clientKeyPem: String = ""
 }
 
 def TlsClientConfig {
@@ -149,6 +154,10 @@ pub struct TlsServerConfig {
 	pub enablePostQuantum: Bool
 	pub readTimeoutMs: I64
 	pub writeTimeoutMs: I64
+	/// When `true`, sends `CertificateRequest` and enforces client certificate authentication (fail-closed).
+	pub requireClientAuth: Bool = false
+	/// PEM-encoded trusted root CA bundle used to verify client certificates when `requireClientAuth` is `true`.
+	pub clientRootCaPem: String = ""
 }
 
 def TlsServerConfig {

@@ -1,0 +1,753 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.crypto as stdcrypto
+import std.net
+import std.testing
+
+@Test
+fun TestMtlsWireCodecsAndTamperedClientCertificateVerify(t: ^testing.Test) {
+	// 1. CertificateRequest encode/decode round-trip (initial handshake empty context + custom context)
+	let emptyCtx: List[U8] = []
+	let crRaw = match BuildCertificateRequest(emptyCtx, DefaultMtlsSignatureAlgorithms()) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("BuildCertificateRequest failed: " + e)
+			return
+		}
+	}
+	t.Equal(crRaw[0], HS_CERTIFICATE_REQUEST)
+	let crBody = SliceBytes(crRaw, 4, crRaw.Len())
+	let crParsed = match ParseCertificateRequest(crBody) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("ParseCertificateRequest failed: " + e)
+			return
+		}
+	}
+	t.Equal(crParsed.context.Len(), 0)
+	t.Assert(crParsed.signatureAlgorithms.Len() >= 2)
+	t.Equal(crParsed.signatureAlgorithms[0], SIG_ED25519)
+
+	// Non-empty context round-trip + Certificate echo
+	let customCtx: List[U8] = [0x11u8, 0x22u8, 0x33u8]
+	let cr2Raw = match BuildCertificateRequest(customCtx, [SIG_ED25519]) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("BuildCertificateRequest custom ctx failed: " + e)
+			return
+		}
+	}
+	let cr2Parsed = match ParseCertificateRequest(SliceBytes(cr2Raw, 4, cr2Raw.Len())) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("ParseCertificateRequest custom ctx failed: " + e)
+			return
+		}
+	}
+	t.Assert(cr2Parsed.context.AsSlice() == customCtx.AsSlice())
+	t.Equal(cr2Parsed.signatureAlgorithms.Len(), 1)
+
+	// CertificateRequest missing signature_algorithms extension must be rejected (RFC 8446 §4.3.2)
+	let emptyExtCr: List[U8] = [0u8, 0u8, 0u8]
+	t.Assert(ParseCertificateRequest(emptyExtCr).IsErr())
+
+	// 2. Certificate with echoed context + client CertificateVerify (isServer=false) + tamper rejection
+	let kp = match Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("Ed25519GenerateKey failed: " + e)
+			return
+		}
+	}
+	let otherKp = match Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("Ed25519GenerateKey 2 failed: " + e)
+			return
+		}
+	}
+	let certDer = match BuildSelfSignedEd25519CertDerWithExtensions(kp, "mtls-unit-client", ["mtls-unit-client"], [], 1, false, true, -1) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("BuildSelfSignedEd25519CertDerWithExtensions failed: " + e)
+			return
+		}
+	}
+	let certMsgRaw = BuildCertificateMessageWithContext(customCtx, [certDer])
+	let parsedCertMsg = match ParseCertificateMessageWithContext(SliceBytes(certMsgRaw, 4, certMsgRaw.Len())) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("ParseCertificateMessageWithContext failed: " + e)
+			return
+		}
+	}
+	t.Assert(parsedCertMsg.context.AsSlice() == customCtx.AsSlice())
+	t.Equal(parsedCertMsg.certs.Len(), 1)
+	let leaf = parsedCertMsg.certs[0]
+
+	let keyPem = match EncodeEd25519Pkcs8Pem(kp.seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("EncodeEd25519Pkcs8Pem failed: " + e)
+			return
+		}
+	}
+	let otherKeyPem = match EncodeEd25519Pkcs8Pem(otherKp.seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("EncodeEd25519Pkcs8Pem 2 failed: " + e)
+			return
+		}
+	}
+	let privKey = match stdcrypto.PrivateKey.ParsePem(keyPem.Bytes()) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("PrivateKey.ParsePem failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		privKey.Zeroize()
+	}
+	let otherPrivKey = match stdcrypto.PrivateKey.ParsePem(otherKeyPem.Bytes()) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("PrivateKey.ParsePem 2 failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		otherPrivKey.Zeroize()
+	}
+
+	t.Assert(ValidateLeafCertMatchesPrivateKey(leaf, privKey).IsOk())
+	t.Assert(ValidateLeafCertMatchesPrivateKey(leaf, otherPrivKey).IsErr())
+
+	let txHash = Sha256(StringToBytes("mtls-transcript-sample"))
+	let cvRaw = match BuildCertificateVerifyWithPrivateKey(privKey, false, txHash, [SIG_ED25519]) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("BuildCertificateVerifyWithPrivateKey failed: " + e)
+			return
+		}
+	}
+	let cvBody = SliceBytes(cvRaw, 4, cvRaw.Len())
+	t.Assert(VerifyCertificateVerifyMessage(cvBody, leaf, false, txHash).IsOk())
+	// Context separation: client CertificateVerify MUST NOT verify as server CertificateVerify
+	t.Assert(VerifyCertificateVerifyMessage(cvBody, leaf, true, txHash).IsErr())
+
+	// Tampered signature byte MUST fail verification
+	let tampered = CloneBytes(cvBody)
+	let lastIdx = tampered.Len() - 1
+	tampered.Set(lastIdx, tampered[lastIdx] ^ 0x01u8)
+	t.Assert(VerifyCertificateVerifyMessage(tampered, leaf, false, txHash).IsErr())
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun MakeMtlsTestServerConfig(clientCaPem: String) -> struct(TlsServerConfig, String) ! String {
+	var srvCfg = try TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"])
+	srvCfg.requireClientAuth = true
+	srvCfg.clientRootCaPem = clientCaPem
+	let srvCertPem = EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	.Ok(.(srvCfg, srvCertPem))
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestLoopbackMtlsSuccessWithPqcAndRejectCases(t: ^testing.Test) {
+	// Generate trusted client Root CA + CA-signed valid client leaf cert
+	let caKp = match Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let caDer = match BuildSignedEd25519CertDer(
+		caKp,
+		"Mtls Test Client Root CA",
+		caKp.publicKey,
+		"Mtls Test Client Root CA",
+		"20200101000000Z",
+		"20491231235959Z",
+		true,
+		[],
+		[],
+		33,
+		false,
+		false,
+		1,
+	) {
+		// digitalSignature | keyCertSign
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let caPem = EncodePemBlock("CERTIFICATE", caDer)
+
+	let clientKp = match Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let clientDer = match BuildSignedEd25519CertDer(
+		caKp,
+		"Mtls Test Client Root CA",
+		clientKp.publicKey,
+		"service-alpha",
+		"20200101000000Z",
+		"20491231235959Z",
+		false,
+		["service-alpha"],
+		[],
+		1,
+		false,
+		true,
+		-1,
+	) {
+		// digitalSignature
+		// EKU: clientAuth
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let clientCertPem = EncodePemBlock("CERTIFICATE", clientDer)
+	let clientKeyPem = match EncodeEd25519Pkcs8Pem(clientKp.seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	let .(srvCfg, srvCertPem) = match MakeMtlsTestServerConfig(caPem) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	// ---- Case 1: Valid CA-signed client cert over X25519MLKEM768 PQ hybrid mTLS ----
+	var listener1 = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	defer {
+		listener1.Close()
+	}
+	let port1 = listener1.Port() as I64
+	let srvTask1 = spawn {
+		var tcp = match listener1.Accept() {
+			.Ok(p) => p
+			.Err(e) => return "accept-err:" + e.ToString()
+		}
+		var stream = match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => s
+			.Err(e) => {
+				tcp.Close()
+				return "tls-err:" + e
+			}
+		}
+		defer {
+			stream.Close()
+		}
+		let peerCn = match stream.PeerCert() {
+			.Some(c) => c.subjectCn
+			.None => ""
+		}
+		let req = match stream.Read(1024) {
+			.Ok(bs) => BytesToString(bs)
+			.Err(e) => return "read-err:" + e
+		}
+		match stream.WriteString("hello:" + peerCn + ":" + req) {
+			.Ok(_) => "ok:" + peerCn + ":" + stream.NegotiatedGroup().Name()
+			.Err(e) => "write-err:" + e
+		}
+	}
+
+	var cliCfg1 = TlsClientConfig.Default()
+	cliCfg1.serverName = "localhost"
+	cliCfg1.enablePostQuantum = true
+	t.Assert(cliCfg1.AddRootCaPem(srvCertPem).IsOk())
+	cliCfg1.clientCertPem = clientCertPem
+	cliCfg1.clientKeyPem = clientKeyPem
+
+	var cliStream1 = match TlsClient.Connect("127.0.0.1", port1, cliCfg1) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("mTLS valid connect failed: " + e)
+			_ = srvTask1.Join()
+			return
+		}
+	}
+	defer {
+		cliStream1.Close()
+	}
+	t.Assert(cliStream1.WriteString("ping").IsOk())
+	let resp1 = match cliStream1.Read(1024) {
+		.Ok(bs) => BytesToString(bs)
+		.Err(e) => {
+			t.Fail("mTLS read failed: " + e)
+			""
+		}
+	}
+	t.Equal(resp1, "hello:service-alpha:ping")
+	t.Equal(cliStream1.NegotiatedGroup().Name(), "X25519MLKEM768")
+	let srvRes1 = srvTask1.Join()
+	t.Equal(srvRes1, "ok:service-alpha:X25519MLKEM768")
+
+	// ---- Case 2: Missing client cert -> server rejects with certificate_required ----
+	var listener2 = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	defer {
+		listener2.Close()
+	}
+	let port2 = listener2.Port() as I64
+	let srvTask2 = spawn {
+		var tcp = match listener2.Accept() {
+			.Ok(p) => p
+			.Err(e) => return "accept-err:" + e.ToString()
+		}
+		match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => {
+				var sm = s
+				sm.Close()
+				"unexpected-ok"
+			}
+			.Err(e) => {
+				tcp.Close()
+				e
+			}
+		}
+	}
+	var cliCfg2 = TlsClientConfig.Default()
+	cliCfg2.serverName = "localhost"
+	t.Assert(cliCfg2.AddRootCaPem(srvCertPem).IsOk())
+	match TlsClient.Connect("127.0.0.1", port2, cliCfg2) {
+		.Ok(s) => {
+			var sm = s
+			defer {
+				sm.Close()
+			}
+			// Server sends fatal certificate_required alert encrypted under serverAppTrafficSecret
+			match sm.Read(1024) {
+				.Ok(_) => t.Fail("expected peer certificate_required alert on missing client cert")
+				.Err(e) => t.Assert(e.Contains("certificate_required") || e.Contains("EOF") || e.Contains("alert"))
+			}
+		}
+		.Err(_) => {}
+	}
+	let srvRes2 = srvTask2.Join()
+	t.Assert(srvRes2.Contains("certificate_required"))
+
+	// ---- Case 3: Untrusted CA client cert -> server rejects with unknown authority / unknown_ca ----
+	let rogueKp = match Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let rogueDer = match BuildSelfSignedEd25519CertDerWithExtensions(rogueKp, "rogue-client", ["rogue-client"], [], 1, false, true, -1) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let rogueCertPem = EncodePemBlock("CERTIFICATE", rogueDer)
+	let rogueKeyPem = match EncodeEd25519Pkcs8Pem(rogueKp.seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	var listener3 = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	defer {
+		listener3.Close()
+	}
+	let port3 = listener3.Port() as I64
+	let srvTask3 = spawn {
+		var tcp = match listener3.Accept() {
+			.Ok(p) => p
+			.Err(e) => return "accept-err:" + e.ToString()
+		}
+		match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => {
+				var sm = s
+				sm.Close()
+				"unexpected-ok"
+			}
+			.Err(e) => {
+				tcp.Close()
+				e
+			}
+		}
+	}
+	var cliCfg3 = TlsClientConfig.Default()
+	cliCfg3.serverName = "localhost"
+	t.Assert(cliCfg3.AddRootCaPem(srvCertPem).IsOk())
+	cliCfg3.clientCertPem = rogueCertPem
+	cliCfg3.clientKeyPem = rogueKeyPem
+	match TlsClient.Connect("127.0.0.1", port3, cliCfg3) {
+		.Ok(s) => {
+			var sm = s
+			defer {
+				sm.Close()
+			}
+			match sm.Read(1024) {
+				.Ok(_) => t.Fail("expected unknown_ca alert for untrusted client cert")
+				.Err(e) => t.Assert(e.Contains("unknown_ca") || e.Contains("alert") || e.Contains("EOF"))
+			}
+		}
+		.Err(_) => {}
+	}
+	let srvRes3 = srvTask3.Join()
+	t.Assert(srvRes3.Contains("unknown authority"))
+
+	// ---- Case 4: Expired client cert signed by trusted CA -> server rejects ----
+	let expKp = match Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let expDer = match BuildSignedEd25519CertDer(
+		caKp,
+		"Mtls Test Client Root CA",
+		expKp.publicKey,
+		"expired-client",
+		"20200101000000Z",
+		"20210101000000Z",
+		false,
+		["expired-client"],
+		[],
+		1,
+		false,
+		true,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let expCertPem = EncodePemBlock("CERTIFICATE", expDer)
+	let expKeyPem = match EncodeEd25519Pkcs8Pem(expKp.seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	var listener4 = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	defer {
+		listener4.Close()
+	}
+	let port4 = listener4.Port() as I64
+	let srvTask4 = spawn {
+		var tcp = match listener4.Accept() {
+			.Ok(p) => p
+			.Err(e) => return "accept-err:" + e.ToString()
+		}
+		match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => {
+				var sm = s
+				sm.Close()
+				"unexpected-ok"
+			}
+			.Err(e) => {
+				tcp.Close()
+				e
+			}
+		}
+	}
+	var cliCfg4 = TlsClientConfig.Default()
+	cliCfg4.serverName = "localhost"
+	t.Assert(cliCfg4.AddRootCaPem(srvCertPem).IsOk())
+	cliCfg4.clientCertPem = expCertPem
+	cliCfg4.clientKeyPem = expKeyPem
+	match TlsClient.Connect("127.0.0.1", port4, cliCfg4) {
+		.Ok(s) => {
+			var sm = s
+			defer {
+				sm.Close()
+			}
+			match sm.Read(1024) {
+				.Ok(_) => t.Fail("expected certificate_expired alert for expired client cert")
+				.Err(e) => t.Assert(e.Contains("certificate_expired") || e.Contains("alert") || e.Contains("EOF"))
+			}
+		}
+		.Err(_) => {}
+	}
+	let srvRes4 = srvTask4.Join()
+	t.Assert(srvRes4.Contains("expired"))
+
+	// ---- Case 5: Live loopback tampered client CertificateVerify -> server rejects with decrypt_error ----
+	var listener5 = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	defer {
+		listener5.Close()
+	}
+	let port5 = listener5.Port() as I64
+	let srvTask5 = spawn {
+		var tcp = match listener5.Accept() {
+			.Ok(p) => p
+			.Err(e) => return "accept-err:" + e.ToString()
+		}
+		match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => {
+				var sm = s
+				sm.Close()
+				"unexpected-ok"
+			}
+			.Err(e) => {
+				tcp.Close()
+				e
+			}
+		}
+	}
+	// Perform manual raw TLS 1.3 client handshake that flips 1 byte in client CertificateVerify
+	var rawTcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port5 as U16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			_ = srvTask5.Join()
+			return
+		}
+	}
+	defer {
+		rawTcp.Close()
+	}
+	let cRand = match TlsRandomBytes(32) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let cSid = match TlsRandomBytes(32) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let cShares = match GenerateClientKeyShares(false) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let ch = BuildClientHello(cRand, cSid, [.TlsAes128GcmSha256], "localhost", [], [.X25519], cShares.entries, [])
+	var tx = Transcript.New()
+	tx.Update(ch)
+	t.Assert(SendAllTcp(rawTcp, EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0301, ch)).IsOk())
+	var hsR = HandshakeReader.New(WireReader.New(rawTcp))
+	let shM = match hsR.NextMessage() {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let shP = match ParseServerHello(shM.body) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	tx.Update(shM.raw)
+	let ss = match X25519SharedSecret(cShares.x25519Priv, shP.serverKeyExchange) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let suite5 = shP.cipherSuite
+	let alg5 = suite5.Hash()
+	var ks5 = KeySchedule.New(suite5)
+	t.Assert(ks5.DeriveHandshakeSecrets(ss, tx.CurrentHash(alg5)).IsOk())
+	let sHsC = match RecordCipher.FromTrafficSecret(suite5, ks5.serverHandshakeTrafficSecret) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var cHsC = match RecordCipher.FromTrafficSecret(suite5, ks5.clientHandshakeTrafficSecret) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	hsR.SetCipher(sHsC)
+	// Read EE, CR, Cert, CV, SF
+	let eeM = match hsR.NextMessage() {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	tx.Update(eeM.raw)
+	let crM = match hsR.NextMessage() {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(crM.msgType, HS_CERTIFICATE_REQUEST)
+	tx.Update(crM.raw)
+	let scM = match hsR.NextMessage() {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	tx.Update(scM.raw)
+	let scvM = match hsR.NextMessage() {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	tx.Update(scvM.raw)
+	let sfM = match hsR.NextMessage() {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	tx.Update(sfM.raw)
+	// Send valid client Certificate + TAMPERED CertificateVerify
+	let cCertRaw = BuildCertificateMessageWithContext([], [clientDer])
+	tx.Update(cCertRaw)
+	let badCvRaw = match BuildCertificateVerifyEd25519(clientKp.seed, false, tx.CurrentHash(alg5)) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	badCvRaw.Set(badCvRaw.Len() - 1, badCvRaw[badCvRaw.Len() - 1] ^ 0xFFu8)
+	tx.Update(badCvRaw)
+	let cfRaw = BuildFinishedMessage(match ComputeFinishedVerifyData(alg5, ks5.clientHandshakeTrafficSecret, tx.CurrentHash(alg5)) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	})
+	_ = SendAllTcp(rawTcp, EncodePlaintextRecord(CONTENT_CHANGE_CIPHER_SPEC, 0x0303, [1u8]))
+	if let .Ok(r1) = cHsC.EncryptRecord(CONTENT_HANDSHAKE, cCertRaw) {
+		_ = SendAllTcp(rawTcp, r1)
+	}
+	if let .Ok(r2) = cHsC.EncryptRecord(CONTENT_HANDSHAKE, badCvRaw) {
+		_ = SendAllTcp(rawTcp, r2)
+	}
+	if let .Ok(r3) = cHsC.EncryptRecord(CONTENT_HANDSHAKE, cfRaw) {
+		_ = SendAllTcp(rawTcp, r3)
+	}
+	let srvRes5 = srvTask5.Join()
+	t.Assert(srvRes5.Contains("decrypt_error"))
+
+	// ---- Case 6: Fail-closed invalid mTLS config checks ----
+	var halfCli = TlsClientConfig.Default()
+	halfCli.clientCertPem = clientCertPem
+	var l6 = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	defer {
+		l6.Close()
+	}
+	let port6 = l6.Port() as I64
+	match TlsClient.Connect("127.0.0.1", port6, halfCli) {
+		.Ok(s) => {
+			var sm = s
+			sm.Close()
+			t.Fail("expected error on half-configured clientCertPem without clientKeyPem")
+		}
+		.Err(e) => t.Assert(e.Contains("must both be configured"))
+	}
+
+	var badSrv = srvCfg
+	badSrv.clientRootCaPem = ""
+	var dummyClient = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port6 as U16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		dummyClient.Close()
+	}
+	var dummySrv = match l6.Accept() {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		dummySrv.Close()
+	}
+	match TlsServer.Accept(dummySrv, badSrv) {
+		.Ok(s) => {
+			var sm = s
+			sm.Close()
+			t.Fail("expected error when requireClientAuth=true with empty clientRootCaPem")
+		}
+		.Err(e) => t.Assert(e.Contains("clientRootCaPem"))
+	}
+}

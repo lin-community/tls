@@ -1,3 +1,4 @@
+import std.crypto as stdcrypto
 import std.rand
 
 /// Parses a `ServerHello` (or `HelloRetryRequest`) handshake body.
@@ -191,17 +192,112 @@ pub fun ParseEncryptedExtensions(body: List[U8]) -> String ! String {
 	.Ok(alpn)
 }
 
-/// Builds a TLS 1.3 `Certificate` handshake message from a list of DER-encoded certificates.
-pub fun BuildCertificateMessage(certChainDer: List[List[U8]]) -> List[U8] {
+/// Parsed RFC 8446 §4.3.2 `CertificateRequest` handshake message.
+pub struct ParsedCertificateRequest {
+	pub context: List[U8]
+	pub signatureAlgorithms: List[I64]
+}
+
+/// Default RFC 8446 signature algorithms advertised in `CertificateRequest`.
+pub fun DefaultMtlsSignatureAlgorithms() -> List[I64] {
+	[
+		SIG_ED25519, SIG_ECDSA_SECP256R1_SHA256, SIG_RSA_PSS_RSAE_SHA256, SIG_RSA_PSS_RSAE_SHA384,
+		SIG_RSA_PSS_RSAE_SHA512, SIG_RSA_PSS_PSS_SHA256, SIG_RSA_PSS_PSS_SHA384,
+		SIG_RSA_PSS_PSS_SHA512,
+	]
+}
+
+/// Builds an RFC 8446 §4.3.2 `CertificateRequest` handshake message (type `13`, including 4-byte header).
+/// Per RFC 8446 §4.3.2, `context` must be empty (`[]`) for initial handshake client authentication.
+pub fun BuildCertificateRequest(context: List[U8], sigAlgsIn: List[I64]) -> List[U8] ! String {
+	if context.Len() > 255 {
+		return .Err("tls: CertificateRequest context exceeds 255 bytes")
+	}
+	let sigAlgs = if sigAlgsIn.Len() > 0 {
+		sigAlgsIn
+	} else {
+		DefaultMtlsSignatureAlgorithms()
+	}
+	let sigData = List[U8].WithCapacity(2 + sigAlgs.Len() * 2)
+	PushBeU16(sigData, sigAlgs.Len() * 2)
+	for sa in sigAlgs {
+		PushBeU16(sigData, sa)
+	}
+	let exts = List[U8].WithCapacity(4 + sigData.Len())
+	PushExtension(exts, EXT_SIGNATURE_ALGORITHMS, sigData)
+
+	let bodyLen = 1 + context.Len() + 2 + exts.Len()
+	let out = List[U8].WithCapacity(4 + bodyLen)
+	out.Push(HS_CERTIFICATE_REQUEST)
+	PushBeU24(out, bodyLen)
+	out.Push(context.Len() as U8)
+	out.AppendAll(context)
+	PushBeU16(out, exts.Len())
+	out.AppendAll(exts)
+	.Ok(out)
+}
+
+/// Parses an RFC 8446 §4.3.2 `CertificateRequest` handshake body (excluding the 4-byte header).
+pub fun ParseCertificateRequest(body: List[U8]) -> ParsedCertificateRequest ! String {
+	if body.Len() < 3 {
+		return .Err("tls: CertificateRequest too short")
+	}
+	let ctxLen = body[0] as I64
+	if ctxLen > body.Len() - 3 {
+		return .Err("tls: CertificateRequest truncated context")
+	}
+	let context = SliceBytes(body, 1, 1 + ctxLen)
+	let extLen = ReadBeU16(body, 1 + ctxLen)
+	let extStart = 3 + ctxLen
+	if extLen != body.Len() - extStart {
+		return .Err("tls: CertificateRequest extension length mismatch")
+	}
+	let exts = try ParseExtensions(body, extStart, body.Len())
+	let sigAlgs: List[I64] = []
+	var hasSigAlgs = false
+	for ext in exts {
+		if ext.extType == EXT_SIGNATURE_ALGORITHMS {
+			if ext.data.Len() < 2 {
+				return .Err("tls: CertificateRequest truncated signature_algorithms extension")
+			}
+			let sLen = ReadBeU16(ext.data, 0)
+			if sLen == 0 || sLen % 2 != 0 || sLen != ext.data.Len() - 2 {
+				return .Err("tls: CertificateRequest invalid signature_algorithms length")
+			}
+			var sp: I64 = 2
+			for sp < ext.data.Len() {
+				sigAlgs.Push(ReadBeU16(ext.data, sp))
+				sp += 2
+			}
+			hasSigAlgs = true
+		}
+	}
+	if !hasSigAlgs || sigAlgs.Len() == 0 {
+		return .Err("tls: missing_extension: CertificateRequest missing signature_algorithms")
+	}
+	.Ok(ParsedCertificateRequest{ context: context; signatureAlgorithms: sigAlgs })
+}
+
+/// Builds a TLS 1.3 `Certificate` handshake message from a list of DER-encoded certificates
+/// with an explicit `certificate_request_context`.
+pub fun BuildCertificateMessageWithContext(context: List[U8], certChainDer: List[List[U8]]) -> List[U8] {
+	let ctxLen = if context.Len() > 255 {
+		255
+	} else {
+		context.Len()
+	}
 	var listLen: I64 = 0
 	for der in certChainDer {
 		listLen += 5 + der.Len()
 	}
-	let bodyLen = 4 + listLen
+	let bodyLen = 1 + ctxLen + 3 + listLen
 	let out = List[U8].WithCapacity(4 + bodyLen)
 	out.Push(HS_CERTIFICATE)
 	PushBeU24(out, bodyLen)
-	out.Push(0 as U8) // certificate_request_context (empty)
+	out.Push(ctxLen as U8)
+	if ctxLen > 0 {
+		out.AppendSlice(context.AsSlice()[0..ctxLen])
+	}
 	PushBeU24(out, listLen)
 	for der in certChainDer {
 		PushBeU24(out, der.Len())
@@ -212,44 +308,63 @@ pub fun BuildCertificateMessage(certChainDer: List[List[U8]]) -> List[U8] {
 	out
 }
 
-/// Parses a TLS 1.3 `Certificate` handshake body into a list of parsed `X509Cert`s.
-pub fun ParseCertificateMessage(body: List[U8]) -> List[X509Cert] ! String {
+/// Builds a TLS 1.3 `Certificate` handshake message from a list of DER-encoded certificates.
+pub fun BuildCertificateMessage(certChainDer: List[List[U8]]) -> List[U8] {
+	let emptyCtx: List[U8] = []
+	BuildCertificateMessageWithContext(emptyCtx, certChainDer)
+}
+
+/// Parsed RFC 8446 §4.4.2 `Certificate` handshake message including `certificate_request_context`.
+pub struct ParsedCertificateMessage {
+	pub context: List[U8]
+	pub certs: List[X509Cert]
+}
+
+/// Parses a TLS 1.3 `Certificate` handshake body returning both `certificate_request_context` and parsed `X509Cert`s.
+pub fun ParseCertificateMessageWithContext(body: List[U8]) -> ParsedCertificateMessage ! String {
 	if body.Len() < 4 {
 		return .Err("tls: Certificate message too short")
 	}
 	let ctxLen = body[0] as I64
-	var pos = 1 + ctxLen
-	if pos + 3 > body.Len() {
+	if ctxLen > body.Len() - 4 {
 		return .Err("tls: Certificate message truncated")
 	}
+	let context = SliceBytes(body, 1, 1 + ctxLen)
+	var pos = 1 + ctxLen
 	let listLen = ReadBeU24(body, pos)
 	pos += 3
-	if pos + listLen != body.Len() {
+	if listLen != body.Len() - pos {
 		return .Err("tls: Certificate list length mismatch")
 	}
 	let end = pos + listLen
 	let certs: List[X509Cert] = []
 	for pos < end {
-		if pos + 3 > end {
+		if pos > end - 3 {
 			return .Err("tls: truncated CertificateEntry")
 		}
 		let certLen = ReadBeU24(body, pos)
 		pos += 3
-		if pos + certLen + 2 > end {
+		if certLen > end - pos - 2 {
 			return .Err("tls: truncated certificate bytes")
 		}
 		let certDer = SliceBytes(body, pos, pos + certLen)
 		pos += certLen
 		let extLen = ReadBeU16(body, pos)
 		pos += 2
-		if pos + extLen > end {
+		if extLen > end - pos {
 			return .Err("tls: truncated certificate extensions")
 		}
 		pos += extLen
 		let parsed = try ParseX509Der(certDer)
 		certs.Push(parsed)
 	}
-	.Ok(certs)
+	.Ok(ParsedCertificateMessage{ context: context; certs: certs })
+}
+
+/// Parses a TLS 1.3 `Certificate` handshake body into a list of parsed `X509Cert`s.
+pub fun ParseCertificateMessage(body: List[U8]) -> List[X509Cert] ! String {
+	let parsed = try ParseCertificateMessageWithContext(body)
+	.Ok(parsed.certs)
 }
 
 /// Builds the RFC 8446 §4.4.3 `CertificateVerify` signed content:
@@ -271,6 +386,111 @@ pub fun BuildCertificateVerifyContent(isServer: Bool, transcriptHash: List[U8]) 
 	content.Push(0 as U8)
 	content.AppendSlice(transcriptHash.AsSlice())
 	content
+}
+
+/// Verifies that `privKey` matches `leaf.publicKey` (prevents misconfigured cert/key pairs).
+pub fun ValidateLeafCertMatchesPrivateKey(leaf: X509Cert, privKey: stdcrypto.PrivateKey) -> Unit ! String {
+	match privKey {
+		.Ed25519(seedArr) => match leaf.publicKey {
+			.Ed25519(certPk) => {
+				let derived = stdcrypto.Ed25519PublicKey(seedArr)
+				if derived.AsSlice() != certPk.AsSlice() {
+					return .Err("tls: invalid config: client Ed25519 private key does not match leaf certificate")
+				}
+				.Ok(.())
+			}
+			_ => .Err("tls: invalid config: Ed25519 private key does not match certificate key type")
+		}
+		.EcP256(d32) => match leaf.publicKey {
+			.EcdsaP256(certPk) => {
+				let derived = match stdcrypto.EcdsaP256PublicKey(d32.AsSlice()) {
+					.Ok(pk) => pk
+					.Err(e) => return .Err("tls: invalid config: failed to derive P-256 public key: " + e.ToString())
+				}
+				if derived.AsSlice() != certPk.AsSlice() {
+					return .Err("tls: invalid config: client P-256 private key does not match leaf certificate")
+				}
+				.Ok(.())
+			}
+			_ => .Err("tls: invalid config: P-256 private key does not match certificate key type")
+		}
+		.Rsa(rk) => match leaf.publicKey {
+			.Rsa(certPk) => {
+				if rk.n.AsSlice() != certPk.modulus.AsSlice() || rk.e.AsSlice() != certPk.exponent.AsSlice() {
+					return .Err("tls: invalid config: client RSA private key does not match leaf certificate")
+				}
+				.Ok(.())
+			}
+			_ => .Err("tls: invalid config: RSA private key does not match certificate key type")
+		}
+	}
+}
+
+fun SchemeAllowed(allowedSchemes: List[I64], target: I64) -> Bool {
+	if allowedSchemes.Len() == 0 {
+		return true
+	}
+	for s in allowedSchemes {
+		if s == target {
+			return true
+		}
+	}
+	false
+}
+
+/// Builds a TLS 1.3 `CertificateVerify` handshake message signed with `privKey`
+/// (Ed25519, ECDSA P-256 SHA-256, or RSA-PSS SHA-256), honoring `allowedSchemes`.
+pub fun BuildCertificateVerifyWithPrivateKey(
+	privKey: stdcrypto.PrivateKey,
+	isServer: Bool,
+	transcriptHash: List[U8],
+	allowedSchemes: List[I64],
+) -> List[U8] ! String {
+	let content = BuildCertificateVerifyContent(isServer, transcriptHash)
+	var scheme: I64 = 0
+	var sig: List[U8] = []
+	match privKey {
+		.Ed25519(seedArr) => {
+			if !SchemeAllowed(allowedSchemes, SIG_ED25519) {
+				return .Err("tls: handshake_failure: peer does not permit Ed25519 client signature")
+			}
+			scheme = SIG_ED25519
+			sig = Array64ToList(stdcrypto.Ed25519Sign(seedArr, content.AsSlice()))
+		}
+		.EcP256(d32) => {
+			if !SchemeAllowed(allowedSchemes, SIG_ECDSA_SECP256R1_SHA256) {
+				return .Err("tls: handshake_failure: peer does not permit ECDSA P-256 SHA-256 client signature")
+			}
+			scheme = SIG_ECDSA_SECP256R1_SHA256
+			sig = match stdcrypto.EcdsaP256SignSha256(d32.AsSlice(), content.AsSlice()) {
+				.Ok(s) => s
+				.Err(e) => return .Err("tls: ECDSA P-256 signing failed: " + e.ToString())
+			}
+		}
+		.Rsa(rk) => {
+			if SchemeAllowed(allowedSchemes, SIG_RSA_PSS_RSAE_SHA256) {
+				scheme = SIG_RSA_PSS_RSAE_SHA256
+			} else if SchemeAllowed(allowedSchemes, SIG_RSA_PSS_PSS_SHA256) {
+				scheme = SIG_RSA_PSS_PSS_SHA256
+			} else {
+				return .Err("tls: handshake_failure: peer does not permit RSA-PSS SHA-256 client signature")
+			}
+			let salt = try TlsRandomBytes(32)
+			let blind = try TlsRandomBytes(32)
+			sig = match stdcrypto.RsaSignPssSha256(rk, content.AsSlice(), salt.AsSlice(), blind.AsSlice()) {
+				.Ok(s) => s
+				.Err(e) => return .Err("tls: RSA-PSS SHA-256 signing failed: " + e.ToString())
+			}
+		}
+	}
+	let bodyLen = 4 + sig.Len()
+	let out = List[U8].WithCapacity(4 + bodyLen)
+	out.Push(HS_CERTIFICATE_VERIFY)
+	PushBeU24(out, bodyLen)
+	PushBeU16(out, scheme)
+	PushBeU16(out, sig.Len())
+	out.AppendAll(sig)
+	.Ok(out)
 }
 
 /// Builds a TLS 1.3 `CertificateVerify` handshake message signed with Ed25519.

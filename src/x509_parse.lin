@@ -506,12 +506,27 @@ pub struct X509VerifyOptions {
 	pub skipServerAuthEku: Bool
 	/// Skip KeyUsage checks on the leaf and CA certificates.
 	pub skipKeyUsage: Bool
+	/// Require ExtendedKeyUsage clientAuth (or anyExtendedKeyUsage) when the leaf specifies EKU.
+	pub requireClientAuthEku: Bool = false
 }
 
 def X509VerifyOptions {
 	/// Default verification options: serverAuth EKU and keyUsage checks enabled.
 	pub fun Default() -> X509VerifyOptions {
-		X509VerifyOptions{ skipServerAuthEku: false; skipKeyUsage: false }
+		X509VerifyOptions{
+			skipServerAuthEku: false
+			skipKeyUsage: false
+			requireClientAuthEku: false
+		}
+	}
+
+	/// Client-certificate (mTLS) verification options: clientAuth EKU and keyUsage checks enabled.
+	pub fun ClientAuth() -> X509VerifyOptions {
+		X509VerifyOptions{
+			skipServerAuthEku: true
+			skipKeyUsage: false
+			requireClientAuthEku: true
+		}
 	}
 }
 
@@ -519,6 +534,11 @@ fun CheckLeafUsage(leaf: X509Cert, opts: X509VerifyOptions) -> Unit ! String {
 	if leaf.hasExtKeyUsage && !opts.skipServerAuthEku {
 		if !leaf.extKeyUsageServerAuth && !leaf.extKeyUsageAny {
 			return .Err("tls: x509: leaf certificate ExtendedKeyUsage does not permit serverAuth")
+		}
+	}
+	if leaf.hasExtKeyUsage && opts.requireClientAuthEku {
+		if !leaf.extKeyUsageClientAuth && !leaf.extKeyUsageAny {
+			return .Err("tls: x509: leaf certificate ExtendedKeyUsage does not permit clientAuth")
 		}
 	}
 	if leaf.hasKeyUsage && !opts.skipKeyUsage {
