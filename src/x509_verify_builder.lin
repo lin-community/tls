@@ -406,7 +406,7 @@ pub fun BuildSignedEd25519CertDer(
 
 /// Builds a standards-compliant self-signed X.509 v3 ECDSA P-256 (`ecdsa-with-SHA256`) certificate (DER bytes).
 /// Valid from `2020-01-01T00:00:00Z` to `2049-12-31T23:59:59Z` with `BasicConstraints CA:TRUE`
-/// and optional SAN DNS names and IPv4 addresses. Compatible with LibreSSL (macOS curl), OpenSSL, and BoringSSL.
+/// and optional SAN DNS names and IPv4 addresses. Compatible with standard TLS 1.3 clients (LibreSSL, OpenSSL, BoringSSL).
 pub fun BuildSelfSignedEcdsaP256CertDer(
 	kp: EcdsaP256KeyPair,
 	cn: String,

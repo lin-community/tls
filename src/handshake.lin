@@ -361,7 +361,7 @@ def TlsServerConfig {
 	}
 
 	/// Generates an ephemeral ECDSA P-256 key pair and self-signed X.509 v3 certificate for local testing/dev.
-	/// Compatible with LibreSSL (macOS `/usr/bin/curl`), OpenSSL, BoringSSL, and RFC 8446 TLS 1.3 clients.
+	/// Compatible with standard TLS 1.3 clients (LibreSSL, OpenSSL, BoringSSL) and RFC 8446.
 	pub fun SelfSignedEcdsaP256(cn: String, sanDns: List[String], sanIps: List[String]) -> TlsServerConfig ! String {
 		let cert = try TlsServerCertificate.SelfSignedEcdsaP256(cn, sanDns, sanIps)
 		TlsServerConfig.FromCertificate(cert)
