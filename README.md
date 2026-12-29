@@ -1,6 +1,17 @@
 # tls
 
-Pure-Lin **RFC 8446 TLS 1.3** client, server, X.509 v3 certificate verifier, **X25519MLKEM768** post-quantum hybrid key exchange, and native **HTTPS/1.1** client — powered by hardware-accelerated `std.crypto` / `std.encoding` and `lin-community/pqc`, with zero `std.ffi`/`@Extern`/`@Link` (`[pure]`).
+English | [简体中文](README.zh-CN.md)
+
+Pure-Lin **RFC 8446 TLS 1.3** client, server, mutual TLS (**mTLS**) authentication, X.509 v3 certificate verifier, **X25519MLKEM768** post-quantum hybrid key exchange, and native **HTTPS/1.1** client — powered by hardware-accelerated `std.crypto` / `std.encoding` and `lin-community/pqc`, with zero `std.ffi`/`@Extern`/`@Link` (`[pure]`).
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/tls" = "0.5.0"
+```
+
+Requires Lin `>=0.22.0`.
 
 ## Features
 
@@ -18,6 +29,11 @@ Pure-Lin **RFC 8446 TLS 1.3** client, server, X.509 v3 certificate verifier, **X
   - Ed25519 (`0x0807`), ECDSA P-256 (`0x0403`), RSA-PSS (`0x0804`/`0x0805`/`0x0806`), and RSA-PKCS#1 v1.5 chain verification
   - Default leaf checks: `ExtendedKeyUsage` must permit `serverAuth` (or `anyExtendedKeyUsage`) when EKU is present, and `KeyUsage` must permit `digitalSignature` when KeyUsage is present; CA issuers must permit `keyCertSign` when KeyUsage is present; `pathLenConstraint` is enforced. Use `X509VerifyOptions` with `skipServerAuthEku`/`skipKeyUsage` via `VerifyCertificateChainWithOptions` when a non-TLS use case needs to relax them
   - Automatic system CA trust bundle loading (Linux distro paths, macOS `/etc/ssl/cert.pem` and Homebrew OpenSSL paths, BSD paths), custom root CA PEM bundles, or explicit `insecureSkipVerify` for local development
+- **Mutual TLS (mTLS, RFC 8446 `CertificateRequest` / `CertificateVerify`)**:
+  - Client side: set `clientCertPem` and `clientKeyPem` on `TlsClientConfig` (Ed25519, ECDSA P-256, or RSA) — validated upfront and fail-closed on half-configuration or key/certificate mismatch, with private key zeroization on return
+  - Server side: set `requireClientAuth = true` and `clientRootCaPem` on `TlsServerConfig` to emit `CertificateRequest` and strictly verify client certificate chains and `CertificateVerify` (fail-closed)
+- **Record & Crypto Performance**:
+  - Reuses per-record AEAD cipher and scratch buffers and pins RSA Montgomery limbs to reduce hot-path allocations
 - **Pure-Lin HTTPS/1.1 Client**:
   - `HttpsGet`, `HttpsGetWithConfig`, `HttpsPost`, `HttpsPostWithConfig`, `HttpsRequest`
   - `Content-Length` and `Transfer-Encoding: chunked` decoding, custom headers, ALPN negotiation, zero subprocesses
@@ -128,7 +144,7 @@ Optional live interop tests against external TLS 1.3 peers (OpenSSL 3, nginx, et
 
 ## Performance Baselines
 
-Measured with Lin 0.20.2 on `aarch64-macos` via `lin bench . --samples 5 --time 200ms`:
+Historical baseline measured on `aarch64-macos` (Lin 0.20.2) via `lin bench . --samples 5 --time 200ms`; current package requires Lin `>=0.22.0`:
 
 | Benchmark | Median | allocs/op |
 | --- | ---: | ---: |

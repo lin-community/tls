@@ -1,6 +1,17 @@
 # tls
 
-纯 Lin 实现的 **RFC 8446 TLS 1.3** 客户端与服务端、X.509 v3 证书校验器、**X25519MLKEM768** 抗量子混合密钥交换，以及原生 **HTTPS/1.1** 客户端 —— 基于硬件加速的 `std.crypto` / `std.encoding` 与 `lin-community/pqc`，非测试源码零 `std.ffi`/`@Extern`/`@Link`（`[pure]`）。
+[English](README.md) | 简体中文
+
+纯 Lin 实现的 **RFC 8446 TLS 1.3** 客户端与服务端、双向认证（**mTLS**）、X.509 v3 证书校验器、**X25519MLKEM768** 抗量子混合密钥交换，以及原生 **HTTPS/1.1** 客户端 —— 基于硬件加速的 `std.crypto` / `std.encoding` 与 `lin-community/pqc`，非测试源码零 `std.ffi`/`@Extern`/`@Link`（`[pure]`）。
+
+## 安装
+
+```toml
+[dependencies]
+"lin-community/tls" = "0.5.0"
+```
+
+需要 Lin `>=0.22.0`。
 
 ## 特性
 
@@ -18,6 +29,11 @@
   - Ed25519（`0x0807`）、ECDSA P-256（`0x0403`）、RSA-PSS（`0x0804`/`0x0805`/`0x0806`）与 RSA-PKCS#1 v1.5 证书链校验
   - 默认叶证书检查：存在 EKU 时必须允许 `serverAuth`（或 `anyExtendedKeyUsage`）；存在 KeyUsage 时必须允许 `digitalSignature`；CA 颁发者存在 KeyUsage 时必须允许 `keyCertSign`；强制校验 `pathLenConstraint`。非 TLS 用途如需放宽，可通过 `VerifyCertificateChainWithOptions` 的 `X509VerifyOptions`（`skipServerAuthEku`/`skipKeyUsage`）实现
   - 自动加载系统 CA 信任束（Linux 发行版路径、macOS `/etc/ssl/cert.pem` 与 Homebrew OpenSSL 路径、BSD 路径）、自定义根 CA PEM 束，或本地开发显式 `insecureSkipVerify`
+- **双向认证（mTLS，RFC 8446 `CertificateRequest` / `CertificateVerify`）**：
+  - 客户端：在 `TlsClientConfig` 上配置 `clientCertPem` 与 `clientKeyPem`（支持 Ed25519、ECDSA P-256 或 RSA）—— 握手前预检，半配置或证书/私钥不匹配直接 fail-closed，返回前自动清零私钥
+  - 服务端：在 `TlsServerConfig` 上设置 `requireClientAuth = true` 并提供 `clientRootCaPem`，下发 `CertificateRequest` 并严格校验客户端证书链与 `CertificateVerify`（fail-closed）
+- **记录层与密码学性能**：
+  - 复用每记录 AEAD 密码器与 scratch 缓冲区，并钉扎 RSA Montgomery limb 以降低热路径分配
 - **纯 Lin HTTPS/1.1 客户端**：
   - `HttpsGet`、`HttpsGetWithConfig`、`HttpsPost`、`HttpsPostWithConfig`、`HttpsRequest`
   - 支持 `Content-Length` 与 `Transfer-Encoding: chunked` 解码、自定义请求头、ALPN 协商，零子进程
@@ -128,7 +144,7 @@ lin bench . --samples 5 --time 200ms
 
 ## 性能基线
 
-使用 Lin 0.20.2 在 `aarch64-macos` 上通过 `lin bench . --samples 5 --time 200ms` 实测：
+以下为 `aarch64-macos`（Lin 0.20.2）上通过 `lin bench . --samples 5 --time 200ms` 实测的历史基线数据；当前版本要求 Lin `>=0.22.0`：
 
 | 基准测试 | 中位数 | allocs/op |
 | --- | ---: | ---: |
