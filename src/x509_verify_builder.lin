@@ -86,6 +86,23 @@ fun DerEncodeAlgIdEd25519() -> List[U8] {
 	DerWrap(0x30 as U8, DerEncodeOidEd25519())
 }
 
+fun DerEncodeAlgIdEcdsaWithSha256() -> List[U8] {
+	// OID 1.2.840.10045.4.3.2 (ecdsa-with-SHA256); RFC 5758 §3.2 omits parameters
+	let oid: List[U8] = [
+		0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x04u8, 0x03u8, 0x02u8,
+	]
+	DerWrap(0x30 as U8, oid)
+}
+
+fun DerEncodeAlgIdEcPublicKeyP256() -> List[U8] {
+	// id-ecPublicKey (1.2.840.10045.2.1) + secp256r1 (1.2.840.10045.3.1.7)
+	let ecOid: List[U8] = [0x06u8, 0x07u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8]
+	let p256Oid: List[U8] = [
+		0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8,
+	]
+	DerWrap(0x30 as U8, ConcatBytes(ecOid, p256Oid))
+}
+
 fun DerEncodeNameCn(cn: String) -> List[U8] {
 	// OID 2.5.4.3 -> 06 03 55 04 03
 	let oid: List[U8] = [0x06 as U8, 0x03 as U8, 0x55 as U8, 0x04 as U8, 0x03 as U8]
@@ -141,57 +158,48 @@ pub fun EncodeEd25519Pkcs8Pem(seed: List[U8]) -> String ! String {
 	.Ok(EncodePemBlock("PRIVATE KEY", pkcs8))
 }
 
-/// Builds a standards-compliant self-signed X.509 v3 Ed25519 certificate (DER bytes).
-/// Valid from `2020-01-01T00:00:00Z` to `2049-12-31T23:59:59Z` with `BasicConstraints CA:TRUE`
-/// and optional SAN DNS names and IPv4 addresses.
-pub fun BuildSelfSignedEd25519CertDer(
-	kp: Ed25519KeyPair,
-	cn: String,
-	sanDns: List[String],
-	sanIps: List[String],
-) -> List[U8] ! String {
-	BuildSelfSignedEd25519CertDerWithExtensions(kp, cn, sanDns, sanIps, -1, false, false, -1)
+/// Encodes a 32-byte NIST P-256 private scalar as an unencrypted PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----`).
+pub fun EncodeEcdsaP256Pkcs8Pem(privateKey: List[U8]) -> String ! String {
+	if privateKey.Len() != 32 {
+		return .Err("tls: ecdsa-p256 private key must be 32 bytes")
+	}
+	// Validate scalar is in [1, n-1] before encoding
+	match stdcrypto.EcdsaP256PublicKey(privateKey.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => return .Err("tls: ecdsa-p256: " + e.message)
+	}
+	// RFC 5958 PrivateKeyInfo wrapping RFC 5915 ECPrivateKey (v1, 32-byte privateKey OCTET STRING)
+	let ecPrivInner: List[U8] = [0x02u8, 0x01u8, 0x01u8, 0x04u8, 0x20u8]
+	ecPrivInner.AppendAll(privateKey)
+	let ecPrivSeq = DerWrap(0x30u8, ecPrivInner)
+	let pkcs8Body: List[U8] = [0x02u8, 0x01u8, 0x00u8]
+	AppendBytes(pkcs8Body, DerEncodeAlgIdEcPublicKeyP256())
+	AppendBytes(pkcs8Body, DerWrap(0x04u8, ecPrivSeq))
+	let pkcs8 = DerWrap(0x30u8, pkcs8Body)
+	let pem = EncodePemBlock("PRIVATE KEY", pkcs8)
+	stdcrypto.Zeroize(ecPrivInner.AsSlice())
+	stdcrypto.Zeroize(ecPrivSeq.AsSlice())
+	stdcrypto.Zeroize(pkcs8Body.AsSlice())
+	stdcrypto.Zeroize(pkcs8.AsSlice())
+	.Ok(pem)
 }
 
-/// Builds a self-signed X.509 v3 Ed25519 certificate with optional KeyUsage bits, EKU serverAuth/clientAuth,
-/// and BasicConstraints pathLenConstraint (`-1` omits the field/extension flags false).
-pub fun BuildSelfSignedEd25519CertDerWithExtensions(
-	kp: Ed25519KeyPair,
-	cn: String,
-	sanDns: List[String],
-	sanIps: List[String],
-	keyUsageBits: I64,
-	ekuServerAuth: Bool,
-	ekuClientAuth: Bool,
-	pathLen: I64,
-) -> List[U8] ! String {
-	BuildSignedEd25519CertDer(
-		kp,
-		cn,
-		kp.publicKey,
-		cn,
-		"20200101000000Z",
-		"20491231235959Z",
-		true,
-		sanDns,
-		sanIps,
-		keyUsageBits,
-		ekuServerAuth,
-		ekuClientAuth,
-		pathLen,
-	)
+fun DerEncodeRfc5280Time(utcStr: String) -> List[U8] {
+	// RFC 5280 §4.1.2.5: dates through 2049 use UTCTime (YYMMDDHHMMSSZ); 2050+ use GeneralizedTime.
+	if utcStr.Len() == 15 && utcStr.ByteAt(14) == b'Z' {
+		let c0 = utcStr.ByteAt(0)
+		let c1 = utcStr.ByteAt(1)
+		let c2 = utcStr.ByteAt(2)
+		let is1950To1999 = c0 == b'1' && c1 == b'9' && c2 >= b'5' && c2 <= b'9'
+		let is2000To2049 = c0 == b'2' && c1 == b'0' && c2 >= b'0' && c2 <= b'4'
+		if is1950To1999 || is2000To2049 {
+			return DerWrap(0x17 as U8, StringToBytes(utcStr.Slice(2, 15)))
+		}
+	}
+	DerEncodeGeneralizedTime(utcStr)
 }
 
-/// Builds an X.509 v3 Ed25519 certificate for `subjectPubKey` signed by `issuerKp` (`issuerCn`),
-/// with explicit UTC GeneralizedTime validity (`YYYYMMDDHHMMSSZ`), BasicConstraints `isCa`,
-/// optional KeyUsage bits, EKU `serverAuth`/`clientAuth`, SAN DNS/IPv4 entries, and `pathLen`.
-pub fun BuildSignedEd25519CertDer(
-	issuerKp: Ed25519KeyPair,
-	issuerCn: String,
-	subjectPubKey: List[U8],
-	subjectCn: String,
-	notBeforeUtc: String,
-	notAfterUtc: String,
+fun BuildX509ExtensionsDer(
 	isCa: Bool,
 	sanDns: List[String],
 	sanIps: List[String],
@@ -200,31 +208,6 @@ pub fun BuildSignedEd25519CertDer(
 	ekuClientAuth: Bool,
 	pathLen: I64,
 ) -> List[U8] ! String {
-	if subjectPubKey.Len() != 32 {
-		return .Err("tls: subject Ed25519 public key must be 32 bytes")
-	}
-	let tbsContent: List[U8] = []
-
-	// [0] EXPLICIT version v3 (INTEGER 2)
-	AppendBytes(tbsContent, DerWrap(0xA0 as U8, DerEncodeInteger([2 as U8])))
-	// serialNumber INTEGER 1 (or 2 for leaf)
-	let serialByte: U8 = if isCa { 1 as U8 } else { 2 as U8 }
-	AppendBytes(tbsContent, DerEncodeInteger([serialByte]))
-	// signature AlgorithmIdentifier (Ed25519)
-	let edAlg = DerEncodeAlgIdEd25519()
-	AppendBytes(tbsContent, edAlg)
-	// issuer Name
-	AppendBytes(tbsContent, DerEncodeNameCn(issuerCn))
-	// validity SEQUENCE { GeneralizedTime, GeneralizedTime }
-	let valContent = ConcatBytes(DerEncodeGeneralizedTime(notBeforeUtc), DerEncodeGeneralizedTime(notAfterUtc))
-	AppendBytes(tbsContent, DerWrap(0x30 as U8, valContent))
-	// subject Name
-	AppendBytes(tbsContent, DerEncodeNameCn(subjectCn))
-	// subjectPublicKeyInfo
-	let spki = DerWrap(0x30 as U8, ConcatBytes(edAlg, DerEncodeBitString(subjectPubKey)))
-	AppendBytes(tbsContent, spki)
-
-	// Extensions [3] EXPLICIT SEQUENCE OF Extension
 	let extsContent: List[U8] = []
 	// BasicConstraints (2.5.29.19), critical=TRUE
 	let bcOid: List[U8] = [0x06 as U8, 0x03 as U8, 0x55 as U8, 0x1D as U8, 0x13 as U8]
@@ -322,7 +305,94 @@ pub fun BuildSignedEd25519CertDer(
 		AppendBytes(extsContent, DerWrap(0x30 as U8, ConcatBytes(sanOid, sanVal)))
 	}
 
-	AppendBytes(tbsContent, DerWrap(0xA3 as U8, DerWrap(0x30 as U8, extsContent)))
+	.Ok(DerWrap(0xA3 as U8, DerWrap(0x30 as U8, extsContent)))
+}
+
+/// Builds a standards-compliant self-signed X.509 v3 Ed25519 certificate (DER bytes).
+/// Valid from `2020-01-01T00:00:00Z` to `2049-12-31T23:59:59Z` with `BasicConstraints CA:TRUE`
+/// and optional SAN DNS names and IPv4 addresses.
+pub fun BuildSelfSignedEd25519CertDer(
+	kp: Ed25519KeyPair,
+	cn: String,
+	sanDns: List[String],
+	sanIps: List[String],
+) -> List[U8] ! String {
+	BuildSelfSignedEd25519CertDerWithExtensions(kp, cn, sanDns, sanIps, -1, false, false, -1)
+}
+
+/// Builds a self-signed X.509 v3 Ed25519 certificate with optional KeyUsage bits, EKU serverAuth/clientAuth,
+/// and BasicConstraints pathLenConstraint (`-1` omits the field/extension flags false).
+pub fun BuildSelfSignedEd25519CertDerWithExtensions(
+	kp: Ed25519KeyPair,
+	cn: String,
+	sanDns: List[String],
+	sanIps: List[String],
+	keyUsageBits: I64,
+	ekuServerAuth: Bool,
+	ekuClientAuth: Bool,
+	pathLen: I64,
+) -> List[U8] ! String {
+	BuildSignedEd25519CertDer(
+		kp,
+		cn,
+		kp.publicKey,
+		cn,
+		"20200101000000Z",
+		"20491231235959Z",
+		true,
+		sanDns,
+		sanIps,
+		keyUsageBits,
+		ekuServerAuth,
+		ekuClientAuth,
+		pathLen,
+	)
+}
+
+/// Builds an X.509 v3 Ed25519 certificate for `subjectPubKey` signed by `issuerKp` (`issuerCn`),
+/// with explicit UTC GeneralizedTime validity (`YYYYMMDDHHMMSSZ`), BasicConstraints `isCa`,
+/// optional KeyUsage bits, EKU `serverAuth`/`clientAuth`, SAN DNS/IPv4 entries, and `pathLen`.
+pub fun BuildSignedEd25519CertDer(
+	issuerKp: Ed25519KeyPair,
+	issuerCn: String,
+	subjectPubKey: List[U8],
+	subjectCn: String,
+	notBeforeUtc: String,
+	notAfterUtc: String,
+	isCa: Bool,
+	sanDns: List[String],
+	sanIps: List[String],
+	keyUsageBits: I64,
+	ekuServerAuth: Bool,
+	ekuClientAuth: Bool,
+	pathLen: I64,
+) -> List[U8] ! String {
+	if subjectPubKey.Len() != 32 {
+		return .Err("tls: subject Ed25519 public key must be 32 bytes")
+	}
+	let tbsContent: List[U8] = []
+
+	// [0] EXPLICIT version v3 (INTEGER 2)
+	AppendBytes(tbsContent, DerWrap(0xA0 as U8, DerEncodeInteger([2 as U8])))
+	// serialNumber INTEGER 1 (or 2 for leaf)
+	let serialByte: U8 = if isCa { 1 as U8 } else { 2 as U8 }
+	AppendBytes(tbsContent, DerEncodeInteger([serialByte]))
+	// signature AlgorithmIdentifier (Ed25519)
+	let edAlg = DerEncodeAlgIdEd25519()
+	AppendBytes(tbsContent, edAlg)
+	// issuer Name
+	AppendBytes(tbsContent, DerEncodeNameCn(issuerCn))
+	// validity SEQUENCE { GeneralizedTime, GeneralizedTime }
+	let valContent = ConcatBytes(DerEncodeGeneralizedTime(notBeforeUtc), DerEncodeGeneralizedTime(notAfterUtc))
+	AppendBytes(tbsContent, DerWrap(0x30 as U8, valContent))
+	// subject Name
+	AppendBytes(tbsContent, DerEncodeNameCn(subjectCn))
+	// subjectPublicKeyInfo
+	let spki = DerWrap(0x30 as U8, ConcatBytes(edAlg, DerEncodeBitString(subjectPubKey)))
+	AppendBytes(tbsContent, spki)
+
+	let extsDer = try BuildX509ExtensionsDer(isCa, sanDns, sanIps, keyUsageBits, ekuServerAuth, ekuClientAuth, pathLen)
+	AppendBytes(tbsContent, extsDer)
 
 	let tbsDer = DerWrap(0x30 as U8, tbsContent)
 	let sig = try Ed25519Sign(issuerKp.seed, tbsDer)
@@ -330,6 +400,103 @@ pub fun BuildSignedEd25519CertDer(
 	let certContent: List[U8] = []
 	AppendBytes(certContent, tbsDer)
 	AppendBytes(certContent, edAlg)
+	AppendBytes(certContent, DerEncodeBitString(sig))
+	.Ok(DerWrap(0x30 as U8, certContent))
+}
+
+/// Builds a standards-compliant self-signed X.509 v3 ECDSA P-256 (`ecdsa-with-SHA256`) certificate (DER bytes).
+/// Valid from `2020-01-01T00:00:00Z` to `2049-12-31T23:59:59Z` with `BasicConstraints CA:TRUE`
+/// and optional SAN DNS names and IPv4 addresses. Compatible with LibreSSL (macOS curl), OpenSSL, and BoringSSL.
+pub fun BuildSelfSignedEcdsaP256CertDer(
+	kp: EcdsaP256KeyPair,
+	cn: String,
+	sanDns: List[String],
+	sanIps: List[String],
+) -> List[U8] ! String {
+	BuildSelfSignedEcdsaP256CertDerWithExtensions(kp, cn, sanDns, sanIps, -1, false, false, -1)
+}
+
+/// Builds a self-signed X.509 v3 ECDSA P-256 certificate with optional KeyUsage bits, EKU serverAuth/clientAuth,
+/// and BasicConstraints pathLenConstraint (`-1` omits the field/extension flags false).
+pub fun BuildSelfSignedEcdsaP256CertDerWithExtensions(
+	kp: EcdsaP256KeyPair,
+	cn: String,
+	sanDns: List[String],
+	sanIps: List[String],
+	keyUsageBits: I64,
+	ekuServerAuth: Bool,
+	ekuClientAuth: Bool,
+	pathLen: I64,
+) -> List[U8] ! String {
+	BuildSignedEcdsaP256CertDer(
+		kp,
+		cn,
+		kp.publicKey,
+		cn,
+		"20200101000000Z",
+		"20491231235959Z",
+		true,
+		sanDns,
+		sanIps,
+		keyUsageBits,
+		ekuServerAuth,
+		ekuClientAuth,
+		pathLen,
+	)
+}
+
+/// Builds an X.509 v3 ECDSA P-256 (`ecdsa-with-SHA256`) certificate for uncompressed 65-byte `subjectPubKey`
+/// signed by `issuerKp` (`issuerCn`), with RFC 5280 validity encoding, BasicConstraints `isCa`,
+/// optional KeyUsage bits, EKU `serverAuth`/`clientAuth`, SAN DNS/IPv4 entries, and `pathLen`.
+pub fun BuildSignedEcdsaP256CertDer(
+	issuerKp: EcdsaP256KeyPair,
+	issuerCn: String,
+	subjectPubKey: List[U8],
+	subjectCn: String,
+	notBeforeUtc: String,
+	notAfterUtc: String,
+	isCa: Bool,
+	sanDns: List[String],
+	sanIps: List[String],
+	keyUsageBits: I64,
+	ekuServerAuth: Bool,
+	ekuClientAuth: Bool,
+	pathLen: I64,
+) -> List[U8] ! String {
+	if subjectPubKey.Len() != 65 || subjectPubKey[0] != 0x04u8 {
+		return .Err("tls: subject ECDSA P-256 public key must be 65-byte uncompressed SEC1 point")
+	}
+	let tbsContent: List[U8] = []
+
+	// [0] EXPLICIT version v3 (INTEGER 2)
+	AppendBytes(tbsContent, DerWrap(0xA0 as U8, DerEncodeInteger([2 as U8])))
+	// serialNumber INTEGER 1 (or 2 for leaf)
+	let serialByte: U8 = if isCa { 1 as U8 } else { 2 as U8 }
+	AppendBytes(tbsContent, DerEncodeInteger([serialByte]))
+	// signature AlgorithmIdentifier (ecdsa-with-SHA256)
+	let sigAlg = DerEncodeAlgIdEcdsaWithSha256()
+	AppendBytes(tbsContent, sigAlg)
+	// issuer Name
+	AppendBytes(tbsContent, DerEncodeNameCn(issuerCn))
+	// validity SEQUENCE { Time, Time }
+	let valContent = ConcatBytes(DerEncodeRfc5280Time(notBeforeUtc), DerEncodeRfc5280Time(notAfterUtc))
+	AppendBytes(tbsContent, DerWrap(0x30 as U8, valContent))
+	// subject Name
+	AppendBytes(tbsContent, DerEncodeNameCn(subjectCn))
+	// subjectPublicKeyInfo (id-ecPublicKey + secp256r1)
+	let spkiAlg = DerEncodeAlgIdEcPublicKeyP256()
+	let spki = DerWrap(0x30 as U8, ConcatBytes(spkiAlg, DerEncodeBitString(subjectPubKey)))
+	AppendBytes(tbsContent, spki)
+
+	let extsDer = try BuildX509ExtensionsDer(isCa, sanDns, sanIps, keyUsageBits, ekuServerAuth, ekuClientAuth, pathLen)
+	AppendBytes(tbsContent, extsDer)
+
+	let tbsDer = DerWrap(0x30 as U8, tbsContent)
+	let sig = try EcdsaP256SignSha256(issuerKp.privateKey, tbsDer)
+
+	let certContent: List[U8] = []
+	AppendBytes(certContent, tbsDer)
+	AppendBytes(certContent, sigAlg)
 	AppendBytes(certContent, DerEncodeBitString(sig))
 	.Ok(DerWrap(0x30 as U8, certContent))
 }

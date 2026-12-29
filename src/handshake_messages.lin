@@ -446,20 +446,21 @@ pub fun BuildCertificateVerifyWithPrivateKey(
 	transcriptHash: List[U8],
 	allowedSchemes: List[I64],
 ) -> List[U8] ! String {
+	let role = if isServer { "server" } else { "client" }
 	let content = BuildCertificateVerifyContent(isServer, transcriptHash)
 	var scheme: I64 = 0
 	var sig: List[U8] = []
 	match privKey {
 		.Ed25519(seedArr) => {
 			if !SchemeAllowed(allowedSchemes, SIG_ED25519) {
-				return .Err("tls: handshake_failure: peer does not permit Ed25519 client signature")
+				return .Err("tls: handshake_failure: peer does not permit Ed25519 " + role + " signature")
 			}
 			scheme = SIG_ED25519
 			sig = Array64ToList(stdcrypto.Ed25519Sign(seedArr, content.AsSlice()))
 		}
 		.EcP256(d32) => {
 			if !SchemeAllowed(allowedSchemes, SIG_ECDSA_SECP256R1_SHA256) {
-				return .Err("tls: handshake_failure: peer does not permit ECDSA P-256 SHA-256 client signature")
+				return .Err("tls: handshake_failure: peer does not permit ECDSA P-256 SHA-256 " + role + " signature")
 			}
 			scheme = SIG_ECDSA_SECP256R1_SHA256
 			sig = match stdcrypto.EcdsaP256SignSha256(d32.AsSlice(), content.AsSlice()) {
@@ -473,7 +474,7 @@ pub fun BuildCertificateVerifyWithPrivateKey(
 			} else if SchemeAllowed(allowedSchemes, SIG_RSA_PSS_PSS_SHA256) {
 				scheme = SIG_RSA_PSS_PSS_SHA256
 			} else {
-				return .Err("tls: handshake_failure: peer does not permit RSA-PSS SHA-256 client signature")
+				return .Err("tls: handshake_failure: peer does not permit RSA-PSS SHA-256 " + role + " signature")
 			}
 			let salt = try TlsRandomBytes(32)
 			let blind = try TlsRandomBytes(32)
@@ -493,7 +494,7 @@ pub fun BuildCertificateVerifyWithPrivateKey(
 	.Ok(out)
 }
 
-/// Builds a TLS 1.3 `CertificateVerify` handshake message signed with Ed25519.
+/// Builds a TLS 1.3 `CertificateVerify` handshake message signed with Ed25519 (`0x0807`).
 pub fun BuildCertificateVerifyEd25519(
 	ed25519Seed: List[U8],
 	isServer: Bool,
@@ -509,6 +510,124 @@ pub fun BuildCertificateVerifyEd25519(
 	PushBeU16(out, sig.Len())
 	out.AppendAll(sig)
 	.Ok(out)
+}
+
+/// Builds a TLS 1.3 `CertificateVerify` handshake message signed with ECDSA P-256 SHA-256 (`0x0403`).
+pub fun BuildCertificateVerifyEcdsaP256(
+	ecdsaP256PrivKey: List[U8],
+	isServer: Bool,
+	transcriptHash: List[U8],
+) -> List[U8] ! String {
+	let content = BuildCertificateVerifyContent(isServer, transcriptHash)
+	let sig = try EcdsaP256SignSha256(ecdsaP256PrivKey, content)
+	let bodyLen = 4 + sig.Len()
+	let out = List[U8].WithCapacity(4 + bodyLen)
+	out.Push(HS_CERTIFICATE_VERIFY)
+	PushBeU24(out, bodyLen)
+	PushBeU16(out, SIG_ECDSA_SECP256R1_SHA256)
+	PushBeU16(out, sig.Len())
+	out.AppendAll(sig)
+	.Ok(out)
+}
+
+/// A selected server certificate chain paired with the negotiated TLS 1.3 signature scheme.
+pub struct SelectedServerCert {
+	pub cert: TlsServerCertificate
+	pub scheme: I64
+}
+
+/// Validates a single `TlsServerCertificate` (non-empty DER chain, unambiguous 32-byte Ed25519
+/// or ECDSA P-256 private key, and leaf public key matches the private key), returning its scheme.
+pub fun ValidateServerCertificate(cert: TlsServerCertificate) -> I64 ! String {
+	if cert.certChainDer.Len() == 0 {
+		return .Err("tls: invalid config: server certificate chain is empty")
+	}
+	let scheme = match cert.SignatureScheme() {
+		.Some(s) => s
+		.None => return .Err("tls: invalid config: server certificate must configure exactly one 32-byte Ed25519 seed or ECDSA P-256 private key")
+	}
+	let leaf = try ParseX509Der(cert.certChainDer[0])
+	if scheme == SIG_ED25519 {
+		let seedArr = match ListToArray32(cert.ed25519Seed) {
+			.Some(v) => v
+			.None => return .Err("tls: invalid config: Ed25519 seed must be 32 bytes")
+		}
+		let pk = stdcrypto.PrivateKey.Ed25519(seedArr)
+		defer {
+			pk.Zeroize()
+		}
+		try ValidateLeafCertMatchesPrivateKey(leaf, pk)
+		return .Ok(SIG_ED25519)
+	}
+	let dArr = match ListToArray32(cert.ecdsaP256PrivateKey) {
+		.Some(v) => v
+		.None => return .Err("tls: invalid config: ECDSA P-256 private key must be 32 bytes")
+	}
+	let pk = stdcrypto.PrivateKey.EcP256(dArr)
+	defer {
+		pk.Zeroize()
+	}
+	try ValidateLeafCertMatchesPrivateKey(leaf, pk)
+	.Ok(SIG_ECDSA_SECP256R1_SHA256)
+}
+
+/// Collects and validates all configured server certificates from `config` (primary + `extraCertificates`).
+pub fun CollectServerCertificates(config: TlsServerConfig) -> List[TlsServerCertificate] ! String {
+	let certs: List[TlsServerCertificate] = []
+	let hasPrimary = config.certChainDer.Len() > 0 || config.ed25519Seed.Len() > 0 ||
+		config.ecdsaP256PrivateKey.Len() > 0
+	if hasPrimary {
+		let primary = TlsServerCertificate{
+			certChainDer: config.certChainDer
+			ed25519Seed: config.ed25519Seed
+			ecdsaP256PrivateKey: config.ecdsaP256PrivateKey
+		}
+		_ = try ValidateServerCertificate(primary)
+		certs.Push(primary)
+	}
+	for extra in config.extraCertificates {
+		_ = try ValidateServerCertificate(extra)
+		certs.Push(extra)
+	}
+	if certs.Len() == 0 {
+		return .Err("tls: server config missing certificate chain or private key")
+	}
+	.Ok(certs)
+}
+
+/// Selects the best server certificate and TLS 1.3 signature scheme matching the client's
+/// `signature_algorithms` extension (RFC 8446 §4.2.3, descending client preference order).
+pub fun SelectServerCertificate(
+	certs: List[TlsServerCertificate],
+	clientSigAlgs: List[I64],
+) -> SelectedServerCert ! String {
+	if certs.Len() == 0 {
+		return .Err("tls: server config missing certificate chain or private key")
+	}
+	if clientSigAlgs.Len() == 0 {
+		return .Err("tls: missing_extension: ClientHello missing signature_algorithms")
+	}
+	for offered in clientSigAlgs {
+		for cert in certs {
+			if let .Some(scheme) = cert.SignatureScheme() {
+				if scheme == offered {
+					return .Ok(SelectedServerCert{ cert: cert; scheme: scheme })
+				}
+			}
+		}
+	}
+	.Err("tls: handshake_failure: no mutually supported signature algorithm")
+}
+
+/// Builds the server's TLS 1.3 `CertificateVerify` message for `selected` over `transcriptHash`.
+pub fun BuildServerCertificateVerify(selected: SelectedServerCert, transcriptHash: List[U8]) -> List[U8] ! String {
+	if selected.scheme == SIG_ECDSA_SECP256R1_SHA256 {
+		return BuildCertificateVerifyEcdsaP256(selected.cert.ecdsaP256PrivateKey, true, transcriptHash)
+	}
+	if selected.scheme == SIG_ED25519 {
+		return BuildCertificateVerifyEd25519(selected.cert.ed25519Seed, true, transcriptHash)
+	}
+	.Err("tls: internal_error: unsupported server signature scheme")
 }
 
 /// Verifies a peer's `CertificateVerify` handshake body against `leafCert.publicKey` and `transcriptHash`.

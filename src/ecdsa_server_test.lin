@@ -1,0 +1,827 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.net
+import std.testing
+
+@Test
+fun TestEcdsaP256KeyGenCertBuilderAndPemRoundTrip(t: ^testing.Test) {
+	var caKp = match EcdsaP256GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("EcdsaP256GenerateKey CA failed: " + e)
+			return
+		}
+	}
+	defer {
+		caKp.Zeroize()
+	}
+	t.Equal(caKp.privateKey.Len(), 32)
+	t.Equal(caKp.publicKey.Len(), 65)
+	t.Equal(caKp.publicKey[0], 0x04u8)
+
+	let caDer = match BuildSignedEcdsaP256CertDer(
+		caKp,
+		"Lin Test P-256 Root CA",
+		caKp.publicKey,
+		"Lin Test P-256 Root CA",
+		"20200101000000Z",
+		"20491231235959Z",
+		true,
+		[],
+		[],
+		33,
+		false,
+		false,
+		1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("BuildSignedEcdsaP256CertDer CA failed: " + e)
+			return
+		}
+	}
+	let caCert = match ParseX509Der(caDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ParseX509Der CA failed: " + e)
+			return
+		}
+	}
+	t.Equal(caCert.sigAlgOid, "1.2.840.10045.4.3.2")
+	t.Assert(VerifyCertSignature(caCert, caCert), "self-signed P-256 CA signature must verify")
+
+	var leafKp = match EcdsaP256GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("EcdsaP256GenerateKey leaf failed: " + e)
+			return
+		}
+	}
+	defer {
+		leafKp.Zeroize()
+	}
+	let leafDer = match BuildSignedEcdsaP256CertDer(
+		caKp,
+		"Lin Test P-256 Root CA",
+		leafKp.publicKey,
+		"localhost",
+		"20200101000000Z",
+		"20491231235959Z",
+		false,
+		["localhost"],
+		["127.0.0.1"],
+		1,
+		true,
+		false,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("BuildSignedEcdsaP256CertDer leaf failed: " + e)
+			return
+		}
+	}
+	let leafCert = match ParseX509Der(leafDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ParseX509Der leaf failed: " + e)
+			return
+		}
+	}
+	match leafCert.publicKey {
+		.EcdsaP256(pk) => t.Assert(pk.AsSlice() == leafKp.publicKey.AsSlice())
+		_ => t.Fail("expected EcdsaP256 public key in leaf cert")
+	}
+	t.Assert(VerifyCertSignature(leafCert, caCert), "CA-signed P-256 leaf signature must verify")
+	t.Assert(
+		VerifyCertificateChain([leafCert], [caCert], "localhost", 1735689600).IsOk(),
+		"P-256 certificate chain must verify for localhost",
+	)
+	t.Assert(
+		VerifyCertificateChain([leafCert], [caCert], "127.0.0.1", 1735689600).IsOk(),
+		"P-256 certificate chain must verify for 127.0.0.1",
+	)
+
+	// PKCS#8 PEM encode/decode round-trip + TlsServerConfig.FromEcdsaP256Pem / FromPem
+	let leafKeyPem = match EncodeEcdsaP256Pkcs8Pem(leafKp.privateKey) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("EncodeEcdsaP256Pkcs8Pem failed: " + e)
+			return
+		}
+	}
+	let decodedPriv = match ParseEcdsaP256PrivateKeyPem(leafKeyPem) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("ParseEcdsaP256PrivateKeyPem failed: " + e)
+			return
+		}
+	}
+	t.Assert(decodedPriv.AsSlice() == leafKp.privateKey.AsSlice())
+
+	let leafCertPem = EncodePemBlock("CERTIFICATE", leafDer)
+	let cfgP256 = match TlsServerConfig.FromEcdsaP256Pem(leafCertPem, leafKeyPem) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("TlsServerConfig.FromEcdsaP256Pem failed: " + e)
+			return
+		}
+	}
+	t.Equal(cfgP256.certChainDer.Len(), 1)
+	t.Equal(cfgP256.ecdsaP256PrivateKey.Len(), 32)
+	t.Equal(cfgP256.ed25519Seed.Len(), 0)
+
+	let cfgAuto = match TlsServerConfig.FromPem(leafCertPem, leafKeyPem) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("TlsServerConfig.FromPem failed: " + e)
+			return
+		}
+	}
+	t.Equal(cfgAuto.ecdsaP256PrivateKey.Len(), 32)
+
+	// Fail-closed negative checks: mismatched P-256 key, wrong key algorithm, invalid scalar
+	let caKeyPem = match EncodeEcdsaP256Pkcs8Pem(caKp.privateKey) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("EncodeEcdsaP256Pkcs8Pem CA failed: " + e)
+			return
+		}
+	}
+	t.Assert(
+		TlsServerConfig.FromEcdsaP256Pem(leafCertPem, caKeyPem).IsErr(),
+		"mismatched P-256 cert and private key must fail closed",
+	)
+	let edKp = match Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let edKeyPem = match EncodeEd25519Pkcs8Pem(edKp.seed) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(
+		TlsServerConfig.FromEcdsaP256Pem(leafCertPem, edKeyPem).IsErr(),
+		"Ed25519 key with P-256 cert must fail closed",
+	)
+	t.Assert(
+		TlsServerConfig.FromPem(leafCertPem, edKeyPem).IsErr(),
+		"FromPem with mismatched key type must fail closed",
+	)
+	t.Assert(EncodeEcdsaP256Pkcs8Pem(ZeroBytes(32)).IsErr(), "all-zero P-256 scalar must be rejected")
+}
+
+@Test
+fun TestEcdsaP256CertificateVerifySignAndTamperRejection(t: ^testing.Test) {
+	var kp = match EcdsaP256GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	defer {
+		kp.Zeroize()
+	}
+	let certDer = match BuildSelfSignedEcdsaP256CertDer(kp, "localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let leaf = match ParseX509Der(certDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	let txHash = Sha256(StringToBytes("ecdsa-p256-server-cv-transcript"))
+	let cvRaw = match BuildCertificateVerifyEcdsaP256(kp.privateKey, true, txHash) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("BuildCertificateVerifyEcdsaP256 failed: " + e)
+			return
+		}
+	}
+	t.Equal(cvRaw[0], HS_CERTIFICATE_VERIFY)
+	let cvBody = SliceBytes(cvRaw, 4, cvRaw.Len())
+	t.Equal(ReadBeU16(cvBody, 0), SIG_ECDSA_SECP256R1_SHA256)
+
+	// Valid server CertificateVerify must verify
+	t.Assert(VerifyCertificateVerifyMessage(cvBody, leaf, true, txHash).IsOk())
+
+	// Negative 1: flipped signature bit MUST fail closed
+	let flipped = CloneBytes(cvBody)
+	let lastIdx = flipped.Len() - 1
+	flipped.Set(lastIdx, flipped[lastIdx] ^ 0x01u8)
+	t.Assert(VerifyCertificateVerifyMessage(flipped, leaf, true, txHash).IsErr())
+
+	// Negative 2: truncated signature MUST fail closed
+	let truncated = SliceBytes(cvBody, 0, cvBody.Len() - 2)
+	t.Assert(VerifyCertificateVerifyMessage(truncated, leaf, true, txHash).IsErr())
+
+	// Negative 3: server/client context separation MUST hold
+	t.Assert(VerifyCertificateVerifyMessage(cvBody, leaf, false, txHash).IsErr())
+
+	// Negative 4: wrong transcript hash MUST fail closed
+	let wrongHash = Sha256(StringToBytes("ecdsa-p256-server-cv-transcript-tampered"))
+	t.Assert(VerifyCertificateVerifyMessage(cvBody, leaf, true, wrongHash).IsErr())
+
+	// Negative 5: mismatched signature scheme header (Ed25519 0x0807 for P-256 cert) MUST fail closed
+	let wrongScheme = CloneBytes(cvBody)
+	wrongScheme.Set(0, 0x08u8)
+	wrongScheme.Set(1, 0x07u8)
+	t.Assert(VerifyCertificateVerifyMessage(wrongScheme, leaf, true, txHash).IsErr())
+
+	// Negative 6: different P-256 leaf public key MUST fail closed
+	var otherKp = match EcdsaP256GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	defer {
+		otherKp.Zeroize()
+	}
+	let otherDer = match BuildSelfSignedEcdsaP256CertDer(otherKp, "localhost", ["localhost"], []) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let otherLeaf = match ParseX509Der(otherDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(VerifyCertificateVerifyMessage(cvBody, otherLeaf, true, txHash).IsErr())
+}
+
+@Test
+fun TestServerCertificateSelectionFromSignatureAlgorithms(t: ^testing.Test) {
+	let p256Cfg = match TlsServerConfig.SelfSignedEcdsaP256("localhost", ["localhost"], []) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let p256Certs = match CollectServerCertificates(p256Cfg) {
+		.Ok(cs) => cs
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(p256Certs.Len(), 1)
+
+	// Single P-256 server selects 0x0403 when client advertises it (including LibreSSL order)
+	let selLibre = match SelectServerCertificate(p256Certs, [SIG_ECDSA_SECP256R1_SHA256, SIG_RSA_PSS_RSAE_SHA256]) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("expected P-256 selection: " + e)
+			return
+		}
+	}
+	t.Equal(selLibre.scheme, SIG_ECDSA_SECP256R1_SHA256)
+
+	// Single P-256 server fails closed when client only offers Ed25519
+	match SelectServerCertificate(p256Certs, [SIG_ED25519]) {
+		.Ok(_) => t.Fail("expected handshake_failure when client only offers Ed25519")
+		.Err(e) => t.Assert(e.Contains("handshake_failure"))
+	}
+
+	// Missing signature_algorithms fails closed with missing_extension
+	let emptySigAlgs: List[I64] = []
+	match SelectServerCertificate(p256Certs, emptySigAlgs) {
+		.Ok(_) => t.Fail("expected missing_extension on empty signature_algorithms")
+		.Err(e) => t.Assert(e.Contains("missing_extension"))
+	}
+
+	// Dual-cert server (ECDSA P-256 + Ed25519) selects dynamically from client signature_algorithms
+	let dualCfg = match TlsServerConfig.SelfSignedDual("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let dualCerts = match CollectServerCertificates(dualCfg) {
+		.Ok(cs) => cs
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(dualCerts.Len(), 2)
+
+	let selDualP256Only = match SelectServerCertificate(dualCerts, [SIG_ECDSA_SECP256R1_SHA256, SIG_RSA_PSS_RSAE_SHA256]) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(selDualP256Only.scheme, SIG_ECDSA_SECP256R1_SHA256)
+
+	let selDualEdOnly = match SelectServerCertificate(dualCerts, [SIG_ED25519]) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(selDualEdOnly.scheme, SIG_ED25519)
+
+	// Honors client preference order when both schemes are offered
+	let selPreferEd = match SelectServerCertificate(dualCerts, [SIG_ED25519, SIG_ECDSA_SECP256R1_SHA256]) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(selPreferEd.scheme, SIG_ED25519)
+
+	let selPreferP256 = match SelectServerCertificate(dualCerts, [SIG_ECDSA_SECP256R1_SHA256, SIG_ED25519]) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(selPreferP256.scheme, SIG_ECDSA_SECP256R1_SHA256)
+
+	// Disjoint client signature_algorithms fails closed
+	match SelectServerCertificate(dualCerts, [SIG_RSA_PSS_RSAE_SHA256, SIG_RSA_PSS_RSAE_SHA384]) {
+		.Ok(_) => t.Fail("expected handshake_failure for unsupported RSA-only client")
+		.Err(e) => t.Assert(e.Contains("handshake_failure"))
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestLoopbackEcdsaP256ServerHandshakeAndPqcHybrid(t: ^testing.Test) {
+	// 1. Self-signed ECDSA P-256 server + PQ hybrid X25519MLKEM768 client
+	let srvCfg = match TlsServerConfig.SelfSignedEcdsaP256("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let srvCertPem = EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+
+	var l1 = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	defer {
+		l1.Close()
+	}
+	let port1 = l1.Port() as I64
+	let srvTask1 = spawn {
+		var tcp = match l1.Accept() {
+			.Ok(p) => p
+			.Err(e) => return "accept-err:" + e.ToString()
+		}
+		var stream = match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => s
+			.Err(e) => {
+				tcp.Close()
+				return "tls-err:" + e
+			}
+		}
+		defer {
+			stream.Close()
+		}
+		let req = match stream.Read(1024) {
+			.Ok(bs) => BytesToString(bs)
+			.Err(e) => return "read-err:" + e
+		}
+		match stream.WriteString("p256-ack:" + req) {
+			.Ok(_) => "ok:" + stream.NegotiatedGroup().Name()
+			.Err(e) => "write-err:" + e
+		}
+	}
+
+	var cliCfg1 = TlsClientConfig.Default()
+	cliCfg1.serverName = "localhost"
+	cliCfg1.enablePostQuantum = true
+	t.Assert(cliCfg1.AddRootCaPem(srvCertPem).IsOk())
+
+	var cli1 = match TlsClient.Connect("127.0.0.1", port1, cliCfg1) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ECDSA P-256 PQ connect failed: " + e)
+			_ = srvTask1.Join()
+			return
+		}
+	}
+	defer {
+		cli1.Close()
+	}
+	t.Equal(cli1.NegotiatedGroup().Name(), "X25519MLKEM768")
+	match cli1.PeerCert() {
+		.Some(cert) => match cert.publicKey {
+			.EcdsaP256(_) => {}
+			_ => t.Fail("expected EcdsaP256 peer certificate")
+		}
+		.None => t.Fail("expected peer certificate")
+	}
+	t.Assert(cli1.WriteString("hello-p256-pq").IsOk())
+	let resp1 = match cli1.Read(1024) {
+		.Ok(bs) => BytesToString(bs)
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(resp1, "p256-ack:hello-p256-pq")
+	t.Equal(srvTask1.Join(), "ok:X25519MLKEM768")
+
+	// 2. LibreSSL-style client (only ecdsa_secp256r1_sha256 + rsa_pss_rsae_sha256, NO Ed25519, X25519)
+	var l2 = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	defer {
+		l2.Close()
+	}
+	let port2 = l2.Port() as I64
+	let srvTask2 = spawn {
+		var tcp = match l2.Accept() {
+			.Ok(p) => p
+			.Err(e) => return "accept-err:" + e.ToString()
+		}
+		var stream = match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => s
+			.Err(e) => {
+				tcp.Close()
+				return "tls-err:" + e
+			}
+		}
+		defer {
+			stream.Close()
+		}
+		let req = match stream.Read(1024) {
+			.Ok(bs) => BytesToString(bs)
+			.Err(e) => return "read-err:" + e
+		}
+		match stream.WriteString("libressl-ack:" + req) {
+			.Ok(_) => "ok:" + stream.NegotiatedGroup().Name()
+			.Err(e) => "write-err:" + e
+		}
+	}
+
+	var cliCfg2 = TlsClientConfig.Default()
+	cliCfg2.serverName = "localhost"
+	cliCfg2.enablePostQuantum = false
+	cliCfg2.clientHelloProfile = .Some(ClientHelloProfile{
+		signatureAlgorithms: [SIG_ECDSA_SECP256R1_SHA256, SIG_RSA_PSS_RSAE_SHA256]
+	})
+	t.Assert(cliCfg2.AddRootCaPem(srvCertPem).IsOk())
+
+	var cli2 = match TlsClient.Connect("127.0.0.1", port2, cliCfg2) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("LibreSSL-style P-256 connect failed: " + e)
+			_ = srvTask2.Join()
+			return
+		}
+	}
+	defer {
+		cli2.Close()
+	}
+	t.Assert(cli2.WriteString("curl-ok").IsOk())
+	let resp2 = match cli2.Read(1024) {
+		.Ok(bs) => BytesToString(bs)
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	t.Equal(resp2, "libressl-ack:curl-ok")
+	t.Equal(srvTask2.Join(), "ok:X25519")
+
+	// 3. Fail-closed: ECDSA P-256-only server MUST reject Ed25519-only client
+	var l3 = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	defer {
+		l3.Close()
+	}
+	let port3 = l3.Port() as I64
+	let srvTask3 = spawn {
+		var tcp = match l3.Accept() {
+			.Ok(p) => p
+			.Err(e) => return "accept-err:" + e.ToString()
+		}
+		match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => {
+				var sm = s
+				sm.Close()
+				"unexpected-ok"
+			}
+			.Err(e) => {
+				tcp.Close()
+				e
+			}
+		}
+	}
+
+	var cliCfg3 = TlsClientConfig.Default()
+	cliCfg3.serverName = "localhost"
+	cliCfg3.enablePostQuantum = false
+	cliCfg3.clientHelloProfile = .Some(ClientHelloProfile{ signatureAlgorithms: [SIG_ED25519] })
+	t.Assert(cliCfg3.AddRootCaPem(srvCertPem).IsOk())
+	match TlsClient.Connect("127.0.0.1", port3, cliCfg3) {
+		.Ok(s) => {
+			var sm = s
+			sm.Close()
+			t.Fail("Ed25519-only client must fail against P-256-only server")
+		}
+		.Err(_) => {}
+	}
+	let srvRes3 = srvTask3.Join()
+	t.Assert(srvRes3.Contains("handshake_failure"), "expected handshake_failure, got: " + srvRes3)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestLoopbackDualCertServerDynamicSelection(t: ^testing.Test) {
+	let dualCfg = match TlsServerConfig.SelfSignedDual("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let p256RootPem = EncodePemBlock("CERTIFICATE", dualCfg.certChainDer[0])
+	let edRootPem = EncodePemBlock("CERTIFICATE", dualCfg.extraCertificates[0].certChainDer[0])
+
+	var listener = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port() as I64
+
+	let srvTask = spawn {
+		var i: I64 = 0
+		for i < 2 {
+			var tcp = match listener.Accept() {
+				.Ok(p) => p
+				.Err(e) => return "accept-err:" + e.ToString()
+			}
+			var stream = match TlsServer.Accept(tcp, dualCfg) {
+				.Ok(s) => s
+				.Err(e) => {
+					tcp.Close()
+					return "tls-err:" + e
+				}
+			}
+			let req = match stream.Read(1024) {
+				.Ok(bs) => BytesToString(bs)
+				.Err(e) => {
+					stream.Close()
+					return "read-err:" + e
+				}
+			}
+			_ = stream.WriteString("dual:" + req)
+			stream.Close()
+			i += 1
+		}
+		"ok"
+	}
+
+	// Conn 1: LibreSSL-style client offering only ECDSA P-256 -> gets P-256 cert
+	var cliP256 = TlsClientConfig.Default()
+	cliP256.serverName = "localhost"
+	cliP256.enablePostQuantum = false
+	cliP256.clientHelloProfile = .Some(ClientHelloProfile{ signatureAlgorithms: [SIG_ECDSA_SECP256R1_SHA256] })
+	t.Assert(cliP256.AddRootCaPem(p256RootPem).IsOk())
+	t.Assert(cliP256.AddRootCaPem(edRootPem).IsOk())
+
+	var s1 = match TlsClient.Connect("127.0.0.1", port, cliP256) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("dual conn 1 (P-256) failed: " + e)
+			_ = srvTask.Join()
+			return
+		}
+	}
+	match s1.PeerCert() {
+		.Some(c) => match c.publicKey {
+			.EcdsaP256(_) => {}
+			_ => t.Fail("dual conn 1 expected EcdsaP256 cert")
+		}
+		.None => t.Fail("dual conn 1 missing peer cert")
+	}
+	t.Assert(s1.WriteString("c1").IsOk())
+	let r1 = match s1.Read(1024) {
+		.Ok(bs) => BytesToString(bs)
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	s1.Close()
+	t.Equal(r1, "dual:c1")
+
+	// Conn 2: Modern PQ client preferring Ed25519 -> gets Ed25519 cert + X25519MLKEM768
+	var cliEd = TlsClientConfig.Default()
+	cliEd.serverName = "localhost"
+	cliEd.enablePostQuantum = true
+	cliEd.clientHelloProfile = .Some(ClientHelloProfile{ signatureAlgorithms: [SIG_ED25519, SIG_ECDSA_SECP256R1_SHA256] })
+	t.Assert(cliEd.AddRootCaPem(p256RootPem).IsOk())
+	t.Assert(cliEd.AddRootCaPem(edRootPem).IsOk())
+
+	var s2 = match TlsClient.Connect("127.0.0.1", port, cliEd) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("dual conn 2 (Ed25519) failed: " + e)
+			_ = srvTask.Join()
+			return
+		}
+	}
+	t.Equal(s2.NegotiatedGroup().Name(), "X25519MLKEM768")
+	match s2.PeerCert() {
+		.Some(c) => match c.publicKey {
+			.Ed25519(_) => {}
+			_ => t.Fail("dual conn 2 expected Ed25519 cert")
+		}
+		.None => t.Fail("dual conn 2 missing peer cert")
+	}
+	t.Assert(s2.WriteString("c2").IsOk())
+	let r2 = match s2.Read(1024) {
+		.Ok(bs) => BytesToString(bs)
+		.Err(e) => {
+			t.Fail(e)
+			""
+		}
+	}
+	s2.Close()
+	t.Equal(r2, "dual:c2")
+
+	t.Equal(srvTask.Join(), "ok")
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestLoopbackEcdsaP256TamperedServerCertificateVerifyRejected(t: ^testing.Test) {
+	// Raw rogue TLS 1.3 server sends a valid P-256 cert + 1-bit tampered 0x0403 CertificateVerify
+	var kp = match EcdsaP256GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	defer {
+		kp.Zeroize()
+	}
+	let certDer = match BuildSelfSignedEcdsaP256CertDer(kp, "localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let certPem = EncodePemBlock("CERTIFICATE", certDer)
+
+	var listener = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port() as I64
+
+	let rogueSrv = spawn {
+		var tcp = match listener.Accept() {
+			.Ok(p) => p
+			.Err(e) => return "accept-err:" + e.ToString()
+		}
+		defer {
+			tcp.Close()
+		}
+		var hsReader = HandshakeReader.New(WireReader.New(tcp))
+		let chMsg = match hsReader.NextMessage() {
+			.Ok(m) => m
+			.Err(e) => return "ch-err:" + e
+		}
+		let ch = match ParseClientHello(chMsg.body) {
+			.Ok(p) => p
+			.Err(e) => return "parse-ch:" + e
+		}
+		let clientX = match FindKeyShare(ch.keyShares, NamedGroup.X25519.Code()) {
+			.Some(ke) => ke
+			.None => return "no-x25519"
+		}
+		let srvKp = match X25519GenerateKey() {
+			.Ok(k) => k
+			.Err(e) => return e
+		}
+		let ss = match X25519SharedSecret(srvKp.privateKey, clientX) {
+			.Ok(s) => s
+			.Err(e) => return e
+		}
+		let suite = CipherSuite.TlsAes128GcmSha256
+		let alg = suite.Hash()
+		let srvRand = match TlsRandomBytes(32) {
+			.Ok(r) => r
+			.Err(e) => return e
+		}
+		var tx = Transcript.New()
+		tx.Update(chMsg.raw)
+		let shMsg = BuildServerHello(srvRand, ch.sessionId, suite, .X25519, srvKp.publicKey)
+		tx.Update(shMsg)
+		_ = SendAllTcp(tcp, EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0303, shMsg))
+		if ch.sessionId.Len() > 0 {
+			_ = SendAllTcp(tcp, EncodePlaintextRecord(CONTENT_CHANGE_CIPHER_SPEC, 0x0303, [1u8]))
+		}
+		var ks = KeySchedule.New(suite)
+		_ = ks.DeriveHandshakeSecrets(ss, tx.CurrentHash(alg))
+		var sHsCipher = match RecordCipher.FromTrafficSecret(suite, ks.serverHandshakeTrafficSecret) {
+			.Ok(c) => c
+			.Err(e) => return e
+		}
+		let eeMsg = BuildEncryptedExtensions("")
+		tx.Update(eeMsg)
+		if let .Ok(r) = sHsCipher.EncryptRecord(CONTENT_HANDSHAKE, eeMsg) {
+			_ = SendAllTcp(tcp, r)
+		}
+		let certMsg = BuildCertificateMessage([certDer])
+		tx.Update(certMsg)
+		if let .Ok(r) = sHsCipher.EncryptRecord(CONTENT_HANDSHAKE, certMsg) {
+			_ = SendAllTcp(tcp, r)
+		}
+		// Sign valid P-256 CertificateVerify, then flip 1 bit in the signature!
+		let cvMsg = match BuildCertificateVerifyEcdsaP256(kp.privateKey, true, tx.CurrentHash(alg)) {
+			.Ok(m) => m
+			.Err(e) => return e
+		}
+		cvMsg.Set(cvMsg.Len() - 1, cvMsg[cvMsg.Len() - 1] ^ 0x01u8)
+		tx.Update(cvMsg)
+		if let .Ok(r) = sHsCipher.EncryptRecord(CONTENT_HANDSHAKE, cvMsg) {
+			_ = SendAllTcp(tcp, r)
+		}
+		let sfVerify = match ComputeFinishedVerifyData(alg, ks.serverHandshakeTrafficSecret, tx.CurrentHash(alg)) {
+			.Ok(v) => v
+			.Err(e) => return e
+		}
+		let sfMsg = BuildFinishedMessage(sfVerify)
+		if let .Ok(r) = sHsCipher.EncryptRecord(CONTENT_HANDSHAKE, sfMsg) {
+			_ = SendAllTcp(tcp, r)
+		}
+		"sent-tampered-cv"
+	}
+
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.serverName = "localhost"
+	cliCfg.enablePostQuantum = false
+	t.Assert(cliCfg.AddRootCaPem(certPem).IsOk())
+
+	match TlsClient.Connect("127.0.0.1", port, cliCfg) {
+		.Ok(s) => {
+			var sm = s
+			sm.Close()
+			t.Fail("TlsClient MUST reject tampered ECDSA P-256 server CertificateVerify")
+		}
+		.Err(e) => t.Assert(e.Contains("decrypt_error"), "expected decrypt_error, got: " + e)
+	}
+	t.Equal(rogueSrv.Join(), "sent-tampered-cv")
+}

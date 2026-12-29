@@ -1,6 +1,7 @@
 //! Target-independent RFC 8446 TLS 1.3 handshake wire codecs, message parsers,
 //! configuration types, HelloRetryRequest detection, and CertificateVerify signing/verification.
 
+import std.crypto as stdcrypto
 import std.rand
 
 /// TLS 1.3 handshake message type codes (RFC 8446 §4).
@@ -59,6 +60,8 @@ pub struct ClientHelloProfile {
 	pub extraCipherSuiteCodes: List[I64] = []
 	/// Optional extra custom TLS extensions placed via `extensionOrder` or appended at the end.
 	pub extraExtensions: List[TlsExtension] = []
+	/// Optional override for ClientHello `signature_algorithms` wire codepoints (empty uses RFC 8446 defaults).
+	pub signatureAlgorithms: List[I64] = []
 }
 
 def ClientHelloProfile {
@@ -145,6 +148,116 @@ def TlsClientConfig {
 	}
 }
 
+/// A server X.509 certificate chain paired with its private key material (Ed25519 or ECDSA P-256).
+pub struct TlsServerCertificate {
+	/// DER-encoded certificate chain (leaf certificate first).
+	pub certChainDer: List[List[U8]]
+	/// 32-byte Ed25519 private key seed (empty for non-Ed25519 certificates).
+	pub ed25519Seed: List[U8] = []
+	/// 32-byte NIST P-256 private scalar (empty for non-ECDSA P-256 certificates).
+	pub ecdsaP256PrivateKey: List[U8] = []
+}
+
+def TlsServerCertificate {
+	/// Parses a PEM certificate chain and PEM private key (Ed25519 PKCS#8 or ECDSA P-256 PKCS#8/SEC1),
+	/// verifying that the leaf certificate matches the private key.
+	pub fun FromPem(certPem: String, keyPem: String) -> TlsServerCertificate ! String {
+		let certs = try ParseX509PemBundle(certPem)
+		let parsedKey = match stdcrypto.PrivateKey.ParsePem(keyPem.Bytes()) {
+			.Ok(k) => k
+			.Err(e) => return .Err("tls: invalid config: invalid server key PEM: " + e.message)
+		}
+		defer {
+			parsedKey.Zeroize()
+		}
+		try ValidateLeafCertMatchesPrivateKey(certs[0], parsedKey)
+		let chainDer: List[List[U8]] = []
+		for c in certs {
+			chainDer.Push(c.rawDer)
+		}
+		match parsedKey {
+			.Ed25519(seed) => .Ok(TlsServerCertificate{ certChainDer: chainDer; ed25519Seed: Array32ToList(seed) })
+			.EcP256(d32) => .Ok(TlsServerCertificate{ certChainDer: chainDer; ecdsaP256PrivateKey: Array32ToList(d32) })
+			.Rsa(_) => .Err("tls: invalid config: RSA server private keys are not supported (use ECDSA P-256 or Ed25519)")
+		}
+	}
+
+	/// Parses a PEM certificate chain and PKCS#8 Ed25519 private key.
+	pub fun FromEd25519Pem(certPem: String, keyPem: String) -> TlsServerCertificate ! String {
+		let certs = try ParseX509PemBundle(certPem)
+		let seed = try ParseEd25519PrivateKeyPem(keyPem)
+		let seedArr = match ListToArray32(seed) {
+			.Some(v) => v
+			.None => return .Err("tls: invalid config: Ed25519 seed must be 32 bytes")
+		}
+		let pk = stdcrypto.PrivateKey.Ed25519(seedArr)
+		defer {
+			pk.Zeroize()
+		}
+		try ValidateLeafCertMatchesPrivateKey(certs[0], pk)
+		let chainDer: List[List[U8]] = []
+		for c in certs {
+			chainDer.Push(c.rawDer)
+		}
+		.Ok(TlsServerCertificate{ certChainDer: chainDer; ed25519Seed: seed })
+	}
+
+	/// Parses a PEM certificate chain and PKCS#8/SEC1 ECDSA P-256 private key.
+	pub fun FromEcdsaP256Pem(certPem: String, keyPem: String) -> TlsServerCertificate ! String {
+		let certs = try ParseX509PemBundle(certPem)
+		let privKey = try ParseEcdsaP256PrivateKeyPem(keyPem)
+		let dArr = match ListToArray32(privKey) {
+			.Some(v) => v
+			.None => return .Err("tls: invalid config: ECDSA P-256 private key must be 32 bytes")
+		}
+		let pk = stdcrypto.PrivateKey.EcP256(dArr)
+		defer {
+			pk.Zeroize()
+		}
+		try ValidateLeafCertMatchesPrivateKey(certs[0], pk)
+		let chainDer: List[List[U8]] = []
+		for c in certs {
+			chainDer.Push(c.rawDer)
+		}
+		.Ok(TlsServerCertificate{ certChainDer: chainDer; ecdsaP256PrivateKey: privKey })
+	}
+
+	/// Generates an ephemeral self-signed Ed25519 server certificate.
+	pub fun SelfSignedEd25519(cn: String, sanDns: List[String], sanIps: List[String]) -> TlsServerCertificate ! String {
+		let kp = try Ed25519GenerateKey()
+		let certDer = try BuildSelfSignedEd25519CertDer(kp, cn, sanDns, sanIps)
+		.Ok(TlsServerCertificate{ certChainDer: [certDer]; ed25519Seed: kp.seed })
+	}
+
+	/// Generates an ephemeral self-signed ECDSA P-256 (`ecdsa_secp256r1_sha256`) server certificate.
+	pub fun SelfSignedEcdsaP256(
+		cn: String,
+		sanDns: List[String],
+		sanIps: List[String],
+	) -> TlsServerCertificate ! String {
+		let kp = try EcdsaP256GenerateKey()
+		let certDer = try BuildSelfSignedEcdsaP256CertDer(kp, cn, sanDns, sanIps)
+		.Ok(TlsServerCertificate{ certChainDer: [certDer]; ecdsaP256PrivateKey: kp.privateKey })
+	}
+
+	/// Returns the TLS 1.3 signature scheme (`SIG_ED25519` or `SIG_ECDSA_SECP256R1_SHA256`)
+	/// for this certificate, or `.None` if incomplete or ambiguous.
+	pub fun SignatureScheme(self) -> ?I64 {
+		if self.certChainDer.Len() == 0 {
+			return .None
+		}
+		let hasEd = self.ed25519Seed.Len() > 0
+		let hasP256 = self.ecdsaP256PrivateKey.Len() > 0
+		if hasEd && !hasP256 && self.ed25519Seed.Len() == 32 {
+			return .Some(SIG_ED25519)
+		}
+		if hasP256 && !hasEd && self.ecdsaP256PrivateKey.Len() == 32 {
+			return .Some(SIG_ECDSA_SECP256R1_SHA256)
+		}
+		.None
+	}
+}
+
 /// Configuration for a TLS 1.3 server.
 pub struct TlsServerConfig {
 	pub certChainDer: List[List[U8]]
@@ -158,30 +271,52 @@ pub struct TlsServerConfig {
 	pub requireClientAuth: Bool = false
 	/// PEM-encoded trusted root CA bundle used to verify client certificates when `requireClientAuth` is `true`.
 	pub clientRootCaPem: String = ""
+	/// Optional 32-byte NIST P-256 private scalar when `certChainDer` is an ECDSA P-256 certificate.
+	pub ecdsaP256PrivateKey: List[U8] = []
+	/// Optional additional server certificates (e.g. ECDSA P-256 + Ed25519 dual-cert) selected
+	/// dynamically from the client's `signature_algorithms` extension during handshake.
+	pub extraCertificates: List[TlsServerCertificate] = []
 }
 
 def TlsServerConfig {
-	/// Builds a `TlsServerConfig` from PEM-encoded certificate chain and PKCS#8 Ed25519 private key.
-	pub fun FromEd25519Pem(certPem: String, keyPem: String) -> TlsServerConfig ! String {
-		let certs = try ParseX509PemBundle(certPem)
-		let seed = try ParseEd25519PrivateKeyPem(keyPem)
-		let chainDer: List[List[U8]] = []
-		for c in certs {
-			chainDer.Push(c.rawDer)
-		}
+	/// Builds a `TlsServerConfig` from a validated `TlsServerCertificate`.
+	pub fun FromCertificate(cert: TlsServerCertificate) -> TlsServerConfig ! String {
+		_ = try ValidateServerCertificate(cert)
 		let alpn: List[String] = []
 		let suites: List[CipherSuite] = [
 			.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256,
 		]
 		.Ok(TlsServerConfig{
-			certChainDer: chainDer
-			ed25519Seed: seed
+			certChainDer: cert.certChainDer
+			ed25519Seed: cert.ed25519Seed
+			ecdsaP256PrivateKey: cert.ecdsaP256PrivateKey
 			alpnProtocols: alpn
 			cipherSuites: suites
 			enablePostQuantum: true
 			readTimeoutMs: 30000
 			writeTimeoutMs: 30000
 		})
+	}
+
+	/// Builds a `TlsServerConfig` from PEM-encoded certificate chain and PEM private key
+	/// (auto-detecting Ed25519 PKCS#8 or ECDSA P-256 PKCS#8/SEC1).
+	pub fun FromPem(certPem: String, keyPem: String) -> TlsServerConfig ! String {
+		let cert = try TlsServerCertificate.FromPem(certPem, keyPem)
+		TlsServerConfig.FromCertificate(cert)
+	}
+
+	/// Structured-error variant of `FromPem` returning `! TlsError`.
+	pub fun FromPemTyped(certPem: String, keyPem: String) -> TlsServerConfig ! TlsError {
+		match TlsServerConfig.FromPem(certPem, keyPem) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(ClassifyTlsError(e))
+		}
+	}
+
+	/// Builds a `TlsServerConfig` from PEM-encoded certificate chain and PKCS#8 Ed25519 private key.
+	pub fun FromEd25519Pem(certPem: String, keyPem: String) -> TlsServerConfig ! String {
+		let cert = try TlsServerCertificate.FromEd25519Pem(certPem, keyPem)
+		TlsServerConfig.FromCertificate(cert)
 	}
 
 	/// Structured-error variant of `FromEd25519Pem` returning `! TlsError`.
@@ -192,25 +327,25 @@ def TlsServerConfig {
 		}
 	}
 
+	/// Builds a `TlsServerConfig` from PEM-encoded certificate chain and PKCS#8/SEC1 ECDSA P-256 private key.
+	pub fun FromEcdsaP256Pem(certPem: String, keyPem: String) -> TlsServerConfig ! String {
+		let cert = try TlsServerCertificate.FromEcdsaP256Pem(certPem, keyPem)
+		TlsServerConfig.FromCertificate(cert)
+	}
+
+	/// Structured-error variant of `FromEcdsaP256Pem` returning `! TlsError`.
+	pub fun FromEcdsaP256PemTyped(certPem: String, keyPem: String) -> TlsServerConfig ! TlsError {
+		match TlsServerConfig.FromEcdsaP256Pem(certPem, keyPem) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(ClassifyTlsError(e))
+		}
+	}
+
 	/// Generates an ephemeral Ed25519 key pair and self-signed X.509 v3 certificate for local testing/dev.
 
 	pub fun SelfSignedEd25519(cn: String, sanDns: List[String], sanIps: List[String]) -> TlsServerConfig ! String {
-		let kp = try Ed25519GenerateKey()
-		let certDer = try BuildSelfSignedEd25519CertDer(kp, cn, sanDns, sanIps)
-		let chainDer: List[List[U8]] = [certDer]
-		let alpn: List[String] = []
-		let suites: List[CipherSuite] = [
-			.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256,
-		]
-		.Ok(TlsServerConfig{
-			certChainDer: chainDer
-			ed25519Seed: kp.seed
-			alpnProtocols: alpn
-			cipherSuites: suites
-			enablePostQuantum: true
-			readTimeoutMs: 30000
-			writeTimeoutMs: 30000
-		})
+		let cert = try TlsServerCertificate.SelfSignedEd25519(cn, sanDns, sanIps)
+		TlsServerConfig.FromCertificate(cert)
 	}
 
 	/// Structured-error variant of `SelfSignedEd25519` returning `! TlsError`.
@@ -223,6 +358,63 @@ def TlsServerConfig {
 			.Ok(v) => .Ok(v)
 			.Err(e) => .Err(ClassifyTlsError(e))
 		}
+	}
+
+	/// Generates an ephemeral ECDSA P-256 key pair and self-signed X.509 v3 certificate for local testing/dev.
+	/// Compatible with LibreSSL (macOS `/usr/bin/curl`), OpenSSL, BoringSSL, and RFC 8446 TLS 1.3 clients.
+	pub fun SelfSignedEcdsaP256(cn: String, sanDns: List[String], sanIps: List[String]) -> TlsServerConfig ! String {
+		let cert = try TlsServerCertificate.SelfSignedEcdsaP256(cn, sanDns, sanIps)
+		TlsServerConfig.FromCertificate(cert)
+	}
+
+	/// Structured-error variant of `SelfSignedEcdsaP256` returning `! TlsError`.
+	pub fun SelfSignedEcdsaP256Typed(
+		cn: String,
+		sanDns: List[String],
+		sanIps: List[String],
+	) -> TlsServerConfig ! TlsError {
+		match TlsServerConfig.SelfSignedEcdsaP256(cn, sanDns, sanIps) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(ClassifyTlsError(e))
+		}
+	}
+
+	/// Generates a dual-certificate self-signed server config containing both ECDSA P-256 (`0x0403`)
+	/// and Ed25519 (`0x0807`) certificates, dynamically selected per client `signature_algorithms`.
+	pub fun SelfSignedDual(cn: String, sanDns: List[String], sanIps: List[String]) -> TlsServerConfig ! String {
+		let p256Cert = try TlsServerCertificate.SelfSignedEcdsaP256(cn, sanDns, sanIps)
+		let edCert = try TlsServerCertificate.SelfSignedEd25519(cn, sanDns, sanIps)
+		var cfg = try TlsServerConfig.FromCertificate(p256Cert)
+		try cfg.AddCertificate(edCert)
+		.Ok(cfg)
+	}
+
+	/// Structured-error variant of `SelfSignedDual` returning `! TlsError`.
+	pub fun SelfSignedDualTyped(cn: String, sanDns: List[String], sanIps: List[String]) -> TlsServerConfig ! TlsError {
+		match TlsServerConfig.SelfSignedDual(cn, sanDns, sanIps) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(ClassifyTlsError(e))
+		}
+	}
+
+	/// Adds an additional validated server certificate (e.g. ECDSA P-256 alongside Ed25519)
+	/// for dynamic selection from client `signature_algorithms`.
+	pub fun AddCertificate(var self, cert: TlsServerCertificate) -> Unit ! String {
+		_ = try ValidateServerCertificate(cert)
+		if self.certChainDer.Len() == 0 && self.ed25519Seed.Len() == 0 && self.ecdsaP256PrivateKey.Len() == 0 {
+			self.certChainDer = cert.certChainDer
+			self.ed25519Seed = cert.ed25519Seed
+			self.ecdsaP256PrivateKey = cert.ecdsaP256PrivateKey
+			return .Ok(.())
+		}
+		self.extraCertificates.Push(cert)
+		.Ok(.())
+	}
+
+	/// Parses and adds an additional PEM certificate + private key (Ed25519 or ECDSA P-256).
+	pub fun AddCertificatePem(var self, certPem: String, keyPem: String) -> Unit ! String {
+		let cert = try TlsServerCertificate.FromPem(certPem, keyPem)
+		self.AddCertificate(cert)
 	}
 }
 
@@ -456,6 +648,7 @@ fun EncodeBuiltinClientHelloExt(
 	supportedGroups: List[NamedGroup],
 	keyShares: List[KeyShareEntry],
 	cookie: List[U8],
+	sigAlgsOverride: List[I64],
 	grease: Bool,
 	greaseVersion: I64,
 	greaseGroup: I64,
@@ -501,11 +694,16 @@ fun EncodeBuiltinClientHelloExt(
 		return .Some(d)
 	}
 	if extType == EXT_SIGNATURE_ALGORITHMS {
-		let sigAlgs: List[I64] = [
-			SIG_ED25519, SIG_ECDSA_SECP256R1_SHA256, SIG_RSA_PSS_RSAE_SHA256,
-			SIG_RSA_PSS_RSAE_SHA384, SIG_RSA_PSS_RSAE_SHA512, SIG_RSA_PSS_PSS_SHA256,
-			SIG_RSA_PSS_PSS_SHA384, SIG_RSA_PSS_PSS_SHA512,
-		]
+		let sigAlgs: List[I64] = if sigAlgsOverride.Len() > 0 {
+			sigAlgsOverride
+		} else {
+			let defaults: List[I64] = [
+				SIG_ED25519, SIG_ECDSA_SECP256R1_SHA256, SIG_RSA_PSS_RSAE_SHA256,
+				SIG_RSA_PSS_RSAE_SHA384, SIG_RSA_PSS_RSAE_SHA512, SIG_RSA_PSS_PSS_SHA256,
+				SIG_RSA_PSS_PSS_SHA384, SIG_RSA_PSS_PSS_SHA512,
+			]
+			defaults
+		}
 		let d = List[U8].WithCapacity(2 + sigAlgs.Len() * 2)
 		PushBeU16(d, sigAlgs.Len() * 2)
 		for sa in sigAlgs {
@@ -660,6 +858,7 @@ pub fun BuildClientHelloWithProfile(
 				supportedGroups,
 				keyShares,
 				cookie,
+				profile.signatureAlgorithms,
 				profile.grease,
 				greaseVersion,
 				greaseGroup,
@@ -689,6 +888,7 @@ pub fun BuildClientHelloWithProfile(
 			supportedGroups,
 			keyShares,
 			cookie,
+			profile.signatureAlgorithms,
 			profile.grease,
 			greaseVersion,
 			greaseGroup,

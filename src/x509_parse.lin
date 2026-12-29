@@ -314,10 +314,32 @@ pub fun ParseX509PemBundleTyped(pem: String) -> List[X509Cert] ! TlsError {
 
 /// Parses a PKCS#8 PEM private key (`-----BEGIN PRIVATE KEY-----`) for Ed25519, returning the 32-byte seed.
 pub fun ParseEd25519PrivateKeyPem(pem: String) -> List[U8] ! String {
-	match stdcrypto.PrivateKey.ParsePem(pem.Bytes()) {
-		.Ok(.Ed25519(seed)) => .Ok(Array32ToList(seed))
-		.Ok(_) => .Err("tls: pkcs8: expected Ed25519 PRIVATE KEY")
-		.Err(e) => .Err("tls: pkcs8: " + e.message)
+	let parsed = match stdcrypto.PrivateKey.ParsePem(pem.Bytes()) {
+		.Ok(k) => k
+		.Err(e) => return .Err("tls: pkcs8: " + e.message)
+	}
+	defer {
+		parsed.Zeroize()
+	}
+	match parsed {
+		.Ed25519(seed) => .Ok(Array32ToList(seed))
+		_ => .Err("tls: pkcs8: expected Ed25519 PRIVATE KEY")
+	}
+}
+
+/// Parses a PKCS#8 (`-----BEGIN PRIVATE KEY-----`) or SEC1 (`-----BEGIN EC PRIVATE KEY-----`)
+/// PEM private key for NIST P-256 (secp256r1), returning the 32-byte big-endian private scalar.
+pub fun ParseEcdsaP256PrivateKeyPem(pem: String) -> List[U8] ! String {
+	let parsed = match stdcrypto.PrivateKey.ParsePem(pem.Bytes()) {
+		.Ok(k) => k
+		.Err(e) => return .Err("tls: pkcs8: " + e.message)
+	}
+	defer {
+		parsed.Zeroize()
+	}
+	match parsed {
+		.EcP256(d32) => .Ok(Array32ToList(d32))
+		_ => .Err("tls: pkcs8: expected ECDSA P-256 PRIVATE KEY")
 	}
 }
 

@@ -548,9 +548,7 @@ def TlsServer {
 		config: TlsServerConfig,
 		inspector: ?ClientHelloInspector,
 	) -> TlsAcceptResult ! String {
-		if config.certChainDer.Len() == 0 || config.ed25519Seed.Len() != 32 {
-			return .Err("tls: server config missing certificate chain or 32-byte Ed25519 seed")
-		}
+		let serverCerts = try CollectServerCertificates(config)
 		let clientRoots: List[X509Cert] = []
 		if config.requireClientAuth {
 			if config.clientRootCaPem.Len() == 0 {
@@ -605,6 +603,9 @@ def TlsServer {
 		if !ch.supportsTls13 {
 			return .Err("tls: protocol_version: client does not support TLS 1.3")
 		}
+
+		// Select server certificate & signature scheme from client's signature_algorithms (RFC 8446 §4.2.3)
+		var selectedCert = try SelectServerCertificate(serverCerts, ch.signatureAlgorithms)
 
 		// Select mutually supported cipher suite
 		let serverSuites = if config.cipherSuites.Len() > 0 {
@@ -674,6 +675,7 @@ def TlsServer {
 				return .Err("tls: server expected ClientHello2 after HRR")
 			}
 			ch = try ParseClientHello(chMsg2.body)
+			selectedCert = try SelectServerCertificate(serverCerts, ch.signatureAlgorithms)
 			transcript.Update(chMsg2.raw)
 
 			match FindKeyShare(ch.keyShares, hrrGroup.Code()) {
@@ -745,12 +747,12 @@ def TlsServer {
 		}
 
 		// 2. Certificate
-		let certMsg = BuildCertificateMessage(config.certChainDer)
+		let certMsg = BuildCertificateMessage(selectedCert.cert.certChainDer)
 		transcript.Update(certMsg)
 		try SendAllTcp(tcpMut, try serverHsCipher.EncryptRecord(CONTENT_HANDSHAKE, certMsg))
 
-		// 3. CertificateVerify (Ed25519)
-		let cvMsg = try BuildCertificateVerifyEd25519(config.ed25519Seed, true, transcript.CurrentHash(alg))
+		// 3. CertificateVerify (ECDSA P-256 0x0403 or Ed25519 0x0807)
+		let cvMsg = try BuildServerCertificateVerify(selectedCert, transcript.CurrentHash(alg))
 		transcript.Update(cvMsg)
 		try SendAllTcp(tcpMut, try serverHsCipher.EncryptRecord(CONTENT_HANDSHAKE, cvMsg))
 

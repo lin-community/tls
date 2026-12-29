@@ -1,71 +1,117 @@
 import std.crypto as stdcrypto
 
+/// A NIST P-256 (secp256r1) ECDSA key pair containing a 32-byte private scalar
+/// and a 65-byte uncompressed public key (`0x04 || X(32) || Y(32)`).
+pub struct EcdsaP256KeyPair {
+	pub privateKey: List[U8]
+	pub publicKey: List[U8]
+}
+
+def EcdsaP256KeyPair {
+	/// Signs `message` with SHA-256 using RFC 6979 deterministic ECDSA P-256,
+	/// returning an ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }` signature.
+	pub fun SignSha256(self, message: List[U8]) -> List[U8] ! String {
+		EcdsaP256SignSha256(self.privateKey, message)
+	}
+
+	/// Securely overwrites the 32-byte private scalar with zeros.
+	pub fun Zeroize(var self) {
+		stdcrypto.Zeroize(self.privateKey.AsSlice())
+	}
+}
+
+/// Derives a NIST P-256 key pair from a 32-byte big-endian private scalar `privateKey` (`1 <= d < n`).
+pub fun EcdsaP256KeyPairFromPrivateKey(privateKey: List[U8]) -> EcdsaP256KeyPair ! String {
+	if privateKey.Len() != 32 {
+		return .Err("tls: ecdsa-p256: private key must be 32 bytes")
+	}
+	let pubKey = match stdcrypto.EcdsaP256PublicKey(privateKey.AsSlice()) {
+		.Ok(pk) => pk
+		.Err(e) => return .Err("tls: ecdsa-p256: " + e.message)
+	}
+	.Ok(EcdsaP256KeyPair{ privateKey: CloneBytes(privateKey); publicKey: pubKey })
+}
+
+/// Generates a fresh NIST P-256 key pair using the OS CSPRNG (`std.rand`).
+pub fun EcdsaP256GenerateKey() -> EcdsaP256KeyPair ! String {
+	var attempt: I64 = 0
+	for attempt < 64 {
+		let candidate = try TlsRandomBytes(32)
+		match EcdsaP256KeyPairFromPrivateKey(candidate) {
+			.Ok(kp) => {
+				stdcrypto.Zeroize(candidate.AsSlice())
+				return .Ok(kp)
+			}
+			.Err(_) => {
+				stdcrypto.Zeroize(candidate.AsSlice())
+			}
+		}
+		attempt += 1
+	}
+	.Err("tls: ecdsa-p256: failed to generate valid private scalar")
+}
+
+/// Signs `message` with a 32-byte NIST P-256 private scalar using SHA-256 and RFC 6979
+/// deterministic nonces (`std.crypto`), returning canonical ASN.1 DER `SEQUENCE { r, s }`.
+pub fun EcdsaP256SignSha256(privateKey: List[U8], message: List[U8]) -> List[U8] ! String {
+	if privateKey.Len() != 32 {
+		return .Err("tls: ecdsa-p256: private key must be 32 bytes")
+	}
+	match stdcrypto.EcdsaP256SignSha256(privateKey.AsSlice(), message.AsSlice()) {
+		.Ok(sig) => .Ok(sig)
+		.Err(e) => .Err("tls: ecdsa-p256: " + e.message)
+	}
+}
+
 /// Verifies an ASN.1 DER-encoded ECDSA P-256 signature over a precomputed `digest`
 /// (SHA-256 or SHA-384; truncated to leftmost 32 bytes per FIPS 186-4).
+/// Delegates to `std.crypto.EcdsaP256VerifyRaw` (`@NoGC`, zero-alloc 64-bit Montgomery).
 pub fun EcdsaP256VerifyDigest(pubKey65: List[U8], digest: List[U8], sigDer: List[U8]) -> Bool {
-	let ctx = GetP256Ctx()
-	let sc = NewP256Scratch()
-	let q = match P256ParsePublicKeyFixed(pubKey65, ctx, sc) {
-		.Ok(pt) => pt
+	let seq = match ReadDerTlv(sigDer, 0, sigDer.Len()) {
+		.Ok(v) => v
 		.Err(_) => return false
 	}
-	let sig = match ParseEcdsaDerSignatureFixed(sigDer) {
-		.Ok(pair) => pair
+	if seq.tag != 0x30 as U8 || seq.nextPos != sigDer.Len() {
+		return false
+	}
+	let rTlv = match ReadDerTlv(sigDer, seq.valueStart, seq.valueEnd) {
+		.Ok(v) => v
 		.Err(_) => return false
 	}
-	if FeIsZero(sig.r) || FeCmp(sig.r, ctx.n) >= 0 {
+	if rTlv.tag != 0x02 as U8 {
 		return false
 	}
-	if FeIsZero(sig.s) || FeCmp(sig.s, ctx.n) >= 0 {
+	let sTlv = match ReadDerTlv(sigDer, rTlv.nextPos, seq.valueEnd) {
+		.Ok(v) => v
+		.Err(_) => return false
+	}
+	if sTlv.tag != 0x02 as U8 || sTlv.nextPos != seq.valueEnd {
 		return false
 	}
-
+	let rBytes = sigDer.AsSlice()[rTlv.valueStart..rTlv.valueEnd]
+	let sBytes = sigDer.AsSlice()[sTlv.valueStart..sTlv.valueEnd]
+	if rBytes.Len() == 0 || (rBytes[0] & 0x80u8) != 0u8 ||
+			(rBytes.Len() > 1 && rBytes[0] == 0u8 && (rBytes[1] & 0x80u8) == 0u8) {
+		return false
+	}
+	if sBytes.Len() == 0 || (sBytes[0] & 0x80u8) != 0u8 ||
+			(sBytes.Len() > 1 && sBytes[0] == 0u8 && (sBytes[1] & 0x80u8) == 0u8) {
+		return false
+	}
+	var digest32: Array[U8, 32] = Array.Zero()
 	let zLen = if digest.Len() > 32 { 32 } else { digest.Len() }
-	let z = FeFromBeBytes(digest, 0, zLen)
-	if FeCmp(z, ctx.n) >= 0 {
-		FeSubRaw(z, ctx.n)
+	let pad = 32 - zLen
+	var i: I64 = 0
+	for i < zLen {
+		digest32[pad + i] = digest[i]
+		i += 1
 	}
-	let zMont = ZeroFe()
-	FeToMont(zMont, z, ctx.r2n, ctx.n, ctx.n0invN, sc.mulT)
-	let sMont = ZeroFe()
-	FeToMont(sMont, sig.s, ctx.r2n, ctx.n, ctx.n0invN, sc.mulT)
-	let rMont = ZeroFe()
-	FeToMont(rMont, sig.r, ctx.r2n, ctx.n, ctx.n0invN, sc.mulT)
-	let wMont = ZeroFe()
-	FeInv(wMont, sMont, ctx.expN, ctx.n, ctx.n0invN, ctx.oneMontN, sc.mulT, sc.s0)
-	let u1Mont = ZeroFe()
-	FeMul(u1Mont, zMont, wMont, ctx.n, ctx.n0invN, sc.mulT)
-	let u2Mont = ZeroFe()
-	FeMul(u2Mont, rMont, wMont, ctx.n, ctx.n0invN, sc.mulT)
-	let u1 = ZeroFe()
-	FeFromMont(u1, u1Mont, ctx.oneNormal, ctx.n, ctx.n0invN, sc.mulT)
-	let u2 = ZeroFe()
-	FeFromMont(u2, u2Mont, ctx.oneNormal, ctx.n, ctx.n0invN, sc.mulT)
-
-	let g = P256PointFixed{ x: ctx.gxMont; y: ctx.gyMont; z: ctx.oneMontP }
-	let pt = P256DoubleScalarMultFixed(u1, g, u2, q, ctx, sc)
-	if FeIsZero(pt.z) {
-		return false
-	}
-
-	let z2 = ZeroFe()
-	FeMul(z2, pt.z, pt.z, ctx.p, ctx.n0invP, sc.mulT)
-	let z2Inv = ZeroFe()
-	FeInv(z2Inv, z2, ctx.expP, ctx.p, ctx.n0invP, ctx.oneMontP, sc.mulT, sc.s0)
-	let xAff = ZeroFe()
-	FeMul(xAff, pt.x, z2Inv, ctx.p, ctx.n0invP, sc.mulT)
-	FeFromMont(xAff, xAff, ctx.oneNormal, ctx.p, ctx.n0invP, sc.mulT)
-	let v = ZeroFe()
-	FeCopy(v, xAff)
-	if FeCmp(v, ctx.n) >= 0 {
-		FeSubRaw(v, ctx.n)
-	}
-	FeCmp(v, sig.r) == 0
+	stdcrypto.EcdsaP256VerifyRaw(pubKey65.AsSlice(), digest32.AsSlice(), rBytes, sBytes)
 }
 
 /// Verifies an ASN.1 DER-encoded ECDSA P-256 signature with SHA-256 (`ecdsa_secp256r1_sha256`).
 pub fun EcdsaP256VerifySha256(pubKey65: List[U8], message: List[U8], sigDer: List[U8]) -> Bool {
-	EcdsaP256VerifyDigest(pubKey65, Sha256(message), sigDer)
+	stdcrypto.EcdsaP256VerifySha256(pubKey65.AsSlice(), message.AsSlice(), sigDer.AsSlice())
 }
 
 /// Verifies an ASN.1 DER-encoded ECDSA P-256 signature with SHA-384.
