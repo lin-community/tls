@@ -216,6 +216,26 @@ def RecordCipher {
 		self.seqBox.Set(0, seq)
 	}
 
+	/// Encrypts `plaintext` with inner content type `innerType` directly into reusable `dst`
+	/// (5-byte header `[0x17, 0x03, 0x03, lenHi, lenLo]` + `ciphertext || tag`) without
+	/// allocating a per-record output buffer, and increments `seq`.
+	pub fun EncryptRecordInto(var self, innerType: U8, plaintext: Slice[U8], dst: List[U8]) -> Unit ! String {
+		let empty: List[U8] = []
+		SealInnerPartsInto(
+			self.suite,
+			self.aesCipher,
+			self.chachaCipher,
+			self.chachaKey,
+			self.iv,
+			self.seqBox,
+			self.innerBuf,
+			innerType,
+			plaintext,
+			empty.AsSlice(),
+			dst,
+		)
+	}
+
 	/// Encrypts `plaintext` with inner content type `innerType` into a complete `TLSCiphertext` record
 	/// (5-byte header `[0x17, 0x03, 0x03, lenHi, lenLo]` + `ciphertext || tag`) and increments `seq`.
 
@@ -250,7 +270,7 @@ def RecordCipher {
 
 	/// Decrypts and authenticates a `TLSCiphertext` record directly into reusable `out`,
 	/// returning the inner content type and incrementing `seq` on success.
-	fun DecryptRecordInto(var self, recordHeader: Slice[U8], ciphertext: Slice[U8], out: List[U8]) -> U8 ! String {
+	pub fun DecryptRecordInto(var self, recordHeader: Slice[U8], ciphertext: Slice[U8], out: List[U8]) -> U8 ! String {
 		if recordHeader.Len() != 5 {
 			return .Err("tls: record: invalid 5-byte header")
 		}
@@ -356,9 +376,9 @@ fun ComputeRecordNonceArray(iv: List[U8], seq: U64) -> Array[U8, 12] {
 	nonce
 }
 
-/// Encrypts `first || second || innerType` directly into reusable `out` (5-byte TLS header + ciphertext + 16B tag)
-/// via cached `std.crypto` AES-GCM / ChaCha20-Poly1305 and reusable `innerBuf` (zero intermediate plaintext alloc).
-fun SealInnerPartsInto(
+/// Encrypts `first || second || innerType` and appends the resulting `TLSCiphertext` record
+/// (5-byte header + ciphertext + 16-byte tag) directly onto `out` without clearing `out`.
+fun SealInnerPartsAppend(
 	suite: CipherSuite,
 	aesCipher: ?AesGcmCipher,
 	chachaCipher: ?stdcrypto.ChaCha20Poly1305,
@@ -398,8 +418,7 @@ fun SealInnerPartsInto(
 	}
 	innerBuf.Push(innerType)
 
-	out.Clear()
-	out.Reserve(totalLen)
+	out.Reserve(out.Len() + totalLen)
 	out.AppendSlice(aadArr.AsSlice())
 
 	match suite {
@@ -437,6 +456,25 @@ fun SealInnerPartsInto(
 			.None => .Err("tls: record: uninitialized AES cipher")
 		}
 	}
+}
+
+/// Encrypts `first || second || innerType` directly into reusable `out` (5-byte TLS header + ciphertext + 16B tag)
+/// via cached `std.crypto` AES-GCM / ChaCha20-Poly1305 and reusable `innerBuf` (zero intermediate plaintext alloc).
+fun SealInnerPartsInto(
+	suite: CipherSuite,
+	aesCipher: ?AesGcmCipher,
+	chachaCipher: ?stdcrypto.ChaCha20Poly1305,
+	chachaKey: List[U8],
+	iv: List[U8],
+	seqBox: List[U64],
+	innerBuf: List[U8],
+	innerType: U8,
+	first: Slice[U8],
+	second: Slice[U8],
+	out: List[U8],
+) -> Unit ! String {
+	out.Clear()
+	SealInnerPartsAppend(suite, aesCipher, chachaCipher, chachaKey, iv, seqBox, innerBuf, innerType, first, second, out)
 }
 
 /// Encrypts `plaintext[start..end]` with inner content type `innerType` into a complete `TLSCiphertext`

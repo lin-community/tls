@@ -3600,3 +3600,164 @@ fun TestTlsStreamLiveWriteTimeoutSetterLoopback(t: ^testing.Test) {
 	listener.Close()
 	t.Assert(srvTask.Join(), "live write timeout loopback server failed")
 }
+
+@Test
+fun TestRecordCipherZeroAllocIntoAndWriteVectored(t: ^testing.Test) {
+	// Verify EncryptRecordInto & DecryptRecordInto match EncryptRecord & DecryptRecord byte-for-byte
+	// across all 3 TLS 1.3 cipher suites, including empty, short, and max 16 KiB payloads + tamper rejection.
+	let suites: List[CipherSuite] = [
+		.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256,
+	]
+	let keyLens: List[I64] = [16, 32, 32]
+	let sizes: List[I64] = [0, 1, 31, 4096, 16384]
+	let iv = List[U8].WithCapacity(12)
+	var k: I64 = 0
+	for k < 12 {
+		iv.Push((0x20 + k) as U8)
+		k += 1
+	}
+
+	var si: I64 = 0
+	for si < suites.Len() {
+		let suite = suites[si]
+		let key = List[U8].WithCapacity(keyLens[si])
+		k = 0
+		for k < keyLens[si] {
+			key.Push((0xA0 + k) as U8)
+			k += 1
+		}
+		var encRef = t.AssertOk(RecordCipher.FromTrafficKeys(suite, TrafficKeys{ key: key; iv: iv }))
+		var encInto = t.AssertOk(RecordCipher.FromTrafficKeys(suite, TrafficKeys{ key: key; iv: iv }))
+		var decInto = t.AssertOk(RecordCipher.FromTrafficKeys(suite, TrafficKeys{ key: key; iv: iv }))
+		defer {
+			encRef.Zeroize()
+			encInto.Zeroize()
+			decInto.Zeroize()
+		}
+
+		let recDst = List[U8].WithCapacity(MAX_TLS_CIPHERTEXT_LEN + 5)
+		let plainDst = List[U8].WithCapacity(MAX_TLS_PLAINTEXT_LEN + 1)
+
+		for sz in sizes {
+			let pt = List[U8].WithCapacity(sz)
+			var j: I64 = 0
+			for j < sz {
+				pt.Push((j * 7 + si & 0xFF) as U8)
+				j += 1
+			}
+			let expected = t.AssertOk(encRef.EncryptRecord(CONTENT_APPLICATION_DATA, pt))
+			t.AssertOk(encInto.EncryptRecordInto(CONTENT_APPLICATION_DATA, pt.AsSlice(), recDst))
+			t.Equal(recDst.Len(), expected.Len())
+			t.Equal(recDst.AsSlice(), expected.AsSlice())
+
+			let innerType = t.AssertOk(decInto.DecryptRecordInto(recDst.AsSlice()[0..5], recDst.AsSlice()[5..recDst.Len()], plainDst))
+			t.Equal(innerType, CONTENT_APPLICATION_DATA)
+			t.Equal(plainDst.Len(), sz)
+			t.Equal(plainDst.AsSlice(), pt.AsSlice())
+		}
+
+		// Oversized plaintext (> 16384) must fail closed without advancing seq.
+		let seqBefore = encInto.SequenceNumber()
+		let tooBig = List[U8].WithCapacity(MAX_TLS_PLAINTEXT_LEN + 1)
+		var b: I64 = 0
+		for b < MAX_TLS_PLAINTEXT_LEN + 1 {
+			tooBig.Push(0x41u8)
+			b += 1
+		}
+		t.Assert(encInto.EncryptRecordInto(CONTENT_APPLICATION_DATA, tooBig.AsSlice(), recDst).IsErr())
+		t.Equal(encInto.SequenceNumber(), seqBefore)
+
+		// Tampered ciphertext must fail closed and clear `plainDst`.
+		let probe = StringToBytes("auth-check")
+		t.AssertOk(encInto.EncryptRecordInto(CONTENT_APPLICATION_DATA, probe.AsSlice(), recDst))
+		recDst.Set(recDst.Len() - 1, recDst[recDst.Len() - 1] ^ 0xFFu8)
+		t.Assert(decInto.DecryptRecordInto(recDst.AsSlice()[0..5], recDst.AsSlice()[5..recDst.Len()], plainDst)
+			.IsErr())
+		t.Equal(plainDst.Len(), 0)
+		si += 1
+	}
+
+	// Verify TlsStream.WriteVectored end-to-end across a live TLS 1.3 loopback handshake
+	// with mixed small + multi-record (>16 KiB) slices.
+	let srvCfg = t.AssertOk(TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]))
+	let rootCert = t.AssertOk(ParseX509Der(srvCfg.certChainDer[0]))
+	var listener = t.AssertOk(ListenV4(0u16))
+	let port = listener.Port() as I64
+
+	let p1 = StringToBytes("HEADER:vectored\r\n")
+	let p2 = List[U8].WithCapacity(40000)
+	var pi: I64 = 0
+	for pi < 40000 {
+		p2.Push((pi * 13 + 5 & 0xFF) as U8)
+		pi += 1
+	}
+	let p3 = StringToBytes("\r\nTAIL-OK")
+	let expectedLen = p1.Len() + p2.Len() + p3.Len()
+
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var stream = match TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer stream.Close()
+		let got = List[U8].WithCapacity(expectedLen)
+		for got.Len() < expectedLen {
+			match stream.Read(16384) {
+				.Ok(chunk) => {
+					if chunk.Len() == 0 {
+						break
+					}
+					got.AppendSlice(chunk.AsSlice())
+				}
+				.Err(_) => return false
+			}
+		}
+		if got.Len() != expectedLen {
+			return false
+		}
+		var ok = true
+		var i: I64 = 0
+		for i < p1.Len() {
+			if got[i] != p1[i] {
+				ok = false
+				break
+			}
+			i += 1
+		}
+		i = 0
+		for ok && i < p2.Len() {
+			if got[p1.Len() + i] != p2[i] {
+				ok = false
+				break
+			}
+			i += 1
+		}
+		i = 0
+		for ok && i < p3.Len() {
+			if got[p1.Len() + p2.Len() + i] != p3[i] {
+				ok = false
+				break
+			}
+			i += 1
+		}
+		_ = stream.WriteString(if ok { "VEC-OK" } else { "VEC-BAD" })
+		ok
+	}
+
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.serverName = "localhost"
+	cliCfg.rootCas.Push(rootCert)
+	var cli = t.AssertOk(TlsClient.Connect("127.0.0.1", port, cliCfg))
+	let slices: List[Slice[U8]] = [p1.AsSlice(), p2.AsSlice(), p3.AsSlice()]
+	let written = t.AssertOk(cli.WriteVectored(slices.AsSlice()))
+	t.Equal(written, expectedLen)
+	let reply = t.AssertOk(cli.ReadString(64))
+	t.Equal(reply, "VEC-OK")
+	cli.Close()
+	listener.Close()
+	t.Assert(srvTask.Join(), "WriteVectored loopback server verification failed")
+}

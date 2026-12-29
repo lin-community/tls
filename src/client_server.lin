@@ -397,16 +397,16 @@ def TlsClient {
 		let chToSfHash = transcript.CurrentHash(alg)
 		try ks.DeriveApplicationSecrets(chToSfHash)
 
-		// Send middlebox compatibility ChangeCipherSpec
-		try SendAllTcp(tcp, EncodePlaintextRecord(CONTENT_CHANGE_CIPHER_SPEC, 0x0303, [1 as U8]))
+		// Batch middlebox ChangeCipherSpec + optional client Certificate/CertificateVerify + Client Finished via writev.
+		let clientFlight: List[List[U8]] = List[List[U8]].WithCapacity(4)
+		clientFlight.Push(EncodePlaintextRecord(CONTENT_CHANGE_CIPHER_SPEC, 0x0303, [1 as U8]))
 
 		// If server requested client authentication (RFC 8446 §4.4.2 / §4.4.3), send Certificate [+ CertificateVerify]
 		if let .Some(certReq) = certReqOpt {
 			if let .Some(clientPrivKeyBox) = clientPrivKeyBoxOpt {
 				let cCertMsg = BuildCertificateMessageWithContext(certReq.context, clientChainDer)
 				transcript.Update(cCertMsg)
-				let cCertRec = try clientHsCipher.EncryptRecord(CONTENT_HANDSHAKE, cCertMsg)
-				try SendAllTcp(tcp, cCertRec)
+				clientFlight.Push(try clientHsCipher.EncryptRecord(CONTENT_HANDSHAKE, cCertMsg))
 
 				let cCvHash = transcript.CurrentHash(alg)
 				let cCvMsg = try BuildCertificateVerifyWithPrivateKey(
@@ -416,15 +416,13 @@ def TlsClient {
 					certReq.signatureAlgorithms,
 				)
 				transcript.Update(cCvMsg)
-				let cCvRec = try clientHsCipher.EncryptRecord(CONTENT_HANDSHAKE, cCvMsg)
-				try SendAllTcp(tcp, cCvRec)
+				clientFlight.Push(try clientHsCipher.EncryptRecord(CONTENT_HANDSHAKE, cCvMsg))
 			} else {
 				// RFC 8446 §4.4.2: send empty Certificate message when client has no suitable certificate
 				let emptyChain: List[List[U8]] = []
 				let emptyCertMsg = BuildCertificateMessageWithContext(certReq.context, emptyChain)
 				transcript.Update(emptyCertMsg)
-				let emptyCertRec = try clientHsCipher.EncryptRecord(CONTENT_HANDSHAKE, emptyCertMsg)
-				try SendAllTcp(tcp, emptyCertRec)
+				clientFlight.Push(try clientHsCipher.EncryptRecord(CONTENT_HANDSHAKE, emptyCertMsg))
 			}
 		}
 
@@ -432,8 +430,8 @@ def TlsClient {
 		let cfHash = transcript.CurrentHash(alg)
 		let cfVerify = try ComputeFinishedVerifyData(alg, ks.clientHandshakeTrafficSecret, cfHash)
 		let cfMsg = BuildFinishedMessage(cfVerify)
-		let cfRec = try clientHsCipher.EncryptRecord(CONTENT_HANDSHAKE, cfMsg)
-		try SendAllTcp(tcp, cfRec)
+		clientFlight.Push(try clientHsCipher.EncryptRecord(CONTENT_HANDSHAKE, cfMsg))
+		try SendAllTcpVectored(tcp, clientFlight)
 
 		// Switch to application traffic keys
 		let readAppSecret = CloneBytes(ks.serverAppTrafficSecret)
@@ -771,13 +769,14 @@ def TlsServer {
 			}
 		}
 
-		// Send ServerHello
+		// Batch ServerHello + optional CCS + EncryptedExtensions + [CertReq] + Certificate + CertificateVerify + Finished via writev.
+		let serverFlight: List[List[U8]] = List[List[U8]].WithCapacity(7)
 		let serverRandom = try TlsRandomBytes(32)
 		let shMsg = BuildServerHello(serverRandom, ch.sessionId, suite, group, serverShare)
 		transcript.Update(shMsg)
-		try SendAllTcp(tcpMut, EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0303, shMsg))
+		serverFlight.Push(EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0303, shMsg))
 		if ch.sessionId.Len() > 0 {
-			try SendAllTcp(tcpMut, EncodePlaintextRecord(CONTENT_CHANGE_CIPHER_SPEC, 0x0303, [1 as U8]))
+			serverFlight.Push(EncodePlaintextRecord(CONTENT_CHANGE_CIPHER_SPEC, 0x0303, [1 as U8]))
 		}
 
 		// Derive handshake traffic keys
@@ -796,31 +795,32 @@ def TlsServer {
 		// 1. EncryptedExtensions
 		let eeMsg = BuildEncryptedExtensions(negotiatedAlpn)
 		transcript.Update(eeMsg)
-		try SendAllTcp(tcpMut, try serverHsCipher.EncryptRecord(CONTENT_HANDSHAKE, eeMsg))
+		serverFlight.Push(try serverHsCipher.EncryptRecord(CONTENT_HANDSHAKE, eeMsg))
 
 		// 1b. Optional CertificateRequest (RFC 8446 §4.3.2) when mTLS is required
 		let certReqContext: List[U8] = []
 		if config.requireClientAuth {
 			let crMsg = try BuildCertificateRequest(certReqContext, DefaultMtlsSignatureAlgorithms())
 			transcript.Update(crMsg)
-			try SendAllTcp(tcpMut, try serverHsCipher.EncryptRecord(CONTENT_HANDSHAKE, crMsg))
+			serverFlight.Push(try serverHsCipher.EncryptRecord(CONTENT_HANDSHAKE, crMsg))
 		}
 
 		// 2. Certificate
 		let certMsg = BuildCertificateMessage(selectedCert.cert.certChainDer)
 		transcript.Update(certMsg)
-		try SendAllTcp(tcpMut, try serverHsCipher.EncryptRecord(CONTENT_HANDSHAKE, certMsg))
+		serverFlight.Push(try serverHsCipher.EncryptRecord(CONTENT_HANDSHAKE, certMsg))
 
 		// 3. CertificateVerify (ECDSA P-256 0x0403 or Ed25519 0x0807)
 		let cvMsg = try BuildServerCertificateVerify(selectedCert, transcript.CurrentHash(alg))
 		transcript.Update(cvMsg)
-		try SendAllTcp(tcpMut, try serverHsCipher.EncryptRecord(CONTENT_HANDSHAKE, cvMsg))
+		serverFlight.Push(try serverHsCipher.EncryptRecord(CONTENT_HANDSHAKE, cvMsg))
 
 		// 4. Server Finished
 		let sfVerify = try ComputeFinishedVerifyData(alg, ks.serverHandshakeTrafficSecret, transcript.CurrentHash(alg))
 		let sfMsg = BuildFinishedMessage(sfVerify)
 		transcript.Update(sfMsg)
-		try SendAllTcp(tcpMut, try serverHsCipher.EncryptRecord(CONTENT_HANDSHAKE, sfMsg))
+		serverFlight.Push(try serverHsCipher.EncryptRecord(CONTENT_HANDSHAKE, sfMsg))
+		try SendAllTcpVectored(tcpMut, serverFlight)
 
 		// Derive application traffic keys right after Server Finished (RFC 8446 §7.1);
 		// subsequent server-sent alerts use serverAppTrafficSecret.
