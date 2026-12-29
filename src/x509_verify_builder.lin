@@ -12,6 +12,9 @@ pub fun VerifyCertificateChainWithOptions(
 	if chain.Len() == 0 {
 		return .Err("tls: x509: empty certificate chain")
 	}
+	if chain.Len() > 16 {
+		return .Err("tls: x509: certificate chain exceeds maximum depth")
+	}
 	let leaf = chain[0]
 	if !CheckValidity(leaf, nowUnix) {
 		return .Err("tls: x509: leaf certificate expired or not yet valid")
@@ -155,7 +158,9 @@ pub fun EncodeEd25519Pkcs8Pem(seed: List[U8]) -> String ! String {
 		0x70u8, 0x04u8, 0x22u8, 0x04u8, 0x20u8,
 	]
 	pkcs8.AppendAll(seed)
-	.Ok(EncodePemBlock("PRIVATE KEY", pkcs8))
+	let pem = EncodePemBlock("PRIVATE KEY", pkcs8)
+	stdcrypto.Zeroize(pkcs8.AsSlice())
+	.Ok(pem)
 }
 
 /// Encodes a 32-byte NIST P-256 private scalar as an unencrypted PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----`).

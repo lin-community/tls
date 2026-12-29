@@ -139,7 +139,10 @@ pub struct RecordCipher {
 def RecordCipher {
 	/// Initializes a `RecordCipher` for `suite` from a traffic secret (`c hs traffic`, `s hs traffic`, `c ap traffic`, `s ap traffic`).
 	pub fun FromTrafficSecret(suite: CipherSuite, trafficSecret: List[U8]) -> RecordCipher ! String {
-		let keys = try DeriveTrafficKeys(suite, trafficSecret)
+		var keys = try DeriveTrafficKeys(suite, trafficSecret)
+		defer {
+			keys.Zeroize()
+		}
 		RecordCipher.FromTrafficKeys(suite, keys)
 	}
 
@@ -251,6 +254,16 @@ def RecordCipher {
 		if recordHeader.Len() != 5 {
 			return .Err("tls: record: invalid 5-byte header")
 		}
+		if recordHeader[0] != CONTENT_APPLICATION_DATA {
+			return .Err("tls: record: outer content type must be application_data (23)")
+		}
+		if recordHeader[1] != 0x03u8 || recordHeader[2] != 0x03u8 {
+			return .Err("tls: record: invalid TLSCiphertext legacy_record_version")
+		}
+		let hdrLen = ((recordHeader[3] as I64) << 8) | (recordHeader[4] as I64)
+		if hdrLen != ciphertext.Len() {
+			return .Err("tls: record: header length does not match ciphertext length")
+		}
 		if ciphertext.Len() > MAX_TLS_CIPHERTEXT_LEN {
 			return .Err("tls: record: record_overflow")
 		}
@@ -303,6 +316,25 @@ def RecordCipher {
 			out.SetLen(end)
 		}
 		.Ok(contentType)
+	}
+
+	/// Securely zeroizes all AEAD cipher state, keys, IV, and inner-plaintext scratch buffer.
+	pub fun Zeroize(var self) {
+		if let .Some(aes) = self.aesCipher {
+			var aesMut = aes
+			aesMut.Zeroize()
+			self.aesCipher = .None
+		}
+		if let .Some(cc) = self.chachaCipher {
+			var ccMut = cc
+			ccMut.Zeroize()
+			self.chachaCipher = .None
+		}
+		stdcrypto.Zeroize(self.chachaKey.AsSlice())
+		stdcrypto.Zeroize(self.rawKey.AsSlice())
+		stdcrypto.Zeroize(self.iv.AsSlice())
+		stdcrypto.Zeroize(self.innerBuf.AsSlice())
+		self.innerBuf.Clear()
 	}
 }
 

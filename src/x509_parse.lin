@@ -7,6 +7,9 @@ pub fun ParseX509Der(der: List[U8]) -> X509Cert ! String {
 	if outer.tag != 0x30 as U8 {
 		return .Err("tls: x509: expected outer Certificate SEQUENCE")
 	}
+	if outer.nextPos != der.Len() {
+		return .Err("tls: x509: trailing bytes after Certificate SEQUENCE")
+	}
 	let tbs = try ReadDerTlv(der, outer.valueStart, outer.valueEnd)
 	if tbs.tag != 0x30 as U8 {
 		return .Err("tls: x509: expected tbsCertificate SEQUENCE")
@@ -430,15 +433,19 @@ pub fun MatchDnsName(patternIn: String, hostIn: String) -> Bool {
 	if pat.Len() == 0 || host.Len() == 0 {
 		return false
 	}
+	// Reject wildcard characters in target host or empty labels ("..").
+	if host.Contains("*") || host.Contains("..") || pat.Contains("..") {
+		return false
+	}
 	if pat == host {
 		return true
 	}
 	if !pat.StartsWith("*.") {
 		return false
 	}
-	// RFC 6125: wildcard must have at least 2 labels after "*." (e.g., "*.example.com")
+	// RFC 6125 §6.4.3: wildcard must only appear as the entire leftmost label, and must have >= 2 labels after "*.".
 	let suffix = pat.Slice(2, pat.Len())
-	if CountDots(suffix) < 1 {
+	if suffix.Contains("*") || CountDots(suffix) < 1 {
 		return false
 	}
 	// Host must have a single non-empty leftmost label before "." + suffix

@@ -531,7 +531,7 @@ fun HttpsRequestWithLimitsSlice(
 		sb.Append("\r\n")
 	}
 	if !hasUserAgent {
-		sb.Append("User-Agent: lin-tls/0.3.1\r\n")
+		sb.Append("User-Agent: lin-tls/0.5.1\r\n")
 	}
 	if !hasConnection {
 		sb.Append("Connection: close\r\n")

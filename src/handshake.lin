@@ -30,6 +30,26 @@ const HRR_RANDOM: Slice[U8] = [
 	0x07u8, 0x9eu8, 0x09u8, 0xe2u8, 0xc8u8, 0xa8u8, 0x33u8, 0x9cu8,
 ]
 
+/// RFC 8446 §4.1.3 TLS 1.2 downgrade protection sentinel (`"DOWNGRD\x01"`).
+const DOWNGRADE_TLS12_SENTINEL: Slice[U8] = [
+	0x44u8, 0x4fu8, 0x57u8, 0x4eu8, 0x47u8, 0x52u8, 0x44u8, 0x01u8,
+]
+
+/// RFC 8446 §4.1.3 TLS 1.1 or below downgrade protection sentinel (`"DOWNGRD\x00"`).
+const DOWNGRADE_TLS11_SENTINEL: Slice[U8] = [
+	0x44u8, 0x4fu8, 0x57u8, 0x4eu8, 0x47u8, 0x52u8, 0x44u8, 0x00u8,
+]
+
+/// Returns `true` iff the last 8 bytes of a 32-byte `ServerHello.random` match an RFC 8446 §4.1.3
+/// TLS 1.2 (`DOWNGRD\x01`) or TLS <=1.1 (`DOWNGRD\x00`) downgrade protection sentinel.
+pub fun HasTlsDowngradeSentinel(serverRandom: List[U8]) -> Bool {
+	if serverRandom.Len() != 32 {
+		return false
+	}
+	let tail = serverRandom.AsSlice()[24..32]
+	tail == DOWNGRADE_TLS12_SENTINEL || tail == DOWNGRADE_TLS11_SENTINEL
+}
+
 /// Returns the 32-byte RFC 8446 §4.1.3 HelloRetryRequest sentinel random.
 pub fun HelloRetryRequestRandom() -> List[U8] {
 	let out = List[U8].WithCapacity(HRR_RANDOM.Len())
@@ -256,6 +276,12 @@ def TlsServerCertificate {
 		}
 		.None
 	}
+
+	/// Securely zeroizes the private key material held by this server certificate.
+	pub fun Zeroize(var self) {
+		stdcrypto.Zeroize(self.ed25519Seed.AsSlice())
+		stdcrypto.Zeroize(self.ecdsaP256PrivateKey.AsSlice())
+	}
 }
 
 /// Configuration for a TLS 1.3 server.
@@ -477,6 +503,18 @@ pub struct ClientKeyShares {
 	pub x25519Pub: List[U8]
 	pub pqKeyPair: ?X25519MlKem768KeyPair
 	pub entries: List[KeyShareEntry]
+}
+
+def ClientKeyShares {
+	/// Securely zeroizes the ephemeral X25519 and ML-KEM-768 private keys.
+	pub fun Zeroize(var self) {
+		stdcrypto.Zeroize(self.x25519Priv.AsSlice())
+		if let .Some(pq) = self.pqKeyPair {
+			var pqMut = pq
+			pqMut.Zeroize()
+			self.pqKeyPair = .None
+		}
+	}
 }
 
 /// Generates ephemeral key shares for the client (`X25519MLKEM768` + `X25519`, or `X25519` only).

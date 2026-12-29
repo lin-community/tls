@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-"lin-community/tls" = "0.5.0"
+"lin-community/tls" = "0.5.1"
 ```
 
 需要 Lin `>=0.22.0`。
@@ -120,7 +120,7 @@ stream.SetReadTimeout(time.Duration.Zero())
 ## 已知限制
 
 - **仅支持 TLS 1.3**：不支持 TLS 1.2 及更早协议版本、重协商和旧版密码套件。
-- **服务端签名密钥（TL-1）**：`TlsServer` 目前仅支持 Ed25519 签名的 `CertificateVerify`（`TlsServerConfig.ed25519Seed` / `FromEd25519Pem` / `SelfSignedEd25519`）。ECDSA P-256 与 RSA-PSS 已用于**客户端侧**对端证书和 `CertificateVerify` 消息校验，但服务端尚未公开 RSA-PSS 或 ECDSA P-256 签名密钥接口；因此公共 CA 颁发的 RSA/ECDSA 服务端证书暂时不能直接用于内置服务端。请使用 Ed25519 服务端证书（或由反向代理终止 TLS，本包仅作为 TLS 1.3 客户端）。
+- **服务端签名密钥**：`TlsServer` 支持 Ed25519（`0x0807`）与 ECDSA P-256（`0x0403`）签名密钥（`FromPem`、`FromEd25519Pem`、`FromEcdsaP256Pem`、`SelfSignedEd25519`、`SelfSignedEcdsaP256`、`SelfSignedDual` 双证书动态选择）。服务端暂不支持 RSA 私钥签名；客户端侧完整支持 RSA-PSS 与 RSA-PKCS#1 v1.5 证书链及 `CertificateVerify` 校验。
 - **ALPN / HTTP**：已实现 ALPN 协议协商（`h2`、`http/1.1` 等），但内置 `HttpsGet`/`HttpsPost` HTTP 客户端仅支持 HTTP/1.1，不实现 HTTP/2 帧与 HPACK。客户端会拒绝 ServerHello 选择未提供的密码套件（降级检测），也会拒绝 EncryptedExtensions 选择未提供的 ALPN（缺少 ALPN 扩展时接受为 `""`）。
 - **实时超时语义**：`TlsClientConfig.readTimeoutMs`/`writeTimeoutMs` 仍是握手前应用的每连接默认值；`SetReadTimeout`/`SetWriteTimeout` 在已建立的流上实时覆盖它们。超时按每次 TCP 读/写操作生效（不是跨多记录读写的整体截止时间）。读超时返回 `.Err("tls: tcp read failed: ...")` 且不关闭流，后续数据到达后可继续读取；写超时可能使一条 TLS 记录只写出一部分，调用方应在写超时后关闭并重连。
 - **EOF / 截断处理**：只有 TLS `close_notify` alert 才视为干净 EOF（返回空读结果）。对端突然 TCP 关闭或记录截断会返回错误，而不是静默表现为流结束。

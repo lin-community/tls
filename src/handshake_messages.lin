@@ -6,13 +6,22 @@ pub fun ParseServerHello(body: List[U8]) -> ParsedServerHello ! String {
 	if body.Len() < 38 {
 		return .Err("tls: ServerHello too short")
 	}
+	let legacyVersion = ReadBeU16(body, 0)
+	if legacyVersion != 0x0303 {
+		return .Err("tls: protocol_version: ServerHello legacy_version must be 0x0303")
+	}
 	var pos: I64 = 2 // legacy_version
 	let random = SliceBytes(body, pos, pos + 32)
 	pos += 32
 
+	// RFC 8446 §4.1.3: TLS 1.3 clients MUST reject TLS 1.2 / <=1.1 downgrade sentinels in ServerHello.random.
+	if HasTlsDowngradeSentinel(random) {
+		return .Err("tls: illegal_parameter: ServerHello contains TLS 1.2/1.1 downgrade sentinel")
+	}
+
 	let sidLen = body[pos] as I64
 	pos += 1
-	if pos + sidLen + 3 > body.Len() {
+	if sidLen > 32 || pos + sidLen + 3 > body.Len() {
 		return .Err("tls: ServerHello truncated")
 	}
 	let sessionIdEcho = SliceBytes(body, pos, pos + sidLen)
@@ -37,42 +46,61 @@ pub fun ParseServerHello(body: List[U8]) -> ParsedServerHello ! String {
 	var serverKeyExchange: List[U8] = []
 	var cookie: List[U8] = []
 
-	if pos + 2 <= body.Len() {
-		let extLen = ReadBeU16(body, pos)
-		pos += 2
-		if pos + extLen > body.Len() {
-			return .Err("tls: ServerHello truncated extensions")
+	if pos + 2 > body.Len() {
+		return .Err("tls: ServerHello missing extensions")
+	}
+	let extLen = ReadBeU16(body, pos)
+	pos += 2
+	if pos + extLen != body.Len() {
+		return .Err("tls: ServerHello invalid extensions length")
+	}
+	let exts = try ParseExtensions(body, pos, pos + extLen)
+	let seenExts: List[I64] = []
+	for ext in exts {
+		if IntListContains(seenExts, ext.extType) {
+			return .Err("tls: illegal_parameter: duplicate extension in ServerHello")
 		}
-		let exts = try ParseExtensions(body, pos, pos + extLen)
-		for ext in exts {
-			let d = ext.data
-			if ext.extType == EXT_SUPPORTED_VERSIONS && d.Len() == 2 {
-				selectedVersion = ReadBeU16(d, 0)
-			} else if ext.extType == EXT_KEY_SHARE {
-				if isHrr {
-					if d.Len() == 2 {
-						selectedGroup = ReadBeU16(d, 0)
-					}
-				} else {
-					if d.Len() >= 4 {
-						selectedGroup = ReadBeU16(d, 0)
-						let keLen = ReadBeU16(d, 2)
-						if 4 + keLen == d.Len() {
-							serverKeyExchange = SliceBytes(d, 4, 4 + keLen)
-						}
-					}
-				}
-			} else if ext.extType == EXT_COOKIE && d.Len() >= 2 {
-				let cLen = ReadBeU16(d, 0)
-				if 2 + cLen == d.Len() {
-					cookie = SliceBytes(d, 2, 2 + cLen)
-				}
+		seenExts.Push(ext.extType)
+		let d = ext.data
+		if ext.extType == EXT_SUPPORTED_VERSIONS {
+			if d.Len() != 2 {
+				return .Err("tls: decode_error: malformed supported_versions in ServerHello")
 			}
+			selectedVersion = ReadBeU16(d, 0)
+		} else if ext.extType == EXT_KEY_SHARE {
+			if isHrr {
+				if d.Len() != 2 {
+					return .Err("tls: decode_error: malformed HelloRetryRequest key_share")
+				}
+				selectedGroup = ReadBeU16(d, 0)
+			} else {
+				if d.Len() < 4 {
+					return .Err("tls: decode_error: truncated ServerHello key_share")
+				}
+				selectedGroup = ReadBeU16(d, 0)
+				let keLen = ReadBeU16(d, 2)
+				if keLen == 0 || 4 + keLen != d.Len() {
+					return .Err("tls: decode_error: malformed ServerHello key_share length")
+				}
+				serverKeyExchange = SliceBytes(d, 4, 4 + keLen)
+			}
+		} else if ext.extType == EXT_COOKIE {
+			if d.Len() < 2 {
+				return .Err("tls: decode_error: truncated cookie extension")
+			}
+			let cLen = ReadBeU16(d, 0)
+			if cLen == 0 || 2 + cLen != d.Len() {
+				return .Err("tls: decode_error: malformed cookie extension length")
+			}
+			cookie = SliceBytes(d, 2, 2 + cLen)
 		}
 	}
 
 	if selectedVersion != 0x0304 {
 		return .Err("tls: peer did not negotiate TLS 1.3 (0x0304)")
+	}
+	if selectedGroup == 0 || (!isHrr && serverKeyExchange.Len() == 0) {
+		return .Err("tls: missing_extension: ServerHello missing key_share")
 	}
 	.Ok(ParsedServerHello{
 		random: random
@@ -179,14 +207,19 @@ pub fun ParseEncryptedExtensions(body: List[U8]) -> String ! String {
 	let exts = try ParseExtensions(body, 2, 2 + extLen)
 	var alpn = ""
 	for ext in exts {
-		if ext.extType == EXT_ALPN && ext.data.Len() >= 3 {
-			let listLen = ReadBeU16(ext.data, 0)
-			if 2 + listLen == ext.data.Len() {
-				let pLen = ext.data[2] as I64
-				if 3 + pLen <= ext.data.Len() {
-					alpn = BytesToString(SliceBytes(ext.data, 3, 3 + pLen))
-				}
+		if ext.extType == EXT_ALPN {
+			if ext.data.Len() < 3 {
+				return .Err("tls: decode_error: malformed ALPN extension in EncryptedExtensions")
 			}
+			let listLen = ReadBeU16(ext.data, 0)
+			if listLen == 0 || 2 + listLen != ext.data.Len() {
+				return .Err("tls: decode_error: invalid ALPN list length in EncryptedExtensions")
+			}
+			let pLen = ext.data[2] as I64
+			if pLen == 0 || 3 + pLen != ext.data.Len() {
+				return .Err("tls: decode_error: invalid ALPN protocol entry in EncryptedExtensions")
+			}
+			alpn = BytesToString(SliceBytes(ext.data, 3, 3 + pLen))
 		}
 	}
 	.Ok(alpn)

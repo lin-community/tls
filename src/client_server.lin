@@ -168,6 +168,9 @@ def TlsClient {
 			.None => try TlsRandomBytes(32)
 		}
 		var shares = try GenerateClientKeyShares(config.enablePostQuantum)
+		defer {
+			shares.Zeroize()
+		}
 		let emptyCookie: List[U8] = []
 		let ch1 = match config.clientHelloProfile {
 			.Some(p) => BuildClientHelloWithProfile(
@@ -198,11 +201,17 @@ def TlsClient {
 		try SendAllTcp(tcp, EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0301, ch1))
 
 		var hsReader = HandshakeReader.New(WireReader.New(tcp))
+		defer {
+			hsReader.Zeroize()
+		}
 		let shMsg1 = try hsReader.NextMessage()
 		if shMsg1.msgType != HS_SERVER_HELLO {
 			return .Err("tls: expected ServerHello, got handshake type " + (shMsg1.msgType as I64).ToString())
 		}
 		var sh = try ParseServerHello(shMsg1.body)
+		if sh.sessionIdEcho.AsSlice() != sessionId.AsSlice() {
+			return .Err("tls: illegal_parameter: ServerHello legacy_session_id_echo mismatch")
+		}
 		try ValidateServerHelloSuite(sh.cipherSuite, suites)
 
 		// Handle RFC 8446 §4.1.4 HelloRetryRequest (at most once)
@@ -216,6 +225,7 @@ def TlsClient {
 				.None => return .Err("tls: HelloRetryRequest asked for unsupported group")
 			}
 
+			shares.Zeroize()
 			let retryEntries: List[KeyShareEntry] = []
 			match reqGroup {
 				.X25519 => {
@@ -280,6 +290,9 @@ def TlsClient {
 			if sh.isHelloRetryRequest {
 				return .Err("tls: unexpected second HelloRetryRequest")
 			}
+			if sh.sessionIdEcho.AsSlice() != sessionId.AsSlice() {
+				return .Err("tls: illegal_parameter: ServerHello2 legacy_session_id_echo mismatch")
+			}
 			try ValidateServerHelloSuite(sh.cipherSuite, suites)
 			transcript.Update(shMsg2.raw)
 		} else {
@@ -298,14 +311,23 @@ def TlsClient {
 				.None => return .Err("tls: server selected X25519MLKEM768 but client offered none")
 			}
 		}
+		defer {
+			stdcrypto.Zeroize(sharedSecret.AsSlice())
+		}
 
 		let suite = sh.cipherSuite
 		let alg = suite.Hash()
 		var ks = KeySchedule.New(suite)
+		defer {
+			ks.Zeroize()
+		}
 		try ks.DeriveHandshakeSecrets(sharedSecret, transcript.CurrentHash(alg))
 
 		let serverHsCipher = try RecordCipher.FromTrafficSecret(suite, ks.serverHandshakeTrafficSecret)
 		var clientHsCipher = try RecordCipher.FromTrafficSecret(suite, ks.clientHandshakeTrafficSecret)
+		defer {
+			clientHsCipher.Zeroize()
+		}
 		hsReader.SetCipher(serverHsCipher)
 
 		// 1. EncryptedExtensions
@@ -414,8 +436,10 @@ def TlsClient {
 		try SendAllTcp(tcp, cfRec)
 
 		// Switch to application traffic keys
-		let readAppCipher = try RecordCipher.FromTrafficSecret(suite, ks.serverAppTrafficSecret)
-		let writeAppCipher = try RecordCipher.FromTrafficSecret(suite, ks.clientAppTrafficSecret)
+		let readAppSecret = CloneBytes(ks.serverAppTrafficSecret)
+		let writeAppSecret = CloneBytes(ks.clientAppTrafficSecret)
+		let readAppCipher = try RecordCipher.FromTrafficSecret(suite, readAppSecret)
+		let writeAppCipher = try RecordCipher.FromTrafficSecret(suite, writeAppSecret)
 		let emptyApp: List[U8] = []
 		let emptyHs: List[U8] = []
 		.Ok(TlsStream{
@@ -426,8 +450,8 @@ def TlsClient {
 			peerCerts: peerCerts
 			readCipher: readAppCipher
 			writeCipherBox: [writeAppCipher]
-			readSecret: ks.serverAppTrafficSecret
-			writeSecret: ks.clientAppTrafficSecret
+			readSecret: readAppSecret
+			writeSecret: writeAppSecret
 			readHdrBuf: List[U8].WithCapacity(5)
 			readCtBuf: List[U8].WithCapacity(MAX_TLS_CIPHERTEXT_LEN)
 			writeRecBuf: List[U8].WithCapacity(5 + MAX_TLS_PLAINTEXT_LEN + 1 + 16)
@@ -592,6 +616,9 @@ def TlsServer {
 		}
 
 		var hsReader = HandshakeReader.New(WireReader.New(tcpMut))
+		defer {
+			hsReader.Zeroize()
+		}
 		var chMsg1 = HandshakeMessage{ msgType: 0u8; body: []; raw: [] }
 		var rawClientHelloWire: List[U8] = []
 		match inspector {
@@ -716,9 +743,15 @@ def TlsServer {
 		// Perform server key exchange
 		var serverShare: List[U8] = []
 		var sharedSecret: List[U8] = []
+		defer {
+			stdcrypto.Zeroize(sharedSecret.AsSlice())
+		}
 		match group {
 			.X25519 => {
-				let srvKp = try X25519GenerateKey()
+				var srvKp = try X25519GenerateKey()
+				defer {
+					srvKp.Zeroize()
+				}
 				sharedSecret = try X25519SharedSecret(srvKp.privateKey, clientShareBytes)
 				serverShare = srvKp.publicKey
 			}
@@ -749,8 +782,14 @@ def TlsServer {
 
 		// Derive handshake traffic keys
 		var ks = KeySchedule.New(suite)
+		defer {
+			ks.Zeroize()
+		}
 		try ks.DeriveHandshakeSecrets(sharedSecret, transcript.CurrentHash(alg))
 		var serverHsCipher = try RecordCipher.FromTrafficSecret(suite, ks.serverHandshakeTrafficSecret)
+		defer {
+			serverHsCipher.Zeroize()
+		}
 		let clientHsCipher = try RecordCipher.FromTrafficSecret(suite, ks.clientHandshakeTrafficSecret)
 		hsReader.SetCipher(clientHsCipher)
 
@@ -788,6 +827,12 @@ def TlsServer {
 		let chToSfHash = transcript.CurrentHash(alg)
 		try ks.DeriveApplicationSecrets(chToSfHash)
 		var writeAppCipher = try RecordCipher.FromTrafficSecret(suite, ks.serverAppTrafficSecret)
+		var writeAppCipherTransferred = false
+		defer {
+			if !writeAppCipherTransferred {
+				writeAppCipher.Zeroize()
+			}
+		}
 
 		// If mTLS is required, read & strictly verify client Certificate + CertificateVerify (fail-closed)
 		var peerClientCerts: List[X509Cert] = []
@@ -858,9 +903,12 @@ def TlsServer {
 			return .Err("tls: decrypt_error: client Finished verify_data mismatch")
 		}
 
-		let readAppCipher = try RecordCipher.FromTrafficSecret(suite, ks.clientAppTrafficSecret)
+		let readAppSecret = CloneBytes(ks.clientAppTrafficSecret)
+		let writeAppSecret = CloneBytes(ks.serverAppTrafficSecret)
+		let readAppCipher = try RecordCipher.FromTrafficSecret(suite, readAppSecret)
 		let emptyApp: List[U8] = []
 		let emptyHs: List[U8] = []
+		writeAppCipherTransferred = true
 		let stream = TlsStream{
 			wire: hsReader.wire
 			suite: suite
@@ -869,8 +917,8 @@ def TlsServer {
 			peerCerts: peerClientCerts
 			readCipher: readAppCipher
 			writeCipherBox: [writeAppCipher]
-			readSecret: ks.clientAppTrafficSecret
-			writeSecret: ks.serverAppTrafficSecret
+			readSecret: readAppSecret
+			writeSecret: writeAppSecret
 			readHdrBuf: List[U8].WithCapacity(5)
 			readCtBuf: List[U8].WithCapacity(MAX_TLS_CIPHERTEXT_LEN)
 			writeRecBuf: List[U8].WithCapacity(5 + MAX_TLS_PLAINTEXT_LEN + 1 + 16)

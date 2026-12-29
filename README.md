@@ -8,7 +8,7 @@ Pure-Lin **RFC 8446 TLS 1.3** client, server, mutual TLS (**mTLS**) authenticati
 
 ```toml
 [dependencies]
-"lin-community/tls" = "0.5.0"
+"lin-community/tls" = "0.5.1"
 ```
 
 Requires Lin `>=0.22.0`.
@@ -120,7 +120,7 @@ stream.SetReadTimeout(time.Duration.Zero())
 ## Known Limitations
 
 - **TLS 1.3 only**: TLS 1.2 and earlier protocol versions, renegotiation, and legacy cipher suites are not supported.
-- **Server signing keys (TL-1)**: `TlsServer` currently signs `CertificateVerify` only with Ed25519 (`TlsServerConfig.ed25519Seed` / `FromEd25519Pem` / `SelfSignedEd25519`). ECDSA P-256 and RSA-PSS are supported for **client-side verification** of peer certificates and `CertificateVerify` messages, but the server does not yet expose RSA-PSS or ECDSA P-256 signing keys; public CA-issued RSA/ECDSA server certificates cannot yet be used with the built-in server. Use Ed25519 server certificates (or terminate TLS with a reverse proxy and use this package as a TLS 1.3 client).
+- **Server signing keys**: `TlsServer` supports Ed25519 (`0x0807`) and ECDSA P-256 (`0x0403`) signing keys (`FromPem`, `FromEd25519Pem`, `FromEcdsaP256Pem`, `SelfSignedEd25519`, `SelfSignedEcdsaP256`, `SelfSignedDual` with dynamic selection by client `signature_algorithms`). RSA server signing keys are not yet supported; RSA-PSS and RSA-PKCS#1 v1.5 are supported on the client side for verifying peer certificates and `CertificateVerify`.
 - **ALPN / HTTP**: ALPN protocol negotiation is implemented (`h2`, `http/1.1`, etc.), but the built-in `HttpsGet`/`HttpsPost` HTTP client speaks HTTP/1.1 only and does not implement HTTP/2 framing or HPACK. The client rejects a ServerHello selecting a cipher suite it did not offer (downgrade detection) and rejects any EncryptedExtensions ALPN selection that was not offered (an absent ALPN extension is accepted as `""`).
 - **Live timeout semantics**: `TlsClientConfig.readTimeoutMs`/`writeTimeoutMs` remain the per-connection defaults applied before the handshake; `SetReadTimeout`/`SetWriteTimeout` override them live on the established stream. Timeouts apply per TCP read/write operation (not as a whole-operation deadline across multi-record reads/writes). A read timeout returns `.Err("tls: tcp read failed: ...")` without closing the stream, so subsequent reads can continue once data arrives; a write timeout may leave a TLS record partially written, so callers should close and reconnect after a write timeout.
 - **EOF / truncation handling**: Only a TLS `close_notify` alert is treated as clean EOF (returning an empty read). An abrupt TCP close or truncated record returns an error to callers rather than silently looking like end-of-stream.

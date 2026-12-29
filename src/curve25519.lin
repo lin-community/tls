@@ -15,6 +15,11 @@ def X25519KeyPair {
 	pub fun SharedSecret(self, peerPublic: List[U8]) -> List[U8] ! String {
 		X25519SharedSecret(self.privateKey, peerPublic)
 	}
+
+	/// Securely zeroizes the 32-byte ephemeral X25519 private scalar.
+	pub fun Zeroize(var self) {
+		stdcrypto.Zeroize(self.privateKey.AsSlice())
+	}
 }
 
 /// Constant-time check returning `true` iff every byte in `bytes` is zero.
@@ -88,6 +93,12 @@ def Ed25519KeyPair {
 	/// Signs `message` deterministically under RFC 8032 Ed25519, returning a 64-byte signature.
 	pub fun Sign(self, message: List[U8]) -> List[U8] ! String {
 		Ed25519Sign(self.privateKey, message)
+	}
+
+	/// Securely zeroizes the Ed25519 seed and expanded private key bytes.
+	pub fun Zeroize(var self) {
+		stdcrypto.Zeroize(self.seed.AsSlice())
+		stdcrypto.Zeroize(self.privateKey.AsSlice())
 	}
 }
 

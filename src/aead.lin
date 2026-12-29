@@ -108,6 +108,11 @@ def AesGcmCipher {
 			}
 		}
 	}
+
+	/// Securely zeroizes the expanded AES-GCM round-key and GHASH state.
+	pub fun Zeroize(var self) {
+		self.stdInner.Zeroize()
+	}
 }
 
 /// Returns the FIPS 197 AES S-box entry for `x`.

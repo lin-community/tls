@@ -1,6 +1,8 @@
 //! RFC 8446 §7.1 TLS 1.3 cipher suites, named groups, signature schemes,
 //! transcript hashing, key schedule, traffic keys, and Finished MAC derivation.
 
+import std.crypto as stdcrypto
+
 /// TLS 1.3 cipher suite identifiers (RFC 8446 Appendix B.4).
 pub enum CipherSuite {
 	TlsAes128GcmSha256
@@ -123,6 +125,14 @@ pub struct TrafficKeys {
 	pub iv: List[U8]
 }
 
+def TrafficKeys {
+	/// Securely zeroizes the AEAD key and IV buffers.
+	pub fun Zeroize(var self) {
+		stdcrypto.Zeroize(self.key.AsSlice())
+		stdcrypto.Zeroize(self.iv.AsSlice())
+	}
+}
+
 /// Derives RFC 8446 §7.3 AEAD `key` and `iv` from a `trafficSecret`.
 pub fun DeriveTrafficKeys(suite: CipherSuite, trafficSecret: List[U8]) -> TrafficKeys ! String {
 	let alg = suite.Hash()
@@ -149,6 +159,9 @@ pub fun ComputeRecordNonce(iv: List[U8], seq: U64) -> List[U8] {
 /// `HMAC(HKDF-Expand-Label(baseSecret, "finished", "", Hash.length), transcriptHash)`.
 pub fun ComputeFinishedVerifyData(alg: HashAlg, baseSecret: List[U8], transcriptHash: List[U8]) -> List[U8] ! String {
 	let finishedKey = try HkdfExpandLabel(alg, baseSecret, "finished", [], alg.DigestLen())
+	defer {
+		stdcrypto.Zeroize(finishedKey.AsSlice())
+	}
 	.Ok(HmacDigest(alg, finishedKey, transcriptHash))
 }
 
@@ -242,6 +255,9 @@ def KeySchedule {
 		let alg = self.suite.Hash()
 		let emptyHash = HashDigest(alg, [])
 		let derived = try DeriveSecretFromHash(alg, self.earlySecret, "derived", emptyHash)
+		defer {
+			stdcrypto.Zeroize(derived.AsSlice())
+		}
 		self.handshakeSecret = HkdfExtract(alg, derived, sharedSecret)
 		self.clientHandshakeTrafficSecret = try DeriveSecretFromHash(alg, self.handshakeSecret, "c hs traffic", chToShHash)
 		self.serverHandshakeTrafficSecret = try DeriveSecretFromHash(alg, self.handshakeSecret, "s hs traffic", chToShHash)
@@ -255,10 +271,24 @@ def KeySchedule {
 		let alg = self.suite.Hash()
 		let emptyHash = HashDigest(alg, [])
 		let derived = try DeriveSecretFromHash(alg, self.handshakeSecret, "derived", emptyHash)
+		defer {
+			stdcrypto.Zeroize(derived.AsSlice())
+		}
 		let zeros = ZeroBytes(alg.DigestLen())
 		self.masterSecret = HkdfExtract(alg, derived, zeros)
 		self.clientAppTrafficSecret = try DeriveSecretFromHash(alg, self.masterSecret, "c ap traffic", chToSfHash)
 		self.serverAppTrafficSecret = try DeriveSecretFromHash(alg, self.masterSecret, "s ap traffic", chToSfHash)
 		.Ok(.())
+	}
+
+	/// Securely zeroizes all TLS 1.3 key-schedule secrets held by this state machine.
+	pub fun Zeroize(var self) {
+		stdcrypto.Zeroize(self.earlySecret.AsSlice())
+		stdcrypto.Zeroize(self.handshakeSecret.AsSlice())
+		stdcrypto.Zeroize(self.clientHandshakeTrafficSecret.AsSlice())
+		stdcrypto.Zeroize(self.serverHandshakeTrafficSecret.AsSlice())
+		stdcrypto.Zeroize(self.masterSecret.AsSlice())
+		stdcrypto.Zeroize(self.clientAppTrafficSecret.AsSlice())
+		stdcrypto.Zeroize(self.serverAppTrafficSecret.AsSlice())
 	}
 }

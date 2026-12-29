@@ -1,0 +1,1194 @@
+//! Security, RFC 8448 §3 golden vector, X.509 CVE, PQ tamper, zeroization, and
+//! 8-coroutine concurrent TLS 1.3 loopback `--race` stress test suite.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.net
+import std.testing
+
+fun IsAllZeroBytes(xs: List[U8]) -> Bool {
+	for b in xs {
+		if b != 0u8 {
+			return false
+		}
+	}
+	true
+}
+
+@Test
+fun TestRfc8448Section3FullGoldenVectorsAndRecordAead(t: ^testing.Test) {
+	// Complete RFC 8448 Section 3 (Simple 1-RTT Handshake, TLS_AES_128_GCM_SHA256) golden vectors:
+	// early -> derived -> handshake -> c/s hs traffic + key/iv + finished -> derived -> master -> c/s ap traffic + key/iv
+	// plus byte-exact Client Finished encrypted record (17 03 03 00 35 || 53B ciphertext).
+	let emptyHash = HashDigest(.Sha256, [])
+	t.Equal(BytesToHex(emptyHash), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+
+	let shared = MustHex(t, "8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d")
+	let chToShHash = MustHex(t, "860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
+	let chToSfHash = MustHex(t, "9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13")
+
+	var ks = KeySchedule.New(.TlsAes128GcmSha256)
+	t.Equal(BytesToHex(ks.earlySecret), "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a")
+
+	let derivedEarly = match DeriveSecretFromHash(.Sha256, ks.earlySecret, "derived", emptyHash) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(derivedEarly), "6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba")
+
+	if let .Err(e) = ks.DeriveHandshakeSecrets(shared, chToShHash) {
+		t.Fail(e)
+		return
+	}
+	t.Equal(BytesToHex(ks.handshakeSecret), "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac")
+	t.Equal(
+		BytesToHex(ks.clientHandshakeTrafficSecret),
+		"b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21",
+	)
+	t.Equal(
+		BytesToHex(ks.serverHandshakeTrafficSecret),
+		"b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38",
+	)
+
+	let cHsKeys = match DeriveTrafficKeys(.TlsAes128GcmSha256, ks.clientHandshakeTrafficSecret) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(cHsKeys.key), "dbfaa693d1762c5b666af5d950258d01")
+	t.Equal(BytesToHex(cHsKeys.iv), "5bd3c71b836e0b76bb73265f")
+
+	let sHsKeys = match DeriveTrafficKeys(.TlsAes128GcmSha256, ks.serverHandshakeTrafficSecret) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(sHsKeys.key), "3fce516009c21727d0f2e4e86ee403bc")
+	t.Equal(BytesToHex(sHsKeys.iv), "5d313eb2671276ee13000b30")
+
+	let sFinKey = match HkdfExpandLabel(.Sha256, ks.serverHandshakeTrafficSecret, "finished", [], 32) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(sFinKey), "008d3b66f816ea559f96b537e885c31fc068bf492c652f01f288a1d8cdc19fc8")
+
+	let cFinKey = match HkdfExpandLabel(.Sha256, ks.clientHandshakeTrafficSecret, "finished", [], 32) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(cFinKey), "b80ad01015fb2f0bd65ff7d4da5d6bf83f84821d1f87fdc7d3c75b5a7b42d9c4")
+
+	let derivedHs = match DeriveSecretFromHash(.Sha256, ks.handshakeSecret, "derived", emptyHash) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(derivedHs), "43de77e0c77713859a944db9db2590b53190a65b3ee2e4f12dd7a0bb7ce254b4")
+
+	if let .Err(e) = ks.DeriveApplicationSecrets(chToSfHash) {
+		t.Fail(e)
+		return
+	}
+	t.Equal(BytesToHex(ks.masterSecret), "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919")
+	t.Equal(BytesToHex(ks.clientAppTrafficSecret), "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5")
+	t.Equal(BytesToHex(ks.serverAppTrafficSecret), "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643")
+
+	let cApKeys = match DeriveTrafficKeys(.TlsAes128GcmSha256, ks.clientAppTrafficSecret) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(cApKeys.key), "17422dda596ed5d9acd890e3c63f5051")
+	t.Equal(BytesToHex(cApKeys.iv), "5b78923dee08579033e523d9")
+
+	let sApKeys = match DeriveTrafficKeys(.TlsAes128GcmSha256, ks.serverAppTrafficSecret) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(sApKeys.key), "9f02283b6c9c07efc26bb9f2ac92e356")
+	t.Equal(BytesToHex(sApKeys.iv), "cf782b88dd83549aadf1e984")
+
+	let cFin = match ComputeFinishedVerifyData(.Sha256, ks.clientHandshakeTrafficSecret, chToSfHash) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(BytesToHex(cFin), "a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61")
+
+	// Cross-verify RFC 8448 §3 exact encrypted Client Finished record (seq=0 under c hs traffic)
+	let cfMsg = BuildFinishedMessage(cFin)
+	var cfEnc = match RecordCipher.FromTrafficSecret(.TlsAes128GcmSha256, ks.clientHandshakeTrafficSecret) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let cfRec = match cfEnc.EncryptRecord(CONTENT_HANDSHAKE, cfMsg) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let rfc8448ClientFinishedRecordHex = "170303003575ec4dc238cce60b298044a71e219c56cc77b0517fe9b93c7a4bfc44d87f38f80338ac98fc46deb384bd1caeacab6867d726c40546"
+	t.Equal(BytesToHex(cfRec), rfc8448ClientFinishedRecordHex)
+
+	// Decrypt the exact RFC 8448 wire record back to Client Finished
+	var cfDec = match RecordCipher.FromTrafficSecret(.TlsAes128GcmSha256, ks.clientHandshakeTrafficSecret) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let rfcRecBytes = MustHex(t, rfc8448ClientFinishedRecordHex)
+	let dec = match cfDec.DecryptRecord(SliceBytes(rfcRecBytes, 0, 5), SliceBytes(rfcRecBytes, 5, rfcRecBytes.Len())) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(dec.contentType == CONTENT_HANDSHAKE, "RFC 8448 decrypted inner type must be handshake (22)")
+	t.Equal(BytesToHex(dec.payload), BytesToHex(cfMsg))
+}
+
+@Test
+fun TestVolatileSecretZeroization(t: ^testing.Test) {
+	// KeySchedule + TrafficKeys + RecordCipher (AES-GCM & ChaCha20) + X25519 + Ed25519 + X25519MLKEM768 + ClientKeyShares
+	let shared = MustHex(t, "8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d")
+	let h1 = MustHex(t, "860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
+	let h2 = MustHex(t, "9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13")
+	var ks = KeySchedule.New(.TlsAes128GcmSha256)
+	t.Assert(ks.DeriveHandshakeSecrets(shared, h1).IsOk(), "DeriveHandshakeSecrets")
+	t.Assert(ks.DeriveApplicationSecrets(h2).IsOk(), "DeriveApplicationSecrets")
+	t.Assert(!IsAllZeroBytes(ks.handshakeSecret), "handshakeSecret should be non-zero before Zeroize")
+	t.Assert(!IsAllZeroBytes(ks.serverAppTrafficSecret), "serverAppTrafficSecret should be non-zero before Zeroize")
+	ks.Zeroize()
+	t.Assert(IsAllZeroBytes(ks.earlySecret), "earlySecret zeroized")
+	t.Assert(IsAllZeroBytes(ks.handshakeSecret), "handshakeSecret zeroized")
+	t.Assert(IsAllZeroBytes(ks.clientHandshakeTrafficSecret), "clientHandshakeTrafficSecret zeroized")
+	t.Assert(IsAllZeroBytes(ks.serverHandshakeTrafficSecret), "serverHandshakeTrafficSecret zeroized")
+	t.Assert(IsAllZeroBytes(ks.masterSecret), "masterSecret zeroized")
+	t.Assert(IsAllZeroBytes(ks.clientAppTrafficSecret), "clientAppTrafficSecret zeroized")
+	t.Assert(IsAllZeroBytes(ks.serverAppTrafficSecret), "serverAppTrafficSecret zeroized")
+
+	let secret32 = MustHex(t, "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+	var tk = match DeriveTrafficKeys(.TlsChacha20Poly1305Sha256, secret32) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsAllZeroBytes(tk.key), "traffic key non-zero before Zeroize")
+	tk.Zeroize()
+	t.Assert(IsAllZeroBytes(tk.key), "traffic key zeroized")
+	t.Assert(IsAllZeroBytes(tk.iv), "traffic iv zeroized")
+
+	var rcAes = match RecordCipher.FromTrafficSecret(.TlsAes128GcmSha256, secret32) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	rcAes.Zeroize()
+	t.Assert(IsAllZeroBytes(rcAes.rawKey), "AES RecordCipher rawKey zeroized")
+	t.Assert(IsAllZeroBytes(rcAes.iv), "AES RecordCipher iv zeroized")
+
+	var rcCc = match RecordCipher.FromTrafficSecret(.TlsChacha20Poly1305Sha256, secret32) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	rcCc.Zeroize()
+	t.Assert(IsAllZeroBytes(rcCc.chachaKey), "ChaCha RecordCipher key zeroized")
+	t.Assert(IsAllZeroBytes(rcCc.rawKey), "ChaCha RecordCipher rawKey zeroized")
+	t.Assert(IsAllZeroBytes(rcCc.iv), "ChaCha RecordCipher iv zeroized")
+
+	var shares = match GenerateClientKeyShares(true) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(!IsAllZeroBytes(shares.x25519Priv), "client X25519 priv non-zero before Zeroize")
+	shares.Zeroize()
+	t.Assert(IsAllZeroBytes(shares.x25519Priv), "client X25519 priv zeroized")
+	t.Assert(shares.pqKeyPair == .None, "client pqKeyPair cleared after Zeroize")
+
+	var edKp = match Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	edKp.Zeroize()
+	t.Assert(IsAllZeroBytes(edKp.seed), "Ed25519 seed zeroized")
+	t.Assert(IsAllZeroBytes(edKp.privateKey), "Ed25519 privateKey zeroized")
+}
+
+@Test
+fun TestDowngradeSentinelAndServerHelloHardening(t: ^testing.Test) {
+	// Unit checks for RFC 8446 §4.1.3 DOWNGRD\x01 (TLS 1.2) and DOWNGRD\x00 (TLS <=1.1) sentinels
+	let kp = match X25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let sid = ZeroBytes(32)
+	let randTls12 = ZeroBytes(32)
+	let d12 = StringToBytes("DOWNGRD")
+	d12.Push(0x01u8)
+	var i: I64 = 0
+	for i < 8 {
+		randTls12.Set(24 + i, d12[i])
+		i += 1
+	}
+	t.Assert(HasTlsDowngradeSentinel(randTls12), "DOWNGRD\\x01 must be detected")
+
+	let sh12 = BuildServerHello(randTls12, sid, .TlsAes128GcmSha256, .X25519, kp.publicKey)
+	match ParseServerHello(SliceBytes(sh12, 4, sh12.Len())) {
+		.Ok(_) => t.Fail("ServerHello with DOWNGRD\\x01 sentinel MUST be rejected")
+		.Err(e) => t.Assert(e.Contains("downgrade sentinel"), "expected downgrade sentinel error, got: " + e)
+	}
+
+	let randTls11 = CloneBytes(randTls12)
+	randTls11.Set(31, 0x00u8)
+	t.Assert(HasTlsDowngradeSentinel(randTls11), "DOWNGRD\\x00 must be detected")
+	let sh11 = BuildServerHello(randTls11, sid, .TlsAes128GcmSha256, .X25519, kp.publicKey)
+	match ParseServerHello(SliceBytes(sh11, 4, sh11.Len())) {
+		.Ok(_) => t.Fail("ServerHello with DOWNGRD\\x00 sentinel MUST be rejected")
+		.Err(e) => t.Assert(e.Contains("downgrade sentinel"), "expected downgrade sentinel error, got: " + e)
+	}
+
+	// Trailing garbage after ServerHello extensions must be rejected
+	let okRand = ZeroBytes(32)
+	okRand.Set(0, 0x55u8)
+	let validSh = BuildServerHello(okRand, sid, .TlsAes128GcmSha256, .X25519, kp.publicKey)
+	let validBody = SliceBytes(validSh, 4, validSh.Len())
+	t.Assert(ParseServerHello(validBody).IsOk(), "clean ServerHello should parse")
+	let trailing = CloneBytes(validBody)
+	trailing.Push(0x00u8)
+	t.Assert(ParseServerHello(trailing).IsErr(), "ServerHello with trailing bytes must be rejected")
+
+	// Live loopback test: malicious server sends DOWNGRD\x01 sentinel -> client fails closed
+	var srvListener = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port = srvListener.Port() as I64
+	defer {
+		srvListener.Close()
+	}
+
+	let srvTask = spawn {
+		if let .Ok(tcp) = srvListener.Accept() {
+			var conn = tcp
+			defer {
+				conn.Close()
+			}
+			var hsR = HandshakeReader.New(WireReader.New(conn))
+			if let .Ok(chMsg) = hsR.NextMessage() {
+				if let .Ok(ch) = ParseClientHello(chMsg.body) {
+					let badSh = BuildServerHello(randTls12, ch.sessionId, .TlsAes128GcmSha256, .X25519, kp.publicKey)
+					_ = SendAllTcp(conn, EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0303, badSh))
+					WaitPeerClose(conn)
+				}
+			}
+		}
+	}
+
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.insecureSkipVerify = true
+	cliCfg.enablePostQuantum = false
+	match TlsClient.Connect("127.0.0.1", port, cliCfg) {
+		.Ok(s) => {
+			var sm = s
+			sm.Close()
+			t.Fail("TlsClient MUST reject ServerHello carrying DOWNGRD\\x01 over live loopback")
+		}
+		.Err(e) => t.Assert(e.Contains("downgrade sentinel"), "expected downgrade error, got: " + e)
+	}
+	srvTask.Join()
+}
+
+@Test
+fun TestSessionIdEchoMismatchAndTamperedFinishedRejected(t: ^testing.Test) {
+	// Case 1: ServerHello with wrong legacy_session_id_echo must be rejected by TlsClient
+	var srvL1 = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port1 = srvL1.Port() as I64
+	defer {
+		srvL1.Close()
+	}
+
+	let srvTask1 = spawn {
+		if let .Ok(tcp) = srvL1.Accept() {
+			var conn = tcp
+			defer {
+				conn.Close()
+			}
+			var hsR = HandshakeReader.New(WireReader.New(conn))
+			if let .Ok(chMsg) = hsR.NextMessage() {
+				if let .Ok(ch) = ParseClientHello(chMsg.body) {
+					let wrongSid = CloneBytes(ch.sessionId)
+					if wrongSid.Len() > 0 {
+						wrongSid.Set(0, wrongSid[0] ^ 0xFFu8)
+					}
+					if let .Ok(srvKp) = X25519GenerateKey() {
+						let srvRand = ZeroBytes(32)
+						let sh = BuildServerHello(srvRand, wrongSid, .TlsAes128GcmSha256, .X25519, srvKp.publicKey)
+						_ = SendAllTcp(conn, EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0303, sh))
+						WaitPeerClose(conn)
+					}
+				}
+			}
+		}
+	}
+
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.insecureSkipVerify = true
+	cliCfg.enablePostQuantum = false
+	match TlsClient.Connect("127.0.0.1", port1, cliCfg) {
+		.Ok(s) => {
+			var sm = s
+			sm.Close()
+			t.Fail("TlsClient MUST reject mismatched legacy_session_id_echo")
+		}
+		.Err(e) => t.Assert(e.Contains("legacy_session_id_echo"), "expected session_id echo error, got: " + e)
+	}
+	srvTask1.Join()
+
+	// Case 2: Tampered Server Finished verify_data (1-bit flip) MUST fail closed
+	var srvL2 = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port2 = srvL2.Port() as I64
+	defer {
+		srvL2.Close()
+	}
+
+	let srvCert = match TlsServerCertificate.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	let srvTask2 = spawn {
+		if let .Ok(tcp) = srvL2.Accept() {
+			var conn = tcp
+			defer {
+				conn.Close()
+			}
+			var hsR = HandshakeReader.New(WireReader.New(conn))
+			if let .Ok(chMsg) = hsR.NextMessage() {
+				if let .Ok(ch) = ParseClientHello(chMsg.body) {
+					if let .Some(cliShare) = FindKeyShare(ch.keyShares, NamedGroup.X25519.Code()) {
+						if let .Ok(srvKp) = X25519GenerateKey() {
+							if let .Ok(ss) = X25519SharedSecret(srvKp.privateKey, cliShare) {
+								var tr = Transcript.New()
+								tr.Update(chMsg.raw)
+								let sRand = ZeroBytes(32)
+								let sh = BuildServerHello(
+									sRand,
+									ch.sessionId,
+									.TlsAes128GcmSha256,
+									.X25519,
+									srvKp.publicKey,
+								)
+								tr.Update(sh)
+								_ = SendAllTcp(conn, EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0303, sh))
+								var ks = KeySchedule.New(.TlsAes128GcmSha256)
+								if ks.DeriveHandshakeSecrets(ss, tr.CurrentHash(.Sha256))
+										.IsOk() {
+									if let .Ok(sHs) = RecordCipher.FromTrafficSecret(.TlsAes128GcmSha256, ks.serverHandshakeTrafficSecret) {
+										var sHsMut = sHs
+										let ee = BuildEncryptedExtensions("")
+										tr.Update(ee)
+										if let .Ok(r) = sHsMut.EncryptRecord(CONTENT_HANDSHAKE, ee) {
+											_ = SendAllTcp(conn, r)
+										}
+										let cert = BuildCertificateMessage(srvCert.certChainDer)
+										tr.Update(cert)
+										if let .Ok(r) = sHsMut.EncryptRecord(CONTENT_HANDSHAKE, cert) {
+											_ = SendAllTcp(conn, r)
+										}
+										if let .Ok(cv) = BuildCertificateVerifyEd25519(
+											srvCert.ed25519Seed,
+											true,
+											tr.CurrentHash(.Sha256),
+										) {
+											tr.Update(cv)
+											if let .Ok(r) = sHsMut.EncryptRecord(CONTENT_HANDSHAKE, cv) {
+												_ = SendAllTcp(conn, r)
+											}
+										}
+										if let .Ok(sf) = ComputeFinishedVerifyData(
+											.Sha256,
+											ks.serverHandshakeTrafficSecret,
+											tr.CurrentHash(.Sha256),
+										) {
+											// Flip 1 bit in Server Finished verify_data
+											sf.Set(0, sf[0] ^ 0x01u8)
+											let badSf = BuildFinishedMessage(sf)
+											if let .Ok(r) = sHsMut.EncryptRecord(CONTENT_HANDSHAKE, badSf) {
+												_ = SendAllTcp(conn, r)
+											}
+										}
+										WaitPeerClose(conn)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	match TlsClient.Connect("127.0.0.1", port2, cliCfg) {
+		.Ok(s) => {
+			var sm = s
+			sm.Close()
+			t.Fail("TlsClient MUST reject 1-bit tampered Server Finished")
+		}
+		.Err(e) => t.Assert(e.Contains("Finished verify_data mismatch"), "expected Finished mismatch, got: " + e)
+	}
+	srvTask2.Join()
+}
+
+@Test
+fun TestX509CveTortureSuite(t: ^testing.Test) {
+	let nowUnix: I64 = 1767225600 // 2026-01-01T00:00:00Z
+	let caKp = match Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let leafKp = match Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let caDer = match BuildSignedEd25519CertDer(
+		caKp,
+		"Torture Root CA",
+		caKp.publicKey,
+		"Torture Root CA",
+		"20200101000000Z",
+		"20400101000000Z",
+		true,
+		[],
+		[],
+		32,
+		false,
+		false,
+		1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let caCert = match ParseX509Der(caDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	// 1. Expired leaf certificate MUST be rejected
+	let expiredDer = match BuildSignedEd25519CertDer(
+		caKp,
+		"Torture Root CA",
+		leafKp.publicKey,
+		"api.example.com",
+		"20200101000000Z",
+		"20250101000000Z",
+		false,
+		["api.example.com"],
+		[],
+		1,
+		true,
+		false,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let expiredCert = match ParseX509Der(expiredDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(
+		VerifyCertificateChain([expiredCert], [caCert], "api.example.com", nowUnix).IsErr(),
+		"expired leaf cert MUST be rejected",
+	)
+
+	// 2. Not-yet-valid leaf certificate MUST be rejected
+	let futureDer = match BuildSignedEd25519CertDer(
+		caKp,
+		"Torture Root CA",
+		leafKp.publicKey,
+		"api.example.com",
+		"20300101000000Z",
+		"20350101000000Z",
+		false,
+		["api.example.com"],
+		[],
+		1,
+		true,
+		false,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let futureCert = match ParseX509Der(futureDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(
+		VerifyCertificateChain([futureCert], [caCert], "api.example.com", nowUnix).IsErr(),
+		"not-yet-valid leaf cert MUST be rejected",
+	)
+
+	// 3. Wildcard overmatch & wrong-hostname torture
+	let wildDer = match BuildSignedEd25519CertDer(
+		caKp,
+		"Torture Root CA",
+		leafKp.publicKey,
+		"*.example.com",
+		"20200101000000Z",
+		"20400101000000Z",
+		false,
+		["*.example.com"],
+		[],
+		1,
+		true,
+		false,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let wildCert = match ParseX509Der(wildDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(
+		VerifyCertificateChain([wildCert], [caCert], "api.example.com", nowUnix).IsOk(),
+		"*.example.com MUST match api.example.com",
+	)
+	t.Assert(
+		VerifyCertificateChain([wildCert], [caCert], "a.b.example.com", nowUnix).IsErr(),
+		"*.example.com MUST NOT match a.b.example.com",
+	)
+	t.Assert(
+		VerifyCertificateChain([wildCert], [caCert], "example.com", nowUnix).IsErr(),
+		"*.example.com MUST NOT match bare apex example.com",
+	)
+	t.Assert(
+		VerifyCertificateChain([wildCert], [caCert], "evil-example.com", nowUnix).IsErr(),
+		"*.example.com MUST NOT match evil-example.com",
+	)
+	t.Assert(!MatchDnsName("*.*.example.com", "a.*.example.com"), "double wildcard MUST NOT match")
+	t.Assert(!MatchDnsName("*.com", "example.com"), "TLD wildcard MUST NOT match")
+	t.Assert(!MatchDnsName("*.example.com", ".example.com"), "leading dot host MUST NOT match")
+	t.Assert(!MatchDnsName("*.example.com", "*.example.com"), "wildcard in target host MUST NOT match")
+	t.Assert(!MatchDnsName("a*.example.com", "ab.example.com"), "partial-label wildcard MUST NOT match")
+
+	// 4. Missing serverAuth EKU (clientAuth-only EKU) MUST be rejected for server verification
+	let noServerEkuDer = match BuildSignedEd25519CertDer(
+		caKp,
+		"Torture Root CA",
+		leafKp.publicKey,
+		"api.example.com",
+		"20200101000000Z",
+		"20400101000000Z",
+		false,
+		["api.example.com"],
+		[],
+		1,
+		false,
+		true,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let noServerEkuCert = match ParseX509Der(noServerEkuDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(
+		VerifyCertificateChain([noServerEkuCert], [caCert], "api.example.com", nowUnix).IsErr(),
+		"cert with EKU missing serverAuth MUST be rejected",
+	)
+
+	// 5. Self-signed untrusted cert (not in roots) MUST be rejected
+	let untrustedDer = match BuildSelfSignedEd25519CertDer(leafKp, "api.example.com", ["api.example.com"], []) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let untrustedCert = match ParseX509Der(untrustedDer) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(
+		VerifyCertificateChain([untrustedCert], [caCert], "api.example.com", nowUnix).IsErr(),
+		"self-signed untrusted cert MUST be rejected",
+	)
+
+	// 6. Trailing DER bytes after Certificate SEQUENCE MUST be rejected
+	let smuggled = CloneBytes(wildDer)
+	smuggled.Push(0x00u8)
+	t.Assert(ParseX509Der(smuggled).IsErr(), "trailing DER bytes after Certificate MUST be rejected")
+}
+
+@Test
+fun TestOversizedRecordAndZeroLengthHandshakeRejected(t: ^testing.Test) {
+	// 1. Plaintext record > 16384 bytes (16385B handshake record) MUST be rejected with record_overflow
+	let srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var srvL1 = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port1 = srvL1.Port() as I64
+	defer {
+		srvL1.Close()
+	}
+
+	let cliTask1 = spawn {
+		let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port1 as U16)
+		if let .Ok(tcp) = net.TcpStream.Connect(addr) {
+			var conn = tcp
+			defer {
+				conn.Close()
+			}
+			// Send header claiming 16385-byte plaintext Handshake record (> 16384)
+			let hdr: List[U8] = [CONTENT_HANDSHAKE, 0x03u8, 0x01u8, 0x40u8, 0x01u8]
+			_ = SendAllTcp(conn, hdr)
+			WaitPeerClose(conn)
+		}
+	}
+
+	var a1 = match srvL1.Accept() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			cliTask1.Join()
+			return
+		}
+	}
+	defer {
+		a1.Close()
+	}
+	match TlsServer.Accept(a1, srvCfg) {
+		.Ok(s) => {
+			var sm = s
+			sm.Close()
+			t.Fail("server MUST reject 16385-byte plaintext Handshake record")
+		}
+		.Err(e) => t.Assert(e.Contains("record_overflow"), "expected record_overflow, got: " + e)
+	}
+	a1.Close()
+	cliTask1.Join()
+
+	// 2. Oversized ciphertext record (> 16640 bytes = 0x4101) sent to server MUST be rejected with record_overflow
+	var srvL2 = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port2 = srvL2.Port() as I64
+	defer {
+		srvL2.Close()
+	}
+
+	let cliTask2 = spawn {
+		let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port2 as U16)
+		if let .Ok(tcp) = net.TcpStream.Connect(addr) {
+			var conn = tcp
+			defer {
+				conn.Close()
+			}
+			// Send header claiming 16641-byte ApplicationData ciphertext record (> 16640)
+			let hdr: List[U8] = [CONTENT_APPLICATION_DATA, 0x03u8, 0x03u8, 0x41u8, 0x01u8]
+			_ = SendAllTcp(conn, hdr)
+			WaitPeerClose(conn)
+		}
+	}
+
+	var a2 = match srvL2.Accept() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			cliTask2.Join()
+			return
+		}
+	}
+	defer {
+		a2.Close()
+	}
+	match TlsServer.Accept(a2, srvCfg) {
+		.Ok(s) => {
+			var sm = s
+			sm.Close()
+			t.Fail("server MUST reject 16641-byte ciphertext record")
+		}
+		.Err(e) => t.Assert(e.Contains("record_overflow"), "expected record_overflow, got: " + e)
+	}
+	a2.Close()
+	cliTask2.Join()
+
+	// 3. Zero-length plaintext Handshake record MUST be rejected (RFC 8446 §5.1)
+	var srvL3 = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port3 = srvL3.Port() as I64
+	defer {
+		srvL3.Close()
+	}
+
+	let cliTask3 = spawn {
+		let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port3 as U16)
+		if let .Ok(tcp) = net.TcpStream.Connect(addr) {
+			var conn = tcp
+			defer {
+				conn.Close()
+			}
+			let hdr: List[U8] = [CONTENT_HANDSHAKE, 0x03u8, 0x01u8, 0x00u8, 0x00u8]
+			_ = SendAllTcp(conn, hdr)
+			WaitPeerClose(conn)
+		}
+	}
+
+	var a3 = match srvL3.Accept() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			cliTask3.Join()
+			return
+		}
+	}
+	defer {
+		a3.Close()
+	}
+	match TlsServer.Accept(a3, srvCfg) {
+		.Ok(s) => {
+			var sm = s
+			sm.Close()
+			t.Fail("server MUST reject zero-length Handshake record")
+		}
+		.Err(e) => t.Assert(e.Contains("zero-length"), "expected zero-length error, got: " + e)
+	}
+	a3.Close()
+	cliTask3.Join()
+}
+
+@Test
+fun TestX25519MlKem768HybridTamperFailClosed(t: ^testing.Test) {
+	// 1. Unit-level tamper: flipping 1 bit in ML-KEM-768 ct OR X25519 share changes hybrid shared secret;
+	// low-order X25519 share is rejected immediately.
+	let kp = match X25519MlKem768GenerateKeyPair() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let enc = match X25519MlKem768ServerEncaps(kp.clientShare) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let goodSs = match X25519MlKem768ClientDecaps(kp, enc.serverShare) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(ConstantTimeEqual(goodSs, enc.sharedSecret), "untampered hybrid shared secrets must match")
+
+	// Tamper 1 bit in ML-KEM-768 ciphertext portion -> implicit rejection yields distinct secret
+	let badKemShare = CloneBytes(enc.serverShare)
+	badKemShare.Set(17, badKemShare[17] ^ 0x01u8)
+	let badKemSs = match X25519MlKem768ClientDecaps(kp, badKemShare) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(
+		!ConstantTimeEqual(badKemSs, enc.sharedSecret),
+		"1-bit tampered ML-KEM ciphertext must NOT derive matching hybrid secret",
+	)
+
+	// Tamper 1 bit in X25519 public key portion -> distinct secret
+	let badXShare = CloneBytes(enc.serverShare)
+	badXShare.Set(1100, badXShare[1100] ^ 0x01u8)
+	let badXSs = match X25519MlKem768ClientDecaps(kp, badXShare) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(
+		!ConstantTimeEqual(badXSs, enc.sharedSecret),
+		"1-bit tampered X25519 share must NOT derive matching hybrid secret",
+	)
+
+	// Zero X25519 low-order share inside hybrid serverShare MUST return Err
+	let zeroXShare = CloneBytes(enc.serverShare)
+	var zi: I64 = 1088
+	for zi < 1120 {
+		zeroXShare.Set(zi, 0u8)
+		zi += 1
+	}
+	t.Assert(
+		X25519MlKem768ClientDecaps(kp, zeroXShare).IsErr(),
+		"low-order all-zero X25519 share in X25519MLKEM768 MUST fail",
+	)
+
+	// 2. End-to-end live loopback X25519MLKEM768 tamper: MITM flips 1 bit in ServerHello PQ share -> client fails closed
+	let srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var srvL = match ListenV4(0u16) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port = srvL.Port() as I64
+	defer {
+		srvL.Close()
+	}
+
+	let srvTask = spawn {
+		if let .Ok(tcp) = srvL.Accept() {
+			var conn = tcp
+			defer {
+				conn.Close()
+			}
+			var hsR = HandshakeReader.New(WireReader.New(conn))
+			if let .Ok(chMsg) = hsR.NextMessage() {
+				if let .Ok(ch) = ParseClientHello(chMsg.body) {
+					if let .Some(cliPq) = FindKeyShare(ch.keyShares, NamedGroup.X25519MlKem768.Code()) {
+						if let .Ok(res) = X25519MlKem768ServerEncaps(cliPq) {
+							var tr = Transcript.New()
+							tr.Update(chMsg.raw)
+							// Flip 1 bit of ML-KEM ciphertext sent to client while server uses untampered sharedSecret
+							let tamperedSrvShare = CloneBytes(res.serverShare)
+							tamperedSrvShare.Set(42, tamperedSrvShare[42] ^ 0x80u8)
+							let sRand = ZeroBytes(32)
+							let sh = BuildServerHello(
+								sRand,
+								ch.sessionId,
+								.TlsAes128GcmSha256,
+								.X25519MlKem768,
+								tamperedSrvShare,
+							)
+							tr.Update(sh)
+							_ = SendAllTcp(conn, EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0303, sh))
+							var ks = KeySchedule.New(.TlsAes128GcmSha256)
+							if ks.DeriveHandshakeSecrets(res.sharedSecret, tr.CurrentHash(.Sha256))
+									.IsOk() {
+								if let .Ok(sHs) = RecordCipher.FromTrafficSecret(.TlsAes128GcmSha256, ks.serverHandshakeTrafficSecret) {
+									var sHsMut = sHs
+									let ee = BuildEncryptedExtensions("")
+									if let .Ok(r) = sHsMut.EncryptRecord(CONTENT_HANDSHAKE, ee) {
+										_ = SendAllTcp(conn, r)
+									}
+									let cert = BuildCertificateMessage(srvCfg.certChainDer)
+									if let .Ok(r) = sHsMut.EncryptRecord(CONTENT_HANDSHAKE, cert) {
+										_ = SendAllTcp(conn, r)
+									}
+									WaitPeerClose(conn)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	var cliCfg = TlsClientConfig.Default()
+	cliCfg.insecureSkipVerify = true
+	cliCfg.enablePostQuantum = true
+	match TlsClient.Connect("127.0.0.1", port, cliCfg) {
+		.Ok(s) => {
+			var sm = s
+			sm.Close()
+			t.Fail("X25519MLKEM768 client MUST fail closed when server PQ share is tampered")
+		}
+		.Err(_) => {}
+	}
+	srvTask.Join()
+}
+
+@Test
+fun TestConcurrent8CoroutineTls13LoopbackStress(t: ^testing.Test) {
+	// 8 concurrent TLS 1.3 loopback handshakes mixing X25519 & X25519MLKEM768 and all 3 cipher suites,
+	// with multi-record >16 KiB bidirectional payloads and strict X.509 CA verification.
+	let srvCfg = match TlsServerConfig.SelfSignedDual("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let rootPem = EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0]) + EncodePemBlock("CERTIFICATE", srvCfg.extraCertificates[0].certChainDer[0])
+
+	var srvListener = match ListenV4(0u16) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let port = srvListener.Port() as I64
+	defer {
+		srvListener.Close()
+	}
+
+	let workers: I64 = 8
+
+	let acceptTask = spawn {
+		let srvHandlers: List[Task[String]] = []
+		var accepted: I64 = 0
+		for accepted < workers {
+			match srvListener.Accept() {
+				.Ok(tcp) => {
+					accepted += 1
+					let cfgCopy = srvCfg
+					let h = spawn {
+						match TlsServer.Accept(tcp, cfgCopy) {
+							.Ok(stream) => {
+								var s = stream
+								defer {
+									s.Close()
+								}
+								let reqBuf = List[U8].WithCapacity(20000)
+								var errMsg = ""
+								for reqBuf.Len() < 20000 {
+									match s.Read(16384) {
+										.Ok(chunk) => {
+											if chunk.Len() == 0 {
+												errMsg = "server unexpected EOF at " + reqBuf.Len().ToString()
+												break
+											}
+											reqBuf.AppendAll(chunk)
+										}
+										.Err(e) => {
+											errMsg = "server read: " + e
+											break
+										}
+									}
+								}
+								if errMsg.Len() == 0 {
+									if let .Err(e) = s.WriteAll(reqBuf) {
+										errMsg = "server write: " + e
+									}
+								}
+								errMsg
+							}
+							.Err(e) => {
+								var c = tcp
+								c.Close()
+								"server accept: " + e
+							}
+						}
+					}
+					srvHandlers.Push(h)
+				}
+				.Err(e) => return "listener accept: " + e.ToString()
+			}
+		}
+		var firstErr = ""
+		for h in srvHandlers {
+			let res = h.Join()
+			if res.Len() > 0 && firstErr.Len() == 0 {
+				firstErr = res
+			}
+		}
+		firstErr
+	}
+
+	let cliTasks: List[Task[String]] = []
+	var wid: I64 = 0
+	for wid < workers {
+		let id = wid
+		let pemCopy = rootPem
+		let ct = spawn {
+			var cfg = TlsClientConfig.Default()
+			cfg.serverName = "localhost"
+			cfg.enablePostQuantum = id % 2 == 0
+			let suite: CipherSuite = if id % 3 == 0 {
+				.TlsAes128GcmSha256
+			} else if id % 3 == 1 {
+				.TlsAes256GcmSha384
+			} else {
+				.TlsChacha20Poly1305Sha256
+			}
+			cfg.cipherSuites = [suite]
+			if let .Err(e) = cfg.AddRootCaPem(pemCopy) {
+				return "cli " + id.ToString() + " AddRootCaPem: " + e
+			}
+			var stream = match TlsClient.Connect("127.0.0.1", port, cfg) {
+				.Ok(s) => s
+				.Err(e) => return "cli " + id.ToString() + " connect: " + e
+			}
+			defer {
+				stream.Close()
+			}
+			// 20,000-byte payload (> 16,384 record boundary to exercise multi-record fragmentation)
+			let payload = List[U8].WithCapacity(20000)
+			var bi: I64 = 0
+			for bi < 20000 {
+				payload.Push((bi + id * 31 & 0xFF) as U8)
+				bi += 1
+			}
+			if let .Err(e) = stream.WriteAll(payload) {
+				return "cli " + id.ToString() + " write: " + e
+			}
+			let echoed = List[U8].WithCapacity(20000)
+			for echoed.Len() < 20000 {
+				match stream.Read(16384) {
+					.Ok(chunk) => {
+						if chunk.Len() == 0 {
+							return "cli " + id.ToString() + " short echo: " + echoed.Len().ToString()
+						}
+						echoed.AppendAll(chunk)
+					}
+					.Err(e) => return "cli " + id.ToString() + " read: " + e
+				}
+			}
+			if !ConstantTimeEqual(echoed, payload) {
+				return "cli " + id.ToString() + " echo mismatch"
+			}
+			""
+		}
+		cliTasks.Push(ct)
+		wid += 1
+	}
+
+	for ct in cliTasks {
+		let ce = ct.Join()
+		if ce.Len() > 0 {
+			t.Fail(ce)
+		}
+	}
+	let se = acceptTask.Join()
+	if se.Len() > 0 {
+		t.Fail(se)
+	}
+}

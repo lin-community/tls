@@ -2,6 +2,7 @@
 //! plus TLS-specific `X25519MLKEM768` hybrid glue (IETF draft-ietf-tls-ecdhe-mlkem).
 
 import pqc
+import std.crypto as stdcrypto
 
 /// Parameter set for NIST FIPS 203 ML-KEM.
 pub struct MlKemParams {
@@ -148,12 +149,27 @@ pub struct X25519MlKem768KeyPair {
 	pub clientShare: List[U8]
 }
 
+def X25519MlKem768KeyPair {
+	/// Securely zeroizes the ephemeral ML-KEM-768 decapsulation key and X25519 private scalar.
+	pub fun Zeroize(var self) {
+		stdcrypto.Zeroize(self.mlkemDk.AsSlice())
+		stdcrypto.Zeroize(self.x25519Priv.AsSlice())
+	}
+}
+
 /// Server encapsulation output for `X25519MLKEM768` (`0x11ec`).
 /// Wire `serverShare` is `ML-KEM-768 ct (1088B) || X25519 pub (32B)` (1120 bytes).
 /// `sharedSecret` is `ML-KEM-768 ss (32B) || X25519 ss (32B)` (64 bytes).
 pub struct X25519MlKem768ServerResult {
 	pub serverShare: List[U8]
 	pub sharedSecret: List[U8]
+}
+
+def X25519MlKem768ServerResult {
+	/// Securely zeroizes the 64-byte hybrid shared secret.
+	pub fun Zeroize(var self) {
+		stdcrypto.Zeroize(self.sharedSecret.AsSlice())
+	}
 }
 
 /// Generates a fresh client `X25519MLKEM768` ephemeral key pair.
@@ -182,8 +198,17 @@ pub fun X25519MlKem768ServerEncaps(clientShare: List[U8]) -> X25519MlKem768Serve
 		.Ok(v) => v
 		.Err(e) => return .Err(e.message)
 	}
-	let srvXKp = try X25519GenerateKey()
+	defer {
+		stdcrypto.Zeroize(enc.sharedSecret.AsSlice())
+	}
+	var srvXKp = try X25519GenerateKey()
+	defer {
+		srvXKp.Zeroize()
+	}
 	let xSs = try X25519SharedSecret(srvXKp.privateKey, clientXPub)
+	defer {
+		stdcrypto.Zeroize(xSs.AsSlice())
+	}
 	let serverShare = ConcatBytes(enc.ciphertext, srvXKp.publicKey)
 	let sharedSecret = ConcatBytes(enc.sharedSecret, xSs)
 	.Ok(X25519MlKem768ServerResult{ serverShare: serverShare; sharedSecret: sharedSecret })
@@ -200,6 +225,12 @@ pub fun X25519MlKem768ClientDecaps(kp: X25519MlKem768KeyPair, serverShare: List[
 		.Ok(v) => v
 		.Err(e) => return .Err(e.message)
 	}
+	defer {
+		stdcrypto.Zeroize(mlkemSs.AsSlice())
+	}
 	let xSs = try X25519SharedSecret(kp.x25519Priv, srvXPub)
+	defer {
+		stdcrypto.Zeroize(xSs.AsSlice())
+	}
 	.Ok(ConcatBytes(mlkemSs, xSs))
 }

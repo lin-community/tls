@@ -1162,13 +1162,12 @@ fun TestServerHelloUnofferedCipherSuiteRejected(t: ^testing.Test) {
 			.Ok(m) => m
 			.Err(_) => return false
 		}
-		match ParseClientHello(chMsg.body) {
-			.Ok(_) => {}
+		let ch = match ParseClientHello(chMsg.body) {
+			.Ok(v) => v
 			.Err(_) => return false
 		}
 		let rnd = ZeroBytes(32)
-		let sid = ZeroBytes(32)
-		let fakeSh = BuildServerHello(rnd, sid, .TlsAes256GcmSha384, .X25519, ZeroBytes(32))
+		let fakeSh = BuildServerHello(rnd, ch.sessionId, .TlsAes256GcmSha384, .X25519, ZeroBytes(32))
 		let rec = EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0303, fakeSh)
 		match SendAllTcp(tcp, rec) {
 			.Ok(_) => {}
@@ -1779,11 +1778,22 @@ fun TestLiveInteropTlsServer(t: ^testing.Test) {
 		return
 	}
 
-	var srvCfg = match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
-		.Ok(c) => c
-		.Err(e) => {
-			t.Fail(e)
-			return
+	let keyType = os.Env("LIN_TLS_SERVER_KEY_TYPE")
+	var srvCfg = if keyType == "p256" {
+		match TlsServerConfig.SelfSignedEcdsaP256("localhost", ["localhost"], ["127.0.0.1"]) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
+		}
+	} else {
+		match TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail(e)
+				return
+			}
 		}
 	}
 

@@ -4,6 +4,7 @@
 @file:When(BuildTarget.HAS_NET)
 
 import core.mem
+import std.crypto as stdcrypto
 import std.fs
 import std.io
 import std.net
@@ -135,6 +136,9 @@ def WireReader {
 		try self.ReadExactInto(5, hdr)
 		let contentType = hdr[0]
 		let recLen = ReadBeU16(hdr, 3)
+		if contentType != CONTENT_APPLICATION_DATA && recLen > MAX_TLS_PLAINTEXT_LEN {
+			return .Err("tls: record_overflow (plaintext record length " + recLen.ToString() + ")")
+		}
 		if recLen > MAX_TLS_CIPHERTEXT_LEN {
 			return .Err("tls: record_overflow (record length " + recLen.ToString() + ")")
 		}
@@ -147,6 +151,9 @@ def WireReader {
 		let contentType = hdr[0]
 		let legacyVersion = ReadBeU16(hdr, 1)
 		let recLen = ReadBeU16(hdr, 3)
+		if contentType != CONTENT_APPLICATION_DATA && recLen > MAX_TLS_PLAINTEXT_LEN {
+			return .Err("tls: record_overflow (plaintext record length " + recLen.ToString() + ")")
+		}
 		if recLen > MAX_TLS_CIPHERTEXT_LEN {
 			return .Err("tls: record_overflow (record length " + recLen.ToString() + ")")
 		}
@@ -186,7 +193,19 @@ def HandshakeReader {
 	}
 
 	fun SetCipher(var self, cipher: RecordCipher) {
+		if let .Some(old) = self.cipher {
+			var oldMut = old
+			oldMut.Zeroize()
+		}
 		self.cipher = .Some(cipher)
+	}
+
+	fun Zeroize(var self) {
+		if let .Some(c) = self.cipher {
+			var cMut = c
+			cMut.Zeroize()
+			self.cipher = .None
+		}
 	}
 
 	fun CompactHandshakeBuf(var self) {
@@ -206,13 +225,22 @@ def HandshakeReader {
 	}
 
 	fun FillHandshakeBytes(var self, needed: I64) -> Unit ! String {
+		var consecutiveCcs: I64 = 0
 		for self.hsBuf.Len() - self.hsOff < needed {
 			self.CompactHandshakeBuf()
 			let rec = try self.wire.ReadRawRecord()
-			// RFC 8446 Appendix D.4: ignore middlebox ChangeCipherSpec records
+			// RFC 8446 Appendix D.4: ignore valid middlebox ChangeCipherSpec records (bounded against flood DoS)
 			if rec.contentType == CONTENT_CHANGE_CIPHER_SPEC {
+				if rec.payload.Len() != 1 || rec.payload[0] != 1u8 {
+					return .Err("tls: unexpected_message: malformed ChangeCipherSpec record")
+				}
+				consecutiveCcs += 1
+				if consecutiveCcs > 2 {
+					return .Err("tls: unexpected_message: too many consecutive ChangeCipherSpec records")
+				}
 				continue
 			}
+			consecutiveCcs = 0
 			if rec.contentType == CONTENT_ALERT {
 				if rec.payload.Len() >= 2 {
 					return .Err("tls: received peer alert: " + AlertDescriptionName(rec.payload[1]))
@@ -223,6 +251,9 @@ def HandshakeReader {
 				.None => {
 					if rec.contentType != CONTENT_HANDSHAKE {
 						return .Err("tls: expected plaintext Handshake record, got type " + (rec.contentType as I64).ToString())
+					}
+					if rec.payload.Len() == 0 {
+						return .Err("tls: unexpected_message: zero-length plaintext Handshake record")
 					}
 					AppendBytes(self.hsBuf, rec.payload)
 				}
@@ -241,6 +272,9 @@ def HandshakeReader {
 					}
 					if dec.contentType != CONTENT_HANDSHAKE {
 						return .Err("tls: unexpected inner content type during handshake: " + (dec.contentType as I64).ToString())
+					}
+					if dec.payload.Len() == 0 {
+						return .Err("tls: unexpected_message: zero-length encrypted Handshake record")
 					}
 					AppendBytes(self.hsBuf, dec.payload)
 				}
@@ -361,6 +395,16 @@ pub struct TlsHandoffState {
 	pub alpn: String
 }
 
+def TlsHandoffState {
+	/// Securely zeroizes exported read/write traffic keys and IVs.
+	pub fun Zeroize(var self) {
+		stdcrypto.Zeroize(self.readKey.AsSlice())
+		stdcrypto.Zeroize(self.readIv.AsSlice())
+		stdcrypto.Zeroize(self.writeKey.AsSlice())
+		stdcrypto.Zeroize(self.writeIv.AsSlice())
+	}
+}
+
 pub struct TlsStream {
 	wire: WireReader
 	suite: CipherSuite
@@ -454,15 +498,22 @@ def TlsStream {
 					return .Err("tls: invalid KeyUpdate update_requested value")
 				}
 				let alg = self.suite.Hash()
-				self.readSecret = try DeriveNextTrafficSecret(alg, self.readSecret)
-				self.readCipher = try RecordCipher.FromTrafficSecret(self.suite, self.readSecret)
+				let nextReadSecret = try DeriveNextTrafficSecret(alg, self.readSecret)
+				let nextReadCipher = try RecordCipher.FromTrafficSecret(self.suite, nextReadSecret)
+				stdcrypto.Zeroize(self.readSecret.AsSlice())
+				self.readCipher.Zeroize()
+				self.readSecret = nextReadSecret
+				self.readCipher = nextReadCipher
 				if req == 1 {
 					let respMsg = EncodeHandshakeMessage(HS_KEY_UPDATE, [0 as U8])
 					var wc = self.writeCipherBox[0]
 					let rec = try wc.EncryptRecord(CONTENT_HANDSHAKE, respMsg)
 					try SendAllTcp(self.wire.tcp, rec)
-					self.writeSecret = try DeriveNextTrafficSecret(alg, self.writeSecret)
-					let nextWc = try RecordCipher.FromTrafficSecret(self.suite, self.writeSecret)
+					let nextWriteSecret = try DeriveNextTrafficSecret(alg, self.writeSecret)
+					let nextWc = try RecordCipher.FromTrafficSecret(self.suite, nextWriteSecret)
+					stdcrypto.Zeroize(self.writeSecret.AsSlice())
+					wc.Zeroize()
+					self.writeSecret = nextWriteSecret
 					self.writeCipherBox.Set(0, nextWc)
 				}
 			}
@@ -537,8 +588,8 @@ def TlsStream {
 		self.appBuf = emptyPlain
 		self.appOff = 0
 
-		let wc = self.writeCipherBox[0]
-		.Ok(TlsHandoffState{
+		var wc = self.writeCipherBox[0]
+		let state = TlsHandoffState{
 			tcp: self.wire.tcp
 			unreadWire: unreadWire
 			unreadPlain: unreadPlain
@@ -550,7 +601,13 @@ def TlsStream {
 			writeIv: CloneBytes(wc.iv)
 			writeSeq: wc.SequenceNumber()
 			alpn: self.alpn
-		})
+		}
+		self.readCipher.Zeroize()
+		wc.Zeroize()
+		self.writeCipherBox.Set(0, wc)
+		stdcrypto.Zeroize(self.readSecret.AsSlice())
+		stdcrypto.Zeroize(self.writeSecret.AsSlice())
+		.Ok(state)
 	}
 
 	/// Reads up to `maxBytes` of decrypted application data (returns empty list on clean EOF).
@@ -825,6 +882,17 @@ def TlsStream {
 			_ = SendAllTcp(self.wire.tcp, rec)
 		}
 		self.wire.tcp.Close()
+		self.readCipher.Zeroize()
+		wc.Zeroize()
+		self.writeCipherBox.Set(0, wc)
+		stdcrypto.Zeroize(self.readSecret.AsSlice())
+		stdcrypto.Zeroize(self.writeSecret.AsSlice())
+		stdcrypto.Zeroize(self.appBuf.AsSlice())
+		self.appBuf.Clear()
+		self.appOff = 0
+		stdcrypto.Zeroize(self.hsBuf.AsSlice())
+		self.hsBuf.Clear()
+		self.hsOff = 0
 	}
 }
 
