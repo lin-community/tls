@@ -347,7 +347,10 @@ fun TestLoopbackMtlsSuccessWithPqcAndRejectCases(t: ^testing.Test) {
 			// Server sends fatal certificate_required alert encrypted under serverAppTrafficSecret
 			match sm.Read(1024) {
 				.Ok(_) => t.Fail("expected peer certificate_required alert on missing client cert")
-				.Err(e) => t.Assert(e.Contains("certificate_required") || e.Contains("EOF") || e.Contains("alert"))
+				.Err(e) => t.Assert(
+					e.Contains("certificate_required") || e.Contains("EOF") || e.Contains("alert"),
+					"unexpected Case 2 client error: " + e,
+				)
 			}
 		}
 		.Err(_) => {}
@@ -420,7 +423,10 @@ fun TestLoopbackMtlsSuccessWithPqcAndRejectCases(t: ^testing.Test) {
 			}
 			match sm.Read(1024) {
 				.Ok(_) => t.Fail("expected unknown_ca alert for untrusted client cert")
-				.Err(e) => t.Assert(e.Contains("unknown_ca") || e.Contains("alert") || e.Contains("EOF"))
+				.Err(e) => t.Assert(
+					e.Contains("unknown_ca") || e.Contains("alert") || e.Contains("EOF"),
+					"unexpected Case 3 client error: " + e,
+				)
 			}
 		}
 		.Err(_) => {}
@@ -507,7 +513,10 @@ fun TestLoopbackMtlsSuccessWithPqcAndRejectCases(t: ^testing.Test) {
 			}
 			match sm.Read(1024) {
 				.Ok(_) => t.Fail("expected certificate_expired alert for expired client cert")
-				.Err(e) => t.Assert(e.Contains("certificate_expired") || e.Contains("alert") || e.Contains("EOF"))
+				.Err(e) => t.Assert(
+					e.Contains("certificate_expired") || e.Contains("alert") || e.Contains("EOF"),
+					"unexpected Case 4 client error: " + e,
+				)
 			}
 		}
 		.Err(_) => {}

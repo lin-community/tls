@@ -513,6 +513,27 @@ fun SendEncryptedFatalAlert(tcp: net.TcpStream, var cipher: RecordCipher, desc: 
 	if let .Ok(rec) = cipher.EncryptRecord(CONTENT_ALERT, payload) {
 		_ = SendAllTcp(tcp, rec)
 	}
+	// Half-close the write side and drain already-buffered peer bytes (e.g., an in-flight
+	// ClientFinished sent in the same flight as ClientCertificate). On Windows/Winsock, closing
+	// a socket with unread bytes in the receive buffer emits a TCP RST that wipes the peer's
+	// receive buffer before it can read the encrypted fatal alert.
+	var conn = tcp
+	_ = conn.Shutdown(.Write)
+	conn.SetReadTimeout(time.Duration.FromMillis(25))
+	let drainBuf: List[U8] = List[U8].WithCapacity(512)
+	var drained: I64 = 0
+	for drained < 4096 {
+		drainBuf.Clear()
+		match conn.Read(drainBuf, 512) {
+			.Ok(n) => {
+				if n <= 0 {
+					break
+				}
+				drained += n
+			}
+			.Err(_) => break
+		}
+	}
 }
 
 fun AlertForClientCertError(msg: String) -> U8 {

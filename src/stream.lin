@@ -10,11 +10,20 @@ import std.net
 import std.strings
 import std.time
 
+fun FormatNetIoError(e: io.IoError) -> String {
+	let msg = e.ToString()
+	let kind = e.kind.ToString()
+	if e.kind == .Other || msg.Contains(kind) {
+		return msg
+	}
+	kind + ": " + msg
+}
+
 fun SendAllTcp(tcp: net.TcpStream, data: List[U8]) -> Unit ! String {
 	var conn = tcp
 	match io.WriteAll[net.TcpStream](var conn, data.AsSlice()) {
 		.Ok(_) => .Ok(.())
-		.Err(e) => .Err("tls: tcp write failed: " + e.ToString())
+		.Err(e) => .Err("tls: tcp write failed: " + FormatNetIoError(e))
 	}
 }
 
@@ -85,7 +94,7 @@ def WireReader {
 			var tcp = self.tcp
 			let got = match tcp.Read(self.buf, maxRead) {
 				.Ok(n2) => n2
-				.Err(e) => return .Err("tls: tcp read failed: " + e.ToString())
+				.Err(e) => return .Err("tls: tcp read failed: " + FormatNetIoError(e))
 			}
 			if got == 0 {
 				return .Err("tls: unexpected EOF on TCP stream")
@@ -109,7 +118,7 @@ def WireReader {
 			var tcp = self.tcp
 			let got = match tcp.Read(self.buf, maxRead) {
 				.Ok(n2) => n2
-				.Err(e) => return .Err("tls: tcp read failed: " + e.ToString())
+				.Err(e) => return .Err("tls: tcp read failed: " + FormatNetIoError(e))
 			}
 			if got == 0 {
 				return .Err("tls: unexpected EOF on TCP stream")
