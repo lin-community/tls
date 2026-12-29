@@ -8,7 +8,7 @@ import std.http
 import std.time
 
 /// Backward-compatible alias for the TLS client configuration.
-pub type TlsConfig = TlsClientConfig
+pub alias TlsConfig = TlsClientConfig
 
 /// HTTP transport that routes `https://` through pure-Lin TLS 1.3 and `http://`
 /// through plain TCP. Never downgrades `https://` to plaintext.

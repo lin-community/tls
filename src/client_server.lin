@@ -464,7 +464,7 @@ pub enum ClientHelloDecision {
 /// Optional server callback invoked after reading and parsing the initial `ClientHello`
 /// and before selecting cipher suites or sending `ServerHello`.
 /// Arguments: `(parsedClientHello, rawClientHelloWireBytes, tcp)`.
-pub type ClientHelloInspector = (ParsedClientHello, List[U8], net.TcpStream) -> ClientHelloDecision
+pub alias ClientHelloInspector = (ParsedClientHello, List[U8], net.TcpStream) -> ClientHelloDecision
 
 /// Outcome of `TlsServer.AcceptWithInspector`.
 pub enum TlsAcceptResult {
