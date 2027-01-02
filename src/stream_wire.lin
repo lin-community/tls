@@ -1,0 +1,428 @@
+//! Target-gated (`BuildTarget.HAS_NET`) low-level TCP/TLS wire framing,
+//! `WireReader`, `HandshakeReader`, and system root CA loader.
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.mem
+import std.fs
+import std.io
+import std.net
+import std.time
+
+@Cold
+fun FormatNetIoError(e: io.IoError) -> String {
+	let msg = e.ToString()
+	let kind = e.kind.ToString()
+	if e.kind == .Other || msg.Contains(kind) {
+		return msg
+	}
+	kind + ": " + msg
+}
+
+fun SendAllTcp(tcp: net.TcpStream, data: List[U8]) -> Unit ! String {
+	var conn = tcp
+	match io.WriteAll[net.TcpStream](var conn, data.AsSlice()) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err("tls: tcp write failed: " + FormatNetIoError(e))
+	}
+}
+
+fun SendAllTcpVectored(tcp: net.TcpStream, bufs: List[List[U8]]) -> Unit ! String {
+	var conn = tcp
+	let nBufs = bufs.Len()
+	if nBufs == 0 {
+		return .Ok(.())
+	}
+	var idx: I64 = 0
+	var off: I64 = 0
+	var iov: Array[Slice[U8], 16] = Array.Zero()
+	for idx < nBufs {
+		var cnt: I64 = 0
+		var j = idx
+		for j < nBufs && cnt < 16 {
+			let s = bufs[j].AsSlice()
+			if j == idx && off > 0 {
+				if off < s.Len() {
+					iov[cnt] = s[off..s.Len()]
+					cnt += 1
+				}
+			} else if s.Len() > 0 {
+				iov[cnt] = s
+				cnt += 1
+			}
+			j += 1
+		}
+		if cnt == 0 {
+			break
+		}
+		let sent = match conn.WriteVectored(iov.AsSlice()[0..cnt]) {
+			.Ok(n) => n
+			.Err(e) => return .Err("tls: tcp vectored write failed: " + FormatNetIoError(e))
+		}
+		if sent <= 0 {
+			return .Err("tls: tcp vectored write returned zero bytes")
+		}
+		var rem = sent
+		for idx < nBufs && rem > 0 {
+			let avail = bufs[idx].Len() - off
+			if rem >= avail {
+				rem -= avail
+				idx += 1
+				off = 0
+			} else {
+				off += rem
+				rem = 0
+			}
+		}
+	}
+	.Ok(.())
+}
+
+fun NormalizeTimeoutNanos(d: time.Duration) -> I64 {
+	let ns = d.AsNanos()
+	if ns > 0 { ns } else { 0 }
+}
+
+fun TimeoutMsToNanos(ms: I64) -> I64 {
+	if ms <= 0 {
+		return 0
+	}
+	NormalizeTimeoutNanos(time.Duration.FromMillis(ms))
+}
+
+/// Low-level buffered TLS wire record reader over a `TcpStream`.
+struct WireReader {
+	tcp: net.TcpStream
+	buf: List[U8]
+	off: I64
+}
+
+def WireReader {
+	fun New(tcp: net.TcpStream) -> WireReader {
+		let empty: List[U8] = []
+		WireReader{ tcp: tcp; buf: empty; off: 0 }
+	}
+
+	fun Compact(var self) {
+		if self.off == 0 {
+			return
+		}
+		let total = self.buf.Len()
+		if self.off >= total {
+			self.buf.Clear()
+			self.off = 0
+			return
+		}
+		if self.off >= 4096 {
+			let rem = total - self.off
+			let buf = self.buf
+			fixed (buf) {
+				// SAFETY: `0 < self.off < total == buf.Len()`, `rem == total - self.off`;
+				// `mem.Move` handles overlapping `[off..total) -> [0..rem)` safely.
+				unsafe {
+					let p = buf.AsPtr() as *U8
+					mem.Move(p, p + self.off, rem)
+					buf.SetLen(rem)
+				}
+			}
+			self.off = 0
+		}
+	}
+
+	fun ReadExact(var self, n: I64) -> List[U8] ! String {
+		if n < 0 {
+			return .Err("tls: negative wire read length")
+		}
+		let target = self.off + n
+		for self.buf.Len() < target {
+			self.Compact()
+			let need = target - self.buf.Len()
+			// Single-read cap is bounded by the record/header size so an idle
+			// buffer cannot grow without bound; tcp.Read appends directly into
+			// self.buf (zero intermediate chunk copy).
+			let maxRead = if need > 16384 { need } else { 16384 }
+			var tcp = self.tcp
+			let got = match tcp.Read(self.buf, maxRead) {
+				.Ok(n2) => n2
+				.Err(e) => return .Err("tls: tcp read failed: " + FormatNetIoError(e))
+			}
+			if got == 0 {
+				return .Err("tls: unexpected EOF on TCP stream")
+			}
+		}
+		let out = SliceBytes(self.buf, self.off, self.off + n)
+		self.off += n
+		self.Compact()
+		.Ok(out)
+	}
+
+	fun ReadExactInto(var self, n: I64, dst: List[U8]) -> Unit ! String {
+		if n < 0 {
+			return .Err("tls: negative wire read length")
+		}
+		let target = self.off + n
+		for self.buf.Len() < target {
+			self.Compact()
+			let need = target - self.buf.Len()
+			let maxRead = if need > 16384 { need } else { 16384 }
+			var tcp = self.tcp
+			let got = match tcp.Read(self.buf, maxRead) {
+				.Ok(n2) => n2
+				.Err(e) => return .Err("tls: tcp read failed: " + FormatNetIoError(e))
+			}
+			if got == 0 {
+				return .Err("tls: unexpected EOF on TCP stream")
+			}
+		}
+		dst.Clear()
+		dst.AppendSlice(self.buf.AsSlice()[self.off..self.off + n])
+		self.off += n
+		self.Compact()
+		.Ok(.())
+	}
+
+	fun ReadRawRecordInto(var self, hdr: List[U8], payload: List[U8]) -> U8 ! String {
+		try self.ReadExactInto(5, hdr)
+		let contentType = hdr[0]
+		let recLen = ReadBeU16(hdr, 3)
+		if contentType != CONTENT_APPLICATION_DATA && recLen > MAX_TLS_PLAINTEXT_LEN {
+			return .Err("tls: record_overflow (plaintext record length " + recLen.ToString() + ")")
+		}
+		if recLen > MAX_TLS_CIPHERTEXT_LEN {
+			return .Err("tls: record_overflow (record length " + recLen.ToString() + ")")
+		}
+		try self.ReadExactInto(recLen, payload)
+		.Ok(contentType)
+	}
+
+	fun ReadRawRecord(var self) -> RawTlsRecord ! String {
+		let hdr = try self.ReadExact(5)
+		let contentType = hdr[0]
+		let legacyVersion = ReadBeU16(hdr, 1)
+		let recLen = ReadBeU16(hdr, 3)
+		if contentType != CONTENT_APPLICATION_DATA && recLen > MAX_TLS_PLAINTEXT_LEN {
+			return .Err("tls: record_overflow (plaintext record length " + recLen.ToString() + ")")
+		}
+		if recLen > MAX_TLS_CIPHERTEXT_LEN {
+			return .Err("tls: record_overflow (record length " + recLen.ToString() + ")")
+		}
+		let payload = try self.ReadExact(recLen)
+		.Ok(RawTlsRecord{
+			contentType: contentType
+			legacyVersion: legacyVersion
+			header: hdr
+			payload: payload
+		})
+	}
+}
+
+struct CapturedHandshakeMessage {
+	msg: HandshakeMessage
+	rawWire: List[U8]
+}
+
+/// Framed handshake message reader that reassembles messages split across records or coalesced in one record.
+struct HandshakeReader {
+	wire: WireReader
+	cipher: ?RecordCipher
+	hsBuf: List[U8]
+	hsOff: I64
+}
+
+def HandshakeReader {
+	fun New(wire: WireReader) -> HandshakeReader {
+		let empty: List[U8] = []
+		HandshakeReader{
+			wire: wire
+			cipher: .None
+			hsBuf: empty
+			hsOff: 0
+		}
+	}
+
+	fun SetCipher(var self, cipher: RecordCipher) {
+		if let .Some(old) = self.cipher {
+			var oldMut = old
+			oldMut.Zeroize()
+		}
+		self.cipher = .Some(cipher)
+	}
+
+	fun Zeroize(var self) {
+		if let .Some(c) = self.cipher {
+			var cMut = c
+			cMut.Zeroize()
+			self.cipher = .None
+		}
+	}
+
+	fun CompactHandshakeBuf(var self) {
+		if self.hsOff == 0 {
+			return
+		}
+		if self.hsOff >= self.hsBuf.Len() {
+			let empty: List[U8] = []
+			self.hsBuf = empty
+			self.hsOff = 0
+			return
+		}
+		if self.hsOff >= 4096 {
+			self.hsBuf = SliceBytes(self.hsBuf, self.hsOff, self.hsBuf.Len())
+			self.hsOff = 0
+		}
+	}
+
+	fun FillHandshakeBytes(var self, needed: I64) -> Unit ! String {
+		var consecutiveCcs: I64 = 0
+		for self.hsBuf.Len() - self.hsOff < needed {
+			self.CompactHandshakeBuf()
+			let rec = try self.wire.ReadRawRecord()
+			// RFC 8446 Appendix D.4: ignore valid middlebox ChangeCipherSpec records (bounded against flood DoS)
+			if rec.contentType == CONTENT_CHANGE_CIPHER_SPEC {
+				if rec.payload.Len() != 1 || rec.payload[0] != 1u8 {
+					return .Err("tls: unexpected_message: malformed ChangeCipherSpec record")
+				}
+				consecutiveCcs += 1
+				if consecutiveCcs > 2 {
+					return .Err("tls: unexpected_message: too many consecutive ChangeCipherSpec records")
+				}
+				continue
+			}
+			consecutiveCcs = 0
+			if rec.contentType == CONTENT_ALERT {
+				if rec.payload.Len() >= 2 {
+					return .Err("tls: received peer alert: " + AlertDescriptionName(rec.payload[1]))
+				}
+				return .Err("tls: received malformed plaintext alert")
+			}
+			match self.cipher {
+				.None => {
+					if rec.contentType != CONTENT_HANDSHAKE {
+						return .Err("tls: expected plaintext Handshake record, got type " + (rec.contentType as I64).ToString())
+					}
+					if rec.payload.Len() == 0 {
+						return .Err("tls: unexpected_message: zero-length plaintext Handshake record")
+					}
+					AppendBytes(self.hsBuf, rec.payload)
+				}
+				.Some(c) => {
+					var cipherMut = c
+					if rec.contentType != CONTENT_APPLICATION_DATA {
+						return .Err("tls: expected encrypted ApplicationData wrapper during handshake")
+					}
+					let dec = try cipherMut.DecryptRecord(rec.header, rec.payload)
+					self.cipher = .Some(cipherMut)
+					if dec.contentType == CONTENT_ALERT {
+						if dec.payload.Len() >= 2 {
+							return .Err("tls: received encrypted peer alert: " + AlertDescriptionName(dec.payload[1]))
+						}
+						return .Err("tls: received malformed encrypted alert")
+					}
+					if dec.contentType != CONTENT_HANDSHAKE {
+						return .Err("tls: unexpected inner content type during handshake: " + (dec.contentType as I64).ToString())
+					}
+					if dec.payload.Len() == 0 {
+						return .Err("tls: unexpected_message: zero-length encrypted Handshake record")
+					}
+					AppendBytes(self.hsBuf, dec.payload)
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	fun FillHandshakeBytesCapturing(var self, needed: I64, rawWire: List[U8]) -> Unit ! String {
+		for self.hsBuf.Len() - self.hsOff < needed {
+			self.CompactHandshakeBuf()
+			let rec = try self.wire.ReadRawRecord()
+			rawWire.AppendAll(rec.header)
+			rawWire.AppendAll(rec.payload)
+			if rec.contentType == CONTENT_CHANGE_CIPHER_SPEC {
+				continue
+			}
+			if rec.contentType == CONTENT_ALERT {
+				if rec.payload.Len() >= 2 {
+					return .Err("tls: received peer alert: " + AlertDescriptionName(rec.payload[1]))
+				}
+				return .Err("tls: received malformed plaintext alert")
+			}
+			if rec.contentType != CONTENT_HANDSHAKE {
+				return .Err("tls: expected plaintext Handshake record, got type " + (rec.contentType as I64).ToString())
+			}
+			AppendBytes(self.hsBuf, rec.payload)
+		}
+		.Ok(.())
+	}
+
+	fun NextMessageCapturingRaw(var self) -> CapturedHandshakeMessage ! String {
+		let rawWire: List[U8] = []
+		try self.FillHandshakeBytesCapturing(4, rawWire)
+		let msgType = self.hsBuf[self.hsOff]
+		let bodyLen = ReadBeU24(self.hsBuf, self.hsOff + 1)
+		if bodyLen > 131072 {
+			return .Err("tls: handshake message exceeds 128 KiB limit")
+		}
+		try self.FillHandshakeBytesCapturing(4 + bodyLen, rawWire)
+		let raw = SliceBytes(self.hsBuf, self.hsOff, self.hsOff + 4 + bodyLen)
+		let body = SliceBytes(self.hsBuf, self.hsOff + 4, self.hsOff + 4 + bodyLen)
+		self.hsOff += 4 + bodyLen
+		if self.hsOff >= self.hsBuf.Len() {
+			let empty: List[U8] = []
+			self.hsBuf = empty
+			self.hsOff = 0
+		}
+		.Ok(CapturedHandshakeMessage{
+			msg: HandshakeMessage{ msgType: msgType; body: body; raw: raw }
+			rawWire: rawWire
+		})
+	}
+
+	fun NextMessage(var self) -> HandshakeMessage ! String {
+		try self.FillHandshakeBytes(4)
+		let msgType = self.hsBuf[self.hsOff]
+		let bodyLen = ReadBeU24(self.hsBuf, self.hsOff + 1)
+		if bodyLen > 131072 {
+			return .Err("tls: handshake message exceeds 128 KiB limit")
+		}
+		try self.FillHandshakeBytes(4 + bodyLen)
+		let raw = SliceBytes(self.hsBuf, self.hsOff, self.hsOff + 4 + bodyLen)
+		let body = SliceBytes(self.hsBuf, self.hsOff + 4, self.hsOff + 4 + bodyLen)
+		self.hsOff += 4 + bodyLen
+		if self.hsOff >= self.hsBuf.Len() {
+			let empty: List[U8] = []
+			self.hsBuf = empty
+			self.hsOff = 0
+		}
+		.Ok(HandshakeMessage{ msgType: msgType; body: body; raw: raw })
+	}
+}
+
+/// Loads system root CA certificates from standard OS trust bundle paths if available.
+/// Covers Linux distros, macOS (`/etc/ssl/cert.pem`, Homebrew OpenSSL), and common BSD paths.
+/// Windows system certificate stores (registry/CryptoAPI) are not PEM files and are not auto-loaded;
+/// use `TlsClientConfig.AddRootCaPem` with an exported PEM bundle there.
+pub fun LoadSystemRootCas() -> List[X509Cert] {
+	let paths: List[String] = [
+		"/etc/ssl/cert.pem",
+		"/etc/ssl/certs/ca-certificates.crt",
+		"/etc/pki/tls/certs/ca-bundle.crt",
+		"/etc/ssl/ca-bundle.pem",
+		"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+		"/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+		"/usr/local/etc/openssl@3/cert.pem",
+		"/usr/local/etc/openssl/cert.pem",
+		"/opt/homebrew/etc/openssl@3/cert.pem",
+		"/opt/homebrew/etc/ca-certificates/cert.pem",
+	]
+	for p in paths {
+		if let .Ok(pem) = fs.ReadText(p) {
+			if let .Ok(certs) = ParseX509PemBundle(pem) {
+				if certs.Len() > 0 {
+					return certs
+				}
+			}
+		}
+	}
+	let empty: List[X509Cert] = []
+	empty
+}

@@ -1,7 +1,7 @@
 //! `@NoGC` Base-2^64 `U128` CIOS stack Montgomery modular exponentiation for TLS RSA verification.
 //!
-//! Avoids the heap-heavy `std.crypto.RsaVerify*` path (458 KB / 2.3k allocs per call; upstream #71)
-//! and brings TLS RSA-2048 verify down to ~4 KB / ~30 allocs with zero new dependencies.
+//! Uses fixed stack buffers for RSA keys up to 4096 bits (`k64 <= 64`) and fast Montgomery-squaring
+//! `R^2 mod m` precomputation to keep RSA verification near zero-allocation.
 
 @NoGC
 fun MontN0Inv64(m0: U64) -> U64 {
@@ -24,190 +24,219 @@ fun ZeroLimbs64(n: I64) -> List[U64] {
 	out
 }
 
-/// Decodes big-endian bytes into little-endian `U64` limbs (padded/sized to `k64`).
-fun BeBytesToLimbs64(b: List[U8], k64: I64) -> List[U64] {
-	let out = ZeroLimbs64(k64)
-	let n = b.Len()
-	var i: I64 = 0
-	for i < n && i < k64 * 8 {
-		let byteVal = b[n - 1 - i] as U64
-		let limbIdx = i / 8
-		let shift = (i % 8 * 8) as U64
-		out.Set(limbIdx, out[limbIdx] | (byteVal << shift))
-		i += 1
-	}
-	out
-}
-
-/// Encodes little-endian `U64` limbs to a fixed-length `outLen` big-endian byte list.
-fun Limbs64ToBeBytes(a: Slice[U64], outLen: I64) -> List[U8] {
-	let out = List[U8].WithCapacity(outLen)
-	var i = outLen - 1
-	for i >= 0 {
-		let limbIdx = i / 8
-		let shift = (i % 8 * 8) as U64
-		let v: U8 = if limbIdx < a.Len() {
-			((a[limbIdx] >> shift) & 0xFFu64) as U8
-		} else {
-			0u8
-		}
-		out.Push(v)
-		i -= 1
-	}
-	out
-}
-
+/// Decodes big-endian bytes into little-endian `U64` limbs starting at `dst` (`k64` entries).
+// SAFETY: Caller guarantees `dst` points to `k64` writable `U64` entries.
 @NoGC
-fun FixedCmp64(a: Slice[U64], b: Slice[U64], k64: I64) -> I64 {
-	var i = k64 - 1
-	for i >= 0 {
-		if a[i] < b[i] {
-			return -1
+unsafe fun BeBytesToLimbs64Ptr(b: Slice[U8], k64: I64, dst: *U64) {
+	// SAFETY: Caller guarantees `dst` points to `k64` writable `U64` entries.
+	unsafe {
+		var z: I64 = 0
+		for z < k64 {
+			dst[z] = 0u64
+			z += 1
 		}
-		if a[i] > b[i] {
-			return 1
+		let n = b.Len()
+		let maxBytes = k64 * 8
+		let limit = if n < maxBytes { n } else { maxBytes }
+		var i: I64 = 0
+		for i < limit {
+			let byteVal = b[n - 1 - i] as U64
+			let limbIdx = i >> 3
+			let shift = ((i & 7) << 3) as U64
+			dst[limbIdx] = dst[limbIdx] | (byteVal << shift)
+			i += 1
 		}
-		i -= 1
+	}
+}
+
+/// Encodes little-endian `U64` limbs at `src` (`k64` entries) to a fixed-length `outLen` big-endian byte list.
+// SAFETY: Caller guarantees `src` points to `k64` readable `U64` entries.
+unsafe fun Limbs64PtrToBeBytes(src: *U64, k64: I64, outLen: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(outLen)
+	// SAFETY: Caller guarantees `src` points to `k64` readable `U64` entries; `limbIdx < k64` is checked.
+	unsafe {
+		var i = outLen - 1
+		for i >= 0 {
+			let limbIdx = i >> 3
+			let shift = ((i & 7) << 3) as U64
+			let v: U8 = if limbIdx < k64 {
+				((src[limbIdx] >> shift) & 0xFFu64) as U8
+			} else {
+				0u8
+			}
+			out.Push(v)
+			i -= 1
+		}
+	}
+	out
+}
+
+// SAFETY: Caller guarantees `ap` and `bp` each point to `k64` readable `U64` entries.
+@NoGC
+unsafe fun FixedCmp64Ptr(ap: *U64, bp: *U64, k64: I64) -> I64 {
+	// SAFETY: Caller guarantees `ap` and `bp` each point to `k64` readable `U64` entries.
+	unsafe {
+		var i = k64 - 1
+		for i >= 0 {
+			if ap[i] < bp[i] {
+				return -1
+			}
+			if ap[i] > bp[i] {
+				return 1
+			}
+			i -= 1
+		}
 	}
 	0
 }
 
+/// Strictly constant-time CIOS Montgomery multiplication: `dp = ap * bp * R^{-1} mod mp`.
+/// `dp` may alias `ap` or `bp`; `tp` must point to `k64 + 2` distinct scratch `U64`s.
+// SAFETY: Caller guarantees `ap`, `bp`, `mp`, `dp` point to `k64` valid `U64`s and `tp` to `k64 + 2` non-aliasing `U64`s.
 @NoGC
-fun MontMulInto64(a: Slice[U64], b: Slice[U64], m: Slice[U64], n0Inv: U64, k64: I64, dst: List[U64], tmp: List[U64]) {
-	if k64 <= 0 || a.Len() < k64 || b.Len() < k64 || m.Len() < k64 || dst.Len() < k64 ||
-			tmp.Len() < 2 || tmp.Len() - 2 < k64 {
-		return
-	}
-	fixed (a, b, m, dst, tmp) {
-		// SAFETY: All 5 buffers are pinned by `fixed`; subtraction-form guard `tmp.Len() - 2 >= k64`
-		// and `a/b/m/dst.Len() >= k64` guarantee every index in `0..k64` and `0..k64+2` is in-bounds.
-		// Strictly constant-time: zero secret-dependent branches or table lookups.
-		unsafe {
-			let ap = a.AsPtr()
-			let bp = b.AsPtr()
-			let mp = m.AsPtr()
-			let dp = dst.AsPtr()
-			let tp = tmp.AsPtr()
-			var z: I64 = 0
-			for z < k64 + 2 {
-				tp[z] = 0u64
-				z += 1
+unsafe fun MontMulInto64Ptr(ap: *U64, bp: *U64, mp: *U64, n0Inv: U64, k64: I64, dp: *U64, tp: *U64) {
+	// SAFETY: Bounds guaranteed by caller (`0..k64` for operands/dst, `0..k64+2` for `tp`); zero secret-dependent branches.
+	unsafe {
+		var z: I64 = 0
+		for z < k64 + 2 {
+			tp[z] = 0u64
+			z += 1
+		}
+		var i: I64 = 0
+		for i < k64 {
+			let ai = ap[i] as U128
+			var carry: U64 = 0u64
+			var j: I64 = 0
+			for j < k64 {
+				let prod = tp[j] as U128 + ai * bp[j] as U128 + carry as U128
+				tp[j] = prod.Low()
+				carry = prod.High()
+				j += 1
 			}
-			var i: I64 = 0
-			for i < k64 {
-				let ai = ap[i] as U128
-				var carry: U64 = 0u64
-				var j: I64 = 0
-				for j < k64 {
-					let prod = tp[j] as U128 + ai * bp[j] as U128 + carry as U128
-					tp[j] = prod.Low()
-					carry = prod.High()
-					j += 1
-				}
-				let sum = tp[k64] as U128 + carry as U128
-				tp[k64] = sum.Low()
-				tp[k64 + 1] = tp[k64 + 1] + sum.High()
+			let sum = tp[k64] as U128 + carry as U128
+			tp[k64] = sum.Low()
+			tp[k64 + 1] = tp[k64 + 1] + sum.High()
 
-				let u = (tp[0] * n0Inv) as U128
-				let prod0 = tp[0] as U128 + u * mp[0] as U128
-				var carry2 = prod0.High()
-				var r: I64 = 1
-				for r < k64 {
-					let prod = tp[r] as U128 + u * mp[r] as U128 + carry2 as U128
-					tp[r - 1] = prod.Low()
-					carry2 = prod.High()
-					r += 1
-				}
-				let sum2 = tp[k64] as U128 + carry2 as U128
-				tp[k64 - 1] = sum2.Low()
-				tp[k64] = tp[k64 + 1] + sum2.High()
-				tp[k64 + 1] = 0u64
-				i += 1
+			let u = (tp[0] * n0Inv) as U128
+			let prod0 = tp[0] as U128 + u * mp[0] as U128
+			var carry2 = prod0.High()
+			var r: I64 = 1
+			for r < k64 {
+				let prod = tp[r] as U128 + u * mp[r] as U128 + carry2 as U128
+				tp[r - 1] = prod.Low()
+				carry2 = prod.High()
+				r += 1
 			}
-			var borrow: U64 = 0u64
-			var s: I64 = 0
-			for s < k64 {
-				let tv = tp[s] as U128
-				let sub = mp[s] as U128 + borrow as U128
-				dp[s] = (tv - sub).Low()
-				borrow = if tv < sub { 1u64 } else { 0u64 }
-				s += 1
-			}
-			let keepSub: U64 = if tp[k64] != 0u64 || borrow == 0u64 {
-				0xFFFFFFFFFFFFFFFFu64
-			} else {
-				0u64
-			}
-			let keepTmp = ~keepSub
-			var c: I64 = 0
-			for c < k64 {
-				dp[c] = (dp[c] & keepSub) | (tp[c] & keepTmp)
-				c += 1
-			}
+			let sum2 = tp[k64] as U128 + carry2 as U128
+			tp[k64 - 1] = sum2.Low()
+			tp[k64] = tp[k64 + 1] + sum2.High()
+			tp[k64 + 1] = 0u64
+			i += 1
+		}
+		var borrow: U64 = 0u64
+		var s: I64 = 0
+		for s < k64 {
+			let tv = tp[s] as U128
+			let sub = mp[s] as U128 + borrow as U128
+			dp[s] = (tv - sub).Low()
+			borrow = if tv < sub { 1u64 } else { 0u64 }
+			s += 1
+		}
+		let keepSub: U64 = if tp[k64] != 0u64 || borrow == 0u64 {
+			0xFFFFFFFFFFFFFFFFu64
+		} else {
+			0u64
+		}
+		let keepTmp = ~keepSub
+		var c: I64 = 0
+		for c < k64 {
+			dp[c] = (dp[c] & keepSub) | (tp[c] & keepTmp)
+			c += 1
 		}
 	}
 }
 
-/// Computes `R^2 mod m` (where `R = 2^(64*k64)`) using `2 * 64 * k64` conditional doublings
-/// (zero heap division, pure `@NoGC` arithmetic).
+/// Computes `R^2 mod m` (`R = 2^(64*k64)`) via `64*k64 - (B-1) + 64` modular doublings from `2^(B-1)`
+/// to obtain `2^64 * R mod m`, followed by `O(log k64)` Montgomery squarings to raise to `k64`.
+// SAFETY: Caller guarantees `mp`, `dp`, `basep` point to `k64` valid `U64`s (`mBitLen >= 2`, odd) and `tp` to `k64 + 2` `U64`s.
 @NoGC
-fun ComputeR2Mod64(m: Slice[U64], k64: I64, dst: List[U64]) {
-	if k64 <= 0 || m.Len() < k64 || dst.Len() < k64 {
-		return
-	}
-	fixed (m, dst) {
-		// SAFETY: `m` and `dst` are pinned by `fixed` and verified `Len() >= k64`.
-		unsafe {
-			let mp = m.AsPtr()
-			let dp = dst.AsPtr()
-			var z: I64 = 0
-			for z < k64 {
-				dp[z] = 0u64
-				z += 1
+unsafe fun ComputeR2Mod64Ptr(mp: *U64, k64: I64, mBitLen: I64, n0Inv: U64, dp: *U64, basep: *U64, tp: *U64) {
+	// SAFETY: All pointer ranges are guaranteed by caller (`0..k64` for `mp/dp/basep`, `0..k64+2` for `tp`).
+	unsafe {
+		var z: I64 = 0
+		for z < k64 {
+			dp[z] = 0u64
+			z += 1
+		}
+		let startBit = mBitLen - 1
+		dp[startBit >> 6] = 1u64 << ((startBit & 63) as U64)
+
+		let shifts = k64 * 64 - startBit + 64
+		var bit: I64 = 0
+		for bit < shifts {
+			var carry: U64 = 0u64
+			var j: I64 = 0
+			for j < k64 {
+				let v = dp[j]
+				let next = (v << 1) | carry
+				carry = v >> 63
+				dp[j] = next
+				j += 1
 			}
-			dp[0] = 1u64
-			let totalBits = k64 * 128
-			var bit: I64 = 0
-			for bit < totalBits {
-				var carry: U64 = 0u64
-				var j: I64 = 0
-				for j < k64 {
-					let v = dp[j]
-					let next = (v << 1) | carry
-					carry = v >> 63
-					dp[j] = next
-					j += 1
-				}
-				var ge = carry != 0u64
-				if !ge {
-					var ci = k64 - 1
-					for ci >= 0 {
-						if dp[ci] < mp[ci] {
-							break
-						}
-						if dp[ci] > mp[ci] {
-							ge = true
-							break
-						}
-						if ci == 0 {
-							ge = true
-						}
-						ci -= 1
+			var ge = carry != 0u64
+			if !ge {
+				var ci = k64 - 1
+				for ci >= 0 {
+					if dp[ci] < mp[ci] {
+						break
 					}
-				}
-				if ge {
-					var borrow: U64 = 0u64
-					var s: I64 = 0
-					for s < k64 {
-						let av = dp[s] as U128
-						let sub = mp[s] as U128 + borrow as U128
-						dp[s] = (av - sub).Low()
-						borrow = if av < sub { 1u64 } else { 0u64 }
-						s += 1
+					if dp[ci] > mp[ci] {
+						ge = true
+						break
 					}
+					if ci == 0 {
+						ge = true
+					}
+					ci -= 1
 				}
-				bit += 1
 			}
+			if ge {
+				var borrow: U64 = 0u64
+				var s: I64 = 0
+				for s < k64 {
+					let av = dp[s] as U128
+					let sub = mp[s] as U128 + borrow as U128
+					dp[s] = (av - sub).Low()
+					borrow = if av < sub { 1u64 } else { 0u64 }
+					s += 1
+				}
+			}
+			bit += 1
+		}
+
+		if k64 <= 1 {
+			return
+		}
+		// `dp` now holds `2^64 * R mod m` (Montgomery form of `2^64`).
+		// Raising to exponent `k64` in Montgomery form yields `(2^64)^k64 * R mod m = R^2 mod m`.
+		var ci: I64 = 0
+		for ci < k64 {
+			basep[ci] = dp[ci]
+			ci += 1
+		}
+		var topBit: I64 = 0
+		var tmpK = k64
+		for tmpK > 1 {
+			tmpK = tmpK >> 1
+			topBit += 1
+		}
+		var bi = topBit - 1
+		for bi >= 0 {
+			MontMulInto64Ptr(dp, dp, mp, n0Inv, k64, dp, tp)
+			if ((k64 >> bi) & 1) != 0 {
+				MontMulInto64Ptr(dp, basep, mp, n0Inv, k64, dp, tp)
+			}
+			bi -= 1
 		}
 	}
 }
@@ -215,12 +244,12 @@ fun ComputeR2Mod64(m: Slice[U64], k64: I64, dst: List[U64]) {
 @NoGC
 fun BeBitAt(b: Slice[U8], msbToLsbBitLen: I64, bitFromLsb: I64) -> Bool {
 	_ = msbToLsbBitLen
-	let byteFromEnd = bitFromLsb / 8
+	let byteFromEnd = bitFromLsb >> 3
 	let idx = b.Len() - 1 - byteFromEnd
 	if idx < 0 || idx >= b.Len() {
 		return false
 	}
-	let shift = (bitFromLsb % 8) as U8
+	let shift = (bitFromLsb & 7) as U8
 	((b[idx] >> shift) & 1u8) != 0u8
 }
 
@@ -241,6 +270,71 @@ fun BeBitLen(b: Slice[U8]) -> I64 {
 	bits
 }
 
+// SAFETY: Caller guarantees `mp/sp/r2p/sMontp/accp/outp` point to `k64` valid `U64`s and `tp` to `k64 + 2` `U64`s.
+unsafe fun RsaModPowMontCorePtr(
+	sigSl: Slice[U8],
+	expSl: Slice[U8],
+	modSl: Slice[U8],
+	modLen: I64,
+	k64: I64,
+	mp: *U64,
+	sp: *U64,
+	r2p: *U64,
+	sMontp: *U64,
+	accp: *U64,
+	outp: *U64,
+	tp: *U64,
+) -> ?List[U8] {
+	// SAFETY: All pointer ranges are guaranteed by caller (`0..k64` and `0..k64+2`).
+	unsafe {
+		BeBytesToLimbs64Ptr(modSl, k64, mp)
+		BeBytesToLimbs64Ptr(sigSl, k64, sp)
+		if FixedCmp64Ptr(sp, mp, k64) >= 0 {
+			return .None
+		}
+		let mBitLen = BeBitLen(modSl)
+		if mBitLen <= 1 {
+			return .Some(ZeroBytes(modLen))
+		}
+		let expBits = BeBitLen(expSl)
+		if expBits == 0 {
+			var z: I64 = 0
+			for z < k64 {
+				outp[z] = 0u64
+				z += 1
+			}
+			outp[0] = 1u64
+			return .Some(Limbs64PtrToBeBytes(outp, k64, modLen))
+		}
+		let n0Inv = MontN0Inv64(mp[0])
+		ComputeR2Mod64Ptr(mp, k64, mBitLen, n0Inv, r2p, accp, tp)
+		MontMulInto64Ptr(sp, r2p, mp, n0Inv, k64, sMontp, tp)
+		var i: I64 = 0
+		for i < k64 {
+			accp[i] = sMontp[i]
+			i += 1
+		}
+		// Left-to-right binary exponentiation starting from bit (expBits - 2) since acc = sMont.
+		var bi = expBits - 2
+		for bi >= 0 {
+			MontMulInto64Ptr(accp, accp, mp, n0Inv, k64, accp, tp)
+			if BeBitAt(expSl, expBits, bi) {
+				MontMulInto64Ptr(accp, sMontp, mp, n0Inv, k64, accp, tp)
+			}
+			bi -= 1
+		}
+		// Reuse `r2p` as plaintext `1` to convert out of Montgomery domain with zero extra buffer.
+		i = 0
+		for i < k64 {
+			r2p[i] = 0u64
+			i += 1
+		}
+		r2p[0] = 1u64
+		MontMulInto64Ptr(accp, r2p, mp, n0Inv, k64, outp, tp)
+		.Some(Limbs64PtrToBeBytes(outp, k64, modLen))
+	}
+}
+
 /// Computes `sig^exp mod modulus` as an exact `modulus.Len()`-byte big-endian buffer.
 /// Returns `.None` if modulus is even, empty, or `sig >= modulus`.
 pub fun RsaModPowMont(sig: List[U8], exp: List[U8], modulus: List[U8]) -> ?List[U8] {
@@ -249,41 +343,57 @@ pub fun RsaModPowMont(sig: List[U8], exp: List[U8], modulus: List[U8]) -> ?List[
 		return .None
 	}
 	let k64 = (modLen + 7) / 8
-	let m = BeBytesToLimbs64(modulus, k64)
-	let s = BeBytesToLimbs64(sig, k64)
-	if FixedCmp64(s.AsSlice(), m.AsSlice(), k64) >= 0 {
-		return .None
+	let sigSl = sig.AsSlice()
+	let expSl = exp.AsSlice()
+	let modSl = modulus.AsSlice()
+	if k64 <= 64 {
+		let mBuf: Array[U64, 64] = Array.Zero()
+		let sBuf: Array[U64, 64] = Array.Zero()
+		let r2Buf: Array[U64, 64] = Array.Zero()
+		let sMontBuf: Array[U64, 64] = Array.Zero()
+		let accBuf: Array[U64, 64] = Array.Zero()
+		let outBuf: Array[U64, 64] = Array.Zero()
+		let tmpBuf: Array[U64, 66] = Array.Zero()
+		// SAFETY: `k64 <= 64`, so all 64-element stack arrays hold `>= k64` limbs and `tmpBuf` holds `>= k64 + 2`.
+		return unsafe RsaModPowMontCorePtr(
+			sigSl,
+			expSl,
+			modSl,
+			modLen,
+			k64,
+			mBuf.AsPtr(),
+			sBuf.AsPtr(),
+			r2Buf.AsPtr(),
+			sMontBuf.AsPtr(),
+			accBuf.AsPtr(),
+			outBuf.AsPtr(),
+			tmpBuf.AsPtr(),
+		)
 	}
-	let expBits = BeBitLen(exp.AsSlice())
-	if expBits == 0 {
-		let one = ZeroLimbs64(k64)
-		one.Set(0, 1u64)
-		return .Some(Limbs64ToBeBytes(one.AsSlice(), modLen))
-	}
-	let n0Inv = MontN0Inv64(m[0])
+	let m = ZeroLimbs64(k64)
+	let s = ZeroLimbs64(k64)
 	let r2 = ZeroLimbs64(k64)
-	ComputeR2Mod64(m.AsSlice(), k64, r2)
-	let tmp = ZeroLimbs64(k64 + 2)
 	let sMont = ZeroLimbs64(k64)
-	MontMulInto64(s.AsSlice(), r2.AsSlice(), m.AsSlice(), n0Inv, k64, sMont, tmp)
 	let acc = ZeroLimbs64(k64)
-	var i: I64 = 0
-	for i < k64 {
-		acc.Set(i, sMont[i])
-		i += 1
-	}
-	// Left-to-right binary exponentiation starting from bit (expBits - 2) since acc = sMont.
-	var bi = expBits - 2
-	for bi >= 0 {
-		MontMulInto64(acc.AsSlice(), acc.AsSlice(), m.AsSlice(), n0Inv, k64, acc, tmp)
-		if BeBitAt(exp.AsSlice(), expBits, bi) {
-			MontMulInto64(acc.AsSlice(), sMont.AsSlice(), m.AsSlice(), n0Inv, k64, acc, tmp)
-		}
-		bi -= 1
-	}
-	let onePlain = ZeroLimbs64(k64)
-	onePlain.Set(0, 1u64)
 	let out = ZeroLimbs64(k64)
-	MontMulInto64(acc.AsSlice(), onePlain.AsSlice(), m.AsSlice(), n0Inv, k64, out, tmp)
-	.Some(Limbs64ToBeBytes(out.AsSlice(), modLen))
+	let tmp = ZeroLimbs64(k64 + 2)
+	fixed (m, s, r2, sMont, acc, out) {
+		fixed (tmp) {
+			// SAFETY: All 7 lists are pinned by `fixed` with lengths `k64` (and `k64 + 2` for `tmp`).
+			return unsafe RsaModPowMontCorePtr(
+				sigSl,
+				expSl,
+				modSl,
+				modLen,
+				k64,
+				m.AsPtr(),
+				s.AsPtr(),
+				r2.AsPtr(),
+				sMont.AsPtr(),
+				acc.AsPtr(),
+				out.AsPtr(),
+				tmp.AsPtr(),
+			)
+		}
+	}
 }

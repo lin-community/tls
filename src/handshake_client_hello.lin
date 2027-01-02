@@ -1,0 +1,365 @@
+//! RFC 8446 §4.1.2 ClientHello profile builder and ClientHello/extension parsers.
+
+/// Encodes an RFC 8446 §4.1.2 `ClientHello` handshake message customized by `profile`
+/// (custom extension order, RFC 8701 GREASE injection, custom `sessionId`, custom ALPN & cipher suites).
+pub fun BuildClientHelloWithProfile(
+	clientRandom: List[U8],
+	sessionId: List[U8],
+	cipherSuites: List[CipherSuite],
+	sniHost: String,
+	alpnProtocols: List[String],
+	supportedGroups: List[NamedGroup],
+	keyShares: List[KeyShareEntry],
+	cookie: List[U8],
+	profile: ClientHelloProfile,
+) -> List[U8] {
+	let effectiveSuites = if profile.cipherSuites.Len() > 0 {
+		profile.cipherSuites
+	} else {
+		cipherSuites
+	}
+	let effectiveAlpn = if profile.alpnProtocols.Len() > 0 {
+		profile.alpnProtocols
+	} else {
+		alpnProtocols
+	}
+	let rawSid = if profile.sessionId.Len() > 0 {
+		profile.sessionId
+	} else {
+		sessionId
+	}
+	let effectiveSid = if rawSid.Len() > 32 {
+		SliceBytes(rawSid, 0, 32)
+	} else {
+		rawSid
+	}
+
+	let greaseCipher = GreaseValAt(profile.greaseValues, 0, 0x0a0a)
+	let greaseGroup = GreaseValAt(profile.greaseValues, 1, 0x2a2a)
+	let greaseVersion = GreaseValAt(profile.greaseValues, 2, 0x4a4a)
+	let greaseExtLead = GreaseValAt(profile.greaseValues, 3, 0x6a6a)
+	let greaseExtTrail = GreaseValAt(profile.greaseValues, 4, 0x8a8a)
+
+	let csCodes: List[I64] = []
+	if profile.grease {
+		csCodes.Push(greaseCipher)
+	}
+	for cs in effectiveSuites {
+		csCodes.Push(cs.Code())
+	}
+	for extraCs in profile.extraCipherSuiteCodes {
+		csCodes.Push(extraCs)
+	}
+
+	var extsCap: I64 = 160 + cookie.Len() + sniHost.Len()
+	for ks in keyShares {
+		extsCap += 4 + ks.keyExchange.Len()
+	}
+	let exts = List[U8].WithCapacity(extsCap)
+	let emitted: List[I64] = []
+	let defaultOrder: List[I64] = [
+		EXT_SERVER_NAME, EXT_SUPPORTED_VERSIONS, EXT_SUPPORTED_GROUPS, EXT_SIGNATURE_ALGORITHMS,
+		EXT_ALPN, EXT_COOKIE, EXT_KEY_SHARE,
+	]
+
+	var hasOrderGrease = false
+	for code in profile.extensionOrder {
+		if IsGreaseValue(code) {
+			hasOrderGrease = true
+			break
+		}
+	}
+
+	if profile.grease && !hasOrderGrease {
+		let emptyGrease: List[U8] = []
+		PushExtension(exts, greaseExtLead, emptyGrease)
+	}
+
+	if profile.extensionOrder.Len() > 0 {
+		for code in profile.extensionOrder {
+			if IsGreaseValue(code) {
+				let emptyGrease: List[U8] = []
+				PushExtension(exts, code, emptyGrease)
+				continue
+			}
+			if IntListContains(emitted, code) {
+				continue
+			}
+			if let .Some(payload) = EncodeBuiltinClientHelloExt(
+				code,
+				sniHost,
+				effectiveAlpn,
+				supportedGroups,
+				keyShares,
+				cookie,
+				profile.signatureAlgorithms,
+				profile.grease,
+				greaseVersion,
+				greaseGroup,
+			) {
+				PushExtension(exts, code, payload)
+				emitted.Push(code)
+				continue
+			}
+			for extra in profile.extraExtensions {
+				if extra.extType == code {
+					PushExtension(exts, extra.extType, extra.data)
+					emitted.Push(code)
+					break
+				}
+			}
+		}
+	}
+
+	for code in defaultOrder {
+		if IntListContains(emitted, code) {
+			continue
+		}
+		if let .Some(payload) = EncodeBuiltinClientHelloExt(
+			code,
+			sniHost,
+			effectiveAlpn,
+			supportedGroups,
+			keyShares,
+			cookie,
+			profile.signatureAlgorithms,
+			profile.grease,
+			greaseVersion,
+			greaseGroup,
+		) {
+			PushExtension(exts, code, payload)
+			emitted.Push(code)
+		}
+	}
+
+	for extra in profile.extraExtensions {
+		if IntListContains(emitted, extra.extType) {
+			continue
+		}
+		PushExtension(exts, extra.extType, extra.data)
+		emitted.Push(extra.extType)
+	}
+
+	if profile.grease && !hasOrderGrease {
+		let trailGrease: List[U8] = [0u8]
+		PushExtension(exts, greaseExtTrail, trailGrease)
+	}
+
+	let bodyLen = 41 + effectiveSid.Len() + csCodes.Len() * 2 + exts.Len()
+	let out = List[U8].WithCapacity(4 + bodyLen)
+	out.Push(HS_CLIENT_HELLO)
+	PushBeU24(out, bodyLen)
+	PushBeU16(out, 0x0303)
+	out.AppendAll(clientRandom)
+	out.Push(effectiveSid.Len() as U8)
+	out.AppendAll(effectiveSid)
+	PushBeU16(out, csCodes.Len() * 2)
+	for code in csCodes {
+		PushBeU16(out, code)
+	}
+	out.Push(1 as U8)
+	out.Push(0 as U8)
+	PushBeU16(out, exts.Len())
+	out.AppendAll(exts)
+	out
+}
+
+/// Parses the raw extension list (in exact wire order, including GREASE / unknown extensions)
+/// from a `ClientHello` handshake body (excluding the 4-byte handshake header).
+pub fun ParseClientHelloExtensions(body: List[U8]) -> List[TlsExtension] ! String {
+	if body.Len() < 38 {
+		return .Err("tls: ClientHello too short")
+	}
+	var pos: I64 = 34
+	let sidLen = body[pos] as I64
+	pos += 1
+	if pos + sidLen > body.Len() {
+		return .Err("tls: ClientHello truncated session_id")
+	}
+	pos += sidLen
+	if pos + 2 > body.Len() {
+		return .Err("tls: ClientHello truncated cipher_suites")
+	}
+	let csLen = ReadBeU16(body, pos)
+	pos += 2
+	if csLen % 2 != 0 || pos + csLen > body.Len() {
+		return .Err("tls: ClientHello invalid cipher_suites length")
+	}
+	pos += csLen
+	if pos + 1 > body.Len() {
+		return .Err("tls: ClientHello truncated compression_methods")
+	}
+	let compLen = body[pos] as I64
+	pos += 1 + compLen
+	if pos > body.Len() {
+		return .Err("tls: ClientHello invalid compression_methods")
+	}
+	if pos + 2 > body.Len() {
+		let empty: List[TlsExtension] = []
+		return .Ok(empty)
+	}
+	let extTotal = ReadBeU16(body, pos)
+	pos += 2
+	if pos + extTotal > body.Len() {
+		return .Err("tls: ClientHello truncated extensions")
+	}
+	ParseExtensions(body, pos, pos + extTotal)
+}
+
+/// Parsed `ClientHello` message (used by `TlsServer`).
+pub struct ParsedClientHello {
+	pub random: List[U8]
+	pub sessionId: List[U8]
+	pub cipherSuites: List[I64]
+	pub sniHost: String
+	pub alpnProtocols: List[String]
+	pub supportsTls13: Bool
+	pub supportedGroups: List[I64]
+	pub signatureAlgorithms: List[I64]
+	pub keyShares: List[KeyShareEntry]
+	pub extensionTypes: List[I64] = []
+}
+
+/// Parses a `ClientHello` handshake body (excluding the 4-byte handshake header).
+pub fun ParseClientHello(body: List[U8]) -> ParsedClientHello ! String {
+	if body.Len() < 38 {
+		return .Err("tls: ClientHello too short")
+	}
+	var pos: I64 = 2 // skip legacy_version
+	let random = SliceBytes(body, pos, pos + 32)
+	pos += 32
+
+	let sidLen = body[pos] as I64
+	pos += 1
+	if pos + sidLen > body.Len() {
+		return .Err("tls: ClientHello truncated session_id")
+	}
+	let sessionId = SliceBytes(body, pos, pos + sidLen)
+	pos += sidLen
+
+	if pos + 2 > body.Len() {
+		return .Err("tls: ClientHello truncated cipher_suites")
+	}
+	let csLen = ReadBeU16(body, pos)
+	pos += 2
+	if csLen % 2 != 0 || pos + csLen > body.Len() {
+		return .Err("tls: ClientHello invalid cipher_suites length")
+	}
+	let cipherSuites: List[I64] = []
+	var i: I64 = 0
+	for i < csLen {
+		cipherSuites.Push(ReadBeU16(body, pos + i))
+		i += 2
+	}
+	pos += csLen
+
+	if pos + 1 > body.Len() {
+		return .Err("tls: ClientHello truncated compression_methods")
+	}
+	let compLen = body[pos] as I64
+	pos += 1 + compLen
+	if pos > body.Len() {
+		return .Err("tls: ClientHello invalid compression_methods")
+	}
+
+	var sniHost = ""
+	let alpnProtocols: List[String] = []
+	var supportsTls13 = false
+	let supportedGroups: List[I64] = []
+	let signatureAlgorithms: List[I64] = []
+	let keyShares: List[KeyShareEntry] = []
+	let extensionTypes: List[I64] = []
+
+	if pos + 2 <= body.Len() {
+		let extTotal = ReadBeU16(body, pos)
+		pos += 2
+		if pos + extTotal > body.Len() {
+			return .Err("tls: ClientHello truncated extensions")
+		}
+		let exts = try ParseExtensions(body, pos, pos + extTotal)
+		for ext in exts {
+			extensionTypes.Push(ext.extType)
+			let d = ext.data
+			if ext.extType == EXT_SERVER_NAME && d.Len() >= 5 {
+				let listLen = ReadBeU16(d, 0)
+				if 2 + listLen <= d.Len() && d[2] == 0 as U8 {
+					let nameLen = ReadBeU16(d, 3)
+					if 5 + nameLen <= d.Len() {
+						sniHost = BytesToString(SliceBytes(d, 5, 5 + nameLen))
+					}
+				}
+			} else if ext.extType == EXT_SUPPORTED_VERSIONS && d.Len() >= 3 {
+				let vLen = d[0] as I64
+				var vp: I64 = 1
+				for vp + 1 < 1 + vLen && vp + 1 < d.Len() {
+					if ReadBeU16(d, vp) == 0x0304 {
+						supportsTls13 = true
+					}
+					vp += 2
+				}
+			} else if ext.extType == EXT_SUPPORTED_GROUPS && d.Len() >= 2 {
+				let gLen = ReadBeU16(d, 0)
+				var gp: I64 = 2
+				for gp + 1 < 2 + gLen && gp + 1 < d.Len() {
+					supportedGroups.Push(ReadBeU16(d, gp))
+					gp += 2
+				}
+			} else if ext.extType == EXT_SIGNATURE_ALGORITHMS && d.Len() >= 2 {
+				let sLen = ReadBeU16(d, 0)
+				var sp: I64 = 2
+				for sp + 1 < 2 + sLen && sp + 1 < d.Len() {
+					signatureAlgorithms.Push(ReadBeU16(d, sp))
+					sp += 2
+				}
+			} else if ext.extType == EXT_ALPN && d.Len() >= 2 {
+				let aLen = ReadBeU16(d, 0)
+				var ap: I64 = 2
+				let aEnd = if 2 + aLen <= d.Len() {
+					2 + aLen
+				} else {
+					d.Len()
+				}
+				for ap < aEnd {
+					let pLen = d[ap] as I64
+					ap += 1
+					if ap + pLen > aEnd {
+						break
+					}
+					alpnProtocols.Push(BytesToString(SliceBytes(d, ap, ap + pLen)))
+					ap += pLen
+				}
+			} else if ext.extType == EXT_KEY_SHARE && d.Len() >= 2 {
+				let kLen = ReadBeU16(d, 0)
+				var kp: I64 = 2
+				let kEnd = if 2 + kLen <= d.Len() {
+					2 + kLen
+				} else {
+					d.Len()
+				}
+				for kp + 4 <= kEnd {
+					let grp = ReadBeU16(d, kp)
+					let keLen = ReadBeU16(d, kp + 2)
+					kp += 4
+					if kp + keLen > kEnd {
+						break
+					}
+					keyShares.Push(KeyShareEntry{ group: grp; keyExchange: SliceBytes(d, kp, kp + keLen) })
+					kp += keLen
+				}
+			}
+		}
+	}
+
+	.Ok(ParsedClientHello{
+		random: random
+		sessionId: sessionId
+		cipherSuites: cipherSuites
+		sniHost: sniHost
+		alpnProtocols: alpnProtocols
+		supportsTls13: supportsTls13
+		supportedGroups: supportedGroups
+		signatureAlgorithms: signatureAlgorithms
+		keyShares: keyShares
+		extensionTypes: extensionTypes
+	})
+}

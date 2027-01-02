@@ -1,4 +1,21 @@
+//! ECDSA P-256 and RSA-PSS / RSA-PKCS#1 v1.5 signature verification for TLS 1.3 and X.509.
+
 import std.crypto as stdcrypto
+
+const RSA_PKCS1_PREFIX_SHA256: Slice[U8] = [
+	0x30u8, 0x31u8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8,
+	0x04u8, 0x02u8, 0x01u8, 0x05u8, 0x00u8, 0x04u8, 0x20u8,
+]
+
+const RSA_PKCS1_PREFIX_SHA384: Slice[U8] = [
+	0x30u8, 0x41u8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8,
+	0x04u8, 0x02u8, 0x02u8, 0x05u8, 0x00u8, 0x04u8, 0x30u8,
+]
+
+const RSA_PKCS1_PREFIX_SHA512: Slice[U8] = [
+	0x30u8, 0x51u8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8, 0x48u8, 0x01u8, 0x65u8, 0x03u8,
+	0x04u8, 0x02u8, 0x03u8, 0x05u8, 0x00u8, 0x04u8, 0x40u8,
+]
 
 /// A NIST P-256 (secp256r1) ECDSA key pair containing a 32-byte private scalar
 /// and a 65-byte uncompressed public key (`0x04 || X(32) || Y(32)`).
@@ -130,14 +147,6 @@ pub enum RsaHashAlg {
 	Sha512
 }
 
-fun RsaHashDigest(alg: RsaHashAlg, data: List[U8]) -> List[U8] {
-	match alg {
-		.Sha256 => Sha256(data)
-		.Sha384 => Sha384(data)
-		.Sha512 => Sha512(data)
-	}
-}
-
 fun RsaHashLen(alg: RsaHashAlg) -> I64 {
 	match alg {
 		.Sha256 => 32
@@ -146,25 +155,69 @@ fun RsaHashLen(alg: RsaHashAlg) -> I64 {
 	}
 }
 
-fun Mgf1(alg: RsaHashAlg, seed: List[U8], maskLen: I64) -> List[U8] {
-	let out: List[U8] = []
-	var counter: U32 = 0 as U32
-	for out.Len() < maskLen {
-		let blockInput = CloneBytes(seed)
-		PushBeU32(blockInput, counter)
-		let digest = RsaHashDigest(alg, blockInput)
+/// Computes `RsaHashAlg` digest into a 64-byte stack buffer, returning the digest length (32/48/64).
+fun RsaHashInto(alg: RsaHashAlg, data: Slice[U8], var dst: Array[U8, 64]) -> I64 {
+	match alg {
+		.Sha256 => {
+			let d = stdcrypto.Sha256(data)
+			var i: I64 = 0
+			for i < 32 {
+				dst[i] = d[i]
+				i += 1
+			}
+			32
+		}
+		.Sha384 => {
+			let d = stdcrypto.Sha384(data)
+			var i: I64 = 0
+			for i < 48 {
+				dst[i] = d[i]
+				i += 1
+			}
+			48
+		}
+		.Sha512 => {
+			let d = stdcrypto.Sha512(data)
+			var i: I64 = 0
+			for i < 64 {
+				dst[i] = d[i]
+				i += 1
+			}
+			64
+		}
+	}
+}
+
+/// XORs `MGF1(alg, seed, dstLen)` directly into `dst[dstOff..dstOff + dstLen]` with zero heap allocations.
+fun Mgf1XorInto(alg: RsaHashAlg, seed: Slice[U8], dst: Slice[U8], dstOff: I64, dstLen: I64) {
+	let seedLen = seed.Len()
+	var seedBuf: Array[U8, 68] = Array.Zero()
+	var si: I64 = 0
+	for si < seedLen && si < 64 {
+		seedBuf[si] = seed[si]
+		si += 1
+	}
+	var blockDigest: Array[U8, 64] = Array.Zero()
+	var counter: U32 = 0u32
+	var written: I64 = 0
+	for written < dstLen {
+		seedBuf[seedLen] = ((counter >> 24) & 0xFFu32) as U8
+		seedBuf[seedLen + 1] = ((counter >> 16) & 0xFFu32) as U8
+		seedBuf[seedLen + 2] = ((counter >> 8) & 0xFFu32) as U8
+		seedBuf[seedLen + 3] = (counter & 0xFFu32) as U8
+		let dLen = RsaHashInto(alg, seedBuf.AsSlice()[0..seedLen + 4], var blockDigest)
 		var i: I64 = 0
-		for i < digest.Len() && out.Len() < maskLen {
-			out.Push(digest[i])
+		for i < dLen && written < dstLen {
+			dst[dstOff + written] = dst[dstOff + written] ^ blockDigest[i]
+			written += 1
 			i += 1
 		}
-		counter = counter + 1 as U32
+		counter = counter + 1u32
 	}
-	out
 }
 
 /// Verifies an RFC 8017 RSASSA-PSS signature (`sLen == hLen`, matching RFC 8446 §4.2.3).
-/// Uses `@NoGC U128` CIOS stack Montgomery (~4 KB / ~30 allocs vs `std.crypto`'s 458 KB).
+/// Uses `@NoGC U128` CIOS stack Montgomery and in-place MGF1 XOR (near zero heap allocations).
 pub fun RsaPssVerify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U8], signature: List[U8]) -> Bool {
 	let k = pubKey.modulus.Len()
 	if k < 64 || signature.Len() != k {
@@ -193,62 +246,62 @@ pub fun RsaPssVerify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U8], s
 		}
 		z += 1
 	}
-	let emView = if emOffset == 0 {
-		em
-	} else {
-		SliceBytes(em, emOffset, k)
-	}
 
-	if emView[emLen - 1] != 0xBC as U8 {
+	let emSl = em.AsSlice()
+	if emSl[emOffset + emLen - 1] != 0xBCu8 {
 		return false
 	}
 	let dbLen = emLen - hLen - 1
-	let maskedDb = SliceBytes(emView, 0, dbLen)
-	let h = SliceBytes(emView, dbLen, dbLen + hLen)
-
 	let unusedBits = 8 * emLen - emBits
 	if unusedBits > 0 {
 		let topMask = ((0xFF << (8 - unusedBits)) & 0xFF) as U8
-		if (maskedDb[0] & topMask) != 0 as U8 {
+		if (emSl[emOffset] & topMask) != 0u8 {
 			return false
 		}
 	}
 
-	let dbMask = Mgf1(alg, h, dbLen)
-	let db: List[U8] = []
-	var i: I64 = 0
-	for i < dbLen {
-		db.Push(maskedDb[i] ^ dbMask[i])
-		i += 1
-	}
+	// Unmask `maskedDB` in-place inside owned `em` using `H = emSl[emOffset + dbLen .. +hLen]`.
+	let hSlice = emSl[emOffset + dbLen..emOffset + dbLen + hLen]
+	Mgf1XorInto(alg, hSlice, emSl, emOffset, dbLen)
 	if unusedBits > 0 {
 		let keepMask = (0xFF >> unusedBits) as U8
-		db.Set(0, db[0] & keepMask)
+		emSl[emOffset] = emSl[emOffset] & keepMask
 	}
 
 	let zeroEnd = dbLen - sLen - 1
-	i = 0
+	var i: I64 = 0
 	for i < zeroEnd {
-		if db[i] != 0 as U8 {
+		if emSl[emOffset + i] != 0u8 {
 			return false
 		}
 		i += 1
 	}
-	if db[zeroEnd] != 0x01 as U8 {
+	if emSl[emOffset + zeroEnd] != 0x01u8 {
 		return false
 	}
-	let salt = SliceBytes(db, dbLen - sLen, dbLen)
 
-	let mHash = RsaHashDigest(alg, message)
-	let mPrime = ZeroBytes(8)
-	AppendBytes(mPrime, mHash)
-	AppendBytes(mPrime, salt)
-	let hPrime = RsaHashDigest(alg, mPrime)
-	h.AsSlice() == hPrime.AsSlice()
+	// Build M' = 0x00*8 || mHash || salt on the stack (max 8 + 64 + 64 = 136 bytes).
+	var mHashBuf: Array[U8, 64] = Array.Zero()
+	_ = RsaHashInto(alg, message.AsSlice(), var mHashBuf)
+	var mPrimeBuf: Array[U8, 136] = Array.Zero()
+	i = 0
+	for i < hLen {
+		mPrimeBuf[8 + i] = mHashBuf[i]
+		i += 1
+	}
+	let saltOff = emOffset + dbLen - sLen
+	i = 0
+	for i < sLen {
+		mPrimeBuf[8 + hLen + i] = emSl[saltOff + i]
+		i += 1
+	}
+	var hPrimeBuf: Array[U8, 64] = Array.Zero()
+	_ = RsaHashInto(alg, mPrimeBuf.AsSlice()[0..8 + hLen + sLen], var hPrimeBuf)
+	stdcrypto.ConstantTimeEq(hSlice, hPrimeBuf.AsSlice()[0..hLen])
 }
 
 /// Verifies an RFC 8017 RSASSA-PKCS1-v1_5 signature (used in X.509 certificate chains).
-/// Uses `@NoGC U128` CIOS stack Montgomery (~4 KB / ~30 allocs vs `std.crypto`'s 458 KB).
+/// Uses `@NoGC U128` CIOS stack Montgomery and zero-alloc constant-time DigestInfo verification.
 pub fun RsaPkcs1v15Verify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U8], signature: List[U8]) -> Bool {
 	let k = pubKey.modulus.Len()
 	if k < 64 || signature.Len() != k {
@@ -259,31 +312,39 @@ pub fun RsaPkcs1v15Verify(pubKey: RsaPublicKey, alg: RsaHashAlg, message: List[U
 		.None => return false
 	}
 
-	let prefixHex = match alg {
-		.Sha256 => "3031300d060960864801650304020105000420"
-		.Sha384 => "3041300d060960864801650304020205000430"
-		.Sha512 => "3051300d060960864801650304020305000440"
+	let prefix = match alg {
+		.Sha256 => RSA_PKCS1_PREFIX_SHA256
+		.Sha384 => RSA_PKCS1_PREFIX_SHA384
+		.Sha512 => RSA_PKCS1_PREFIX_SHA512
 	}
-
-	let prefix = match HexToBytes(prefixHex) {
-		.Ok(v) => v
-		.Err(_) => return false
-	}
-	let mHash = RsaHashDigest(alg, message)
-	let tBytes = ConcatBytes(prefix, mHash)
-	if k < tBytes.Len() + 11 {
+	var mHashBuf: Array[U8, 64] = Array.Zero()
+	let hLen = RsaHashInto(alg, message.AsSlice(), var mHashBuf)
+	let tLen = prefix.Len() + hLen
+	if k < tLen + 11 {
 		return false
 	}
 
-	let expected: List[U8] = [0x00 as U8, 0x01 as U8]
-	let psLen = k - tBytes.Len() - 3
+	let emSl = em.AsSlice()
+	let psLen = k - tLen - 3
+	var diff: U8 = (emSl[0] ^ 0x00u8) | (emSl[1] ^ 0x01u8)
 	var i: I64 = 0
 	for i < psLen {
-		expected.Push(0xFF as U8)
+		diff |= emSl[2 + i] ^ 0xFFu8
 		i += 1
 	}
-	expected.Push(0x00 as U8)
-	AppendBytes(expected, tBytes)
-
-	em.AsSlice() == expected.AsSlice()
+	let sepIdx = 2 + psLen
+	diff |= emSl[sepIdx] ^ 0x00u8
+	let prefOff = sepIdx + 1
+	i = 0
+	for i < prefix.Len() {
+		diff |= emSl[prefOff + i] ^ prefix[i]
+		i += 1
+	}
+	let hashOff = prefOff + prefix.Len()
+	i = 0
+	for i < hLen {
+		diff |= emSl[hashOff + i] ^ mHashBuf[i]
+		i += 1
+	}
+	diff == 0u8
 }

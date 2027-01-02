@@ -1,0 +1,510 @@
+//! Target-gated (`BuildTarget.HAS_NET`) RFC 8446 TLS 1.3 client entry points (`TlsClient`).
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.crypto as stdcrypto
+import std.net
+import std.strings
+import std.time
+
+/// TLS 1.3 Client entry points.
+pub struct TlsClient {}
+
+def TlsClient {
+	/// Resolves `host`, establishes a TCP connection to `host:port`, and completes a TLS 1.3 handshake.
+	pub fun Connect(host: String, port: I64, config: TlsClientConfig) -> TlsStream ! String {
+		if port <= 0 || port > 65535 {
+			return .Err("tls: invalid port: " + port.ToString())
+		}
+		let addrs = match net.Resolve(host) {
+			.Ok(xs) => xs
+			.Err(e) => {
+				// Defensive loopback fallback if system DNS omits localhost.
+				if host.ToAsciiLower() == "localhost" {
+					let loopback: List[net.IpAddr] = [
+						net.IpAddr.LocalhostV4(), net.IpAddr.LocalhostV6(),
+					]
+					loopback
+				} else {
+					return .Err("tls: resolve failed for " + host + ": " + e.ToString())
+				}
+			}
+		}
+		if addrs.Len() == 0 {
+			return .Err("tls: no addresses resolved for " + host)
+		}
+		let connectTimeoutMs = if config.readTimeoutMs > 0 {
+			config.readTimeoutMs
+		} else {
+			30000
+		}
+		let connectOpts = net.ConnectConfig{
+			timeout: time.Duration.FromMillis(connectTimeoutMs)
+			noDelay: true
+			keepAlive: false
+		}
+		var lastErr = ""
+		for ip in addrs {
+			let addr = net.SocketAddr.New(ip, port as U16)
+			match net.TcpStream.ConnectWith(addr, connectOpts) {
+				.Ok(s) => {
+					var tcp = s
+					if config.readTimeoutMs > 0 {
+						tcp.SetReadTimeout(time.Duration.FromMillis(config.readTimeoutMs))
+					}
+					if config.writeTimeoutMs > 0 {
+						tcp.SetWriteTimeout(time.Duration.FromMillis(config.writeTimeoutMs))
+					}
+					_ = tcp.SetNoDelay(true)
+					let verifyName = if config.serverName.Len() > 0 {
+						config.serverName
+					} else {
+						host
+					}
+					match TlsClient.Handshake(tcp, verifyName, config) {
+						.Ok(stream) => return .Ok(stream)
+						.Err(e) => {
+							tcp.Close()
+							return .Err(e)
+						}
+					}
+				}
+				.Err(e) => {
+					lastErr = e.ToString()
+				}
+			}
+		}
+		.Err("tls: connect failed for " + host + ":" + port.ToString() + ": " + lastErr)
+	}
+
+	/// Structured-error variant of `Connect` returning `! TlsError`.
+	pub fun ConnectTyped(host: String, port: I64, config: TlsClientConfig) -> TlsStream ! TlsError {
+		match TlsClient.Connect(host, port, config) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(ClassifyTlsError(e))
+		}
+	}
+
+	/// Performs a TLS 1.3 client handshake over an already-connected `TcpStream`.
+	pub fun Handshake(tcp: net.TcpStream, serverName: String, config: TlsClientConfig) -> TlsStream ! String {
+		// Validate optional client-certificate mTLS credentials upfront (fail-closed on half-config or mismatch).
+		let hasClientCert = config.clientCertPem.Len() > 0
+		let hasClientKey = config.clientKeyPem.Len() > 0
+		if hasClientCert != hasClientKey {
+			return .Err("tls: invalid config: clientCertPem and clientKeyPem must both be configured")
+		}
+		let clientChainDer: List[List[U8]] = []
+		var clientPrivKeyBoxOpt: ?^stdcrypto.PrivateKey = .None
+		defer {
+			if let .Some(pkBox) = clientPrivKeyBoxOpt {
+				(*pkBox).Zeroize()
+				clientPrivKeyBoxOpt = .None
+			}
+		}
+		if hasClientCert {
+			let clientCerts = try ParseX509PemBundle(config.clientCertPem)
+			if clientCerts.Len() == 0 {
+				return .Err("tls: invalid config: clientCertPem contains no certificates")
+			}
+			let parsedKey = match stdcrypto.PrivateKey.ParsePem(config.clientKeyPem.Bytes()) {
+				.Ok(k) => k
+				.Err(e) => return .Err("tls: invalid config: invalid clientKeyPem: " + e.ToString())
+			}
+			let pkBox = box parsedKey
+			clientPrivKeyBoxOpt = .Some(pkBox)
+			try ValidateLeafCertMatchesPrivateKey(clientCerts[0], *pkBox)
+			for cc in clientCerts {
+				clientChainDer.Push(cc.rawDer)
+			}
+		}
+
+		var tcpTimeouts = tcp
+		if config.readTimeoutMs > 0 {
+			tcpTimeouts.SetReadTimeout(time.Duration.FromMillis(config.readTimeoutMs))
+		}
+		if config.writeTimeoutMs > 0 {
+			tcpTimeouts.SetWriteTimeout(time.Duration.FromMillis(config.writeTimeoutMs))
+		}
+		let baseSuites = if config.cipherSuites.Len() > 0 {
+			config.cipherSuites
+		} else {
+			let defaults: List[CipherSuite] = [
+				.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256,
+			]
+			defaults
+		}
+		let suites = match config.clientHelloProfile {
+			.Some(p) => if p.cipherSuites.Len() > 0 {
+				p.cipherSuites
+			} else {
+				baseSuites
+			}
+			.None => baseSuites
+		}
+		let offeredAlpn = match config.clientHelloProfile {
+			.Some(p) => if p.alpnProtocols.Len() > 0 {
+				p.alpnProtocols
+			} else {
+				config.alpnProtocols
+			}
+			.None => config.alpnProtocols
+		}
+		let groups: List[NamedGroup] = if config.enablePostQuantum {
+			[.X25519MlKem768, .X25519]
+		} else {
+			[.X25519]
+		}
+
+		let clientRandom = try TlsRandomBytes(32)
+		let sessionId = match config.clientHelloProfile {
+			.Some(p) => if p.sessionId.Len() > 32 {
+				return .Err("tls: ClientHelloProfile sessionId exceeds 32 bytes")
+			} else if p.sessionId.Len() > 0 {
+				CloneBytes(p.sessionId)
+			} else {
+				try TlsRandomBytes(32)
+			}
+			.None => try TlsRandomBytes(32)
+		}
+		var shares = try GenerateClientKeyShares(config.enablePostQuantum)
+		defer {
+			shares.Zeroize()
+		}
+		let emptyCookie: List[U8] = []
+		let ch1 = match config.clientHelloProfile {
+			.Some(p) => BuildClientHelloWithProfile(
+				clientRandom,
+				sessionId,
+				suites,
+				serverName,
+				offeredAlpn,
+				groups,
+				shares.entries,
+				emptyCookie,
+				p,
+			)
+			.None => BuildClientHello(
+				clientRandom,
+				sessionId,
+				suites,
+				serverName,
+				offeredAlpn,
+				groups,
+				shares.entries,
+				emptyCookie,
+			)
+		}
+
+		var transcript = Transcript.New()
+		transcript.Update(ch1)
+		try SendAllTcp(tcp, EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0301, ch1))
+
+		var hsReader = HandshakeReader.New(WireReader.New(tcp))
+		defer {
+			hsReader.Zeroize()
+		}
+		let shMsg1 = try hsReader.NextMessage()
+		if shMsg1.msgType != HS_SERVER_HELLO {
+			return .Err("tls: expected ServerHello, got handshake type " + (shMsg1.msgType as I64).ToString())
+		}
+		var sh = try ParseServerHello(shMsg1.body)
+		if sh.sessionIdEcho.AsSlice() != sessionId.AsSlice() {
+			return .Err("tls: illegal_parameter: ServerHello legacy_session_id_echo mismatch")
+		}
+		try ValidateServerHelloSuite(sh.cipherSuite, suites)
+
+		// Handle RFC 8446 §4.1.4 HelloRetryRequest (at most once)
+		if sh.isHelloRetryRequest {
+			let alg = sh.cipherSuite.Hash()
+			transcript.ReplaceWithMessageHash(alg)
+			transcript.Update(shMsg1.raw)
+
+			let reqGroup = match NamedGroup.FromCode(sh.selectedGroup) {
+				.Some(g) => g
+				.None => return .Err("tls: HelloRetryRequest asked for unsupported group")
+			}
+
+			shares.Zeroize()
+			let retryEntries: List[KeyShareEntry] = []
+			match reqGroup {
+				.X25519 => {
+					let xKp = try X25519GenerateKey()
+					shares = ClientKeyShares{
+						x25519Priv: xKp.privateKey
+						x25519Pub: xKp.publicKey
+						pqKeyPair: .None
+						entries: [
+							KeyShareEntry{ group: NamedGroup.X25519.Code(); keyExchange: xKp.publicKey },
+						]
+					}
+					retryEntries.Push(shares.entries[0])
+				}
+				.X25519MlKem768 => {
+					let pq = try X25519MlKem768GenerateKeyPair()
+					shares = ClientKeyShares{
+						x25519Priv: pq.x25519Priv
+						x25519Pub: []
+						pqKeyPair: .Some(pq)
+						entries: [
+							KeyShareEntry{ group: NamedGroup.X25519MlKem768.Code(); keyExchange: pq.clientShare },
+						]
+					}
+					retryEntries.Push(shares.entries[0])
+				}
+			}
+
+			let ch2 = match config.clientHelloProfile {
+				.Some(p) => BuildClientHelloWithProfile(
+					clientRandom,
+					sessionId,
+					suites,
+					serverName,
+					offeredAlpn,
+					groups,
+					retryEntries,
+					sh.cookie,
+					p,
+				)
+				.None => BuildClientHello(
+					clientRandom,
+					sessionId,
+					suites,
+					serverName,
+					offeredAlpn,
+					groups,
+					retryEntries,
+					sh.cookie,
+				)
+			}
+			transcript.Update(ch2)
+			// Middlebox CCS before CH2 if sessionId echoed
+			try SendAllTcp(tcp, EncodePlaintextRecord(CONTENT_CHANGE_CIPHER_SPEC, 0x0303, [1 as U8]))
+			try SendAllTcp(tcp, EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0303, ch2))
+
+			let shMsg2 = try hsReader.NextMessage()
+			if shMsg2.msgType != HS_SERVER_HELLO {
+				return .Err("tls: expected ServerHello after HRR")
+			}
+			sh = try ParseServerHello(shMsg2.body)
+			if sh.isHelloRetryRequest {
+				return .Err("tls: unexpected second HelloRetryRequest")
+			}
+			if sh.sessionIdEcho.AsSlice() != sessionId.AsSlice() {
+				return .Err("tls: illegal_parameter: ServerHello2 legacy_session_id_echo mismatch")
+			}
+			try ValidateServerHelloSuite(sh.cipherSuite, suites)
+			transcript.Update(shMsg2.raw)
+		} else {
+			transcript.Update(shMsg1.raw)
+		}
+
+		// Compute shared secret from negotiated group
+		let negotiatedGroup = match NamedGroup.FromCode(sh.selectedGroup) {
+			.Some(g) => g
+			.None => return .Err("tls: server selected unsupported key exchange group")
+		}
+		let sharedSecret = match negotiatedGroup {
+			.X25519 => try X25519SharedSecret(shares.x25519Priv, sh.serverKeyExchange)
+			.X25519MlKem768 => match shares.pqKeyPair {
+				.Some(pq) => try X25519MlKem768ClientDecaps(pq, sh.serverKeyExchange)
+				.None => return .Err("tls: server selected X25519MLKEM768 but client offered none")
+			}
+		}
+		defer {
+			stdcrypto.Zeroize(sharedSecret.AsSlice())
+		}
+
+		let suite = sh.cipherSuite
+		let alg = suite.Hash()
+		var ks = KeySchedule.New(suite)
+		defer {
+			ks.Zeroize()
+		}
+		try ks.DeriveHandshakeSecrets(sharedSecret, transcript.CurrentHash(alg))
+
+		let serverHsCipher = try RecordCipher.FromTrafficSecret(suite, ks.serverHandshakeTrafficSecret)
+		var clientHsCipher = try RecordCipher.FromTrafficSecret(suite, ks.clientHandshakeTrafficSecret)
+		defer {
+			clientHsCipher.Zeroize()
+		}
+		hsReader.SetCipher(serverHsCipher)
+
+		// 1. EncryptedExtensions
+		let eeMsg = try hsReader.NextMessage()
+		if eeMsg.msgType != HS_ENCRYPTED_EXTENSIONS {
+			return .Err("tls: expected EncryptedExtensions")
+		}
+		let negotiatedAlpn = try ParseEncryptedExtensions(eeMsg.body)
+		// RFC 7301: an absent ALPN extension from the server means no ALPN was negotiated.
+		// Only reject a non-empty selection that the client never offered.
+		if negotiatedAlpn.Len() > 0 && !ListContainsString(offeredAlpn, negotiatedAlpn) {
+			return .Err("tls: server selected unoffered ALPN protocol: " + negotiatedAlpn)
+		}
+		transcript.Update(eeMsg.raw)
+
+		// 2. Optional CertificateRequest (RFC 8446 §4.3.2) followed by server Certificate
+		var certReqOpt: ?ParsedCertificateRequest = .None
+		var certMsg = try hsReader.NextMessage()
+		if certMsg.msgType == HS_CERTIFICATE_REQUEST {
+			let parsedReq = try ParseCertificateRequest(certMsg.body)
+			certReqOpt = .Some(parsedReq)
+			transcript.Update(certMsg.raw)
+			certMsg = try hsReader.NextMessage()
+		}
+		if certMsg.msgType != HS_CERTIFICATE {
+			return .Err("tls: expected Certificate message, got type " + (certMsg.msgType as I64).ToString())
+		}
+		let peerCerts = try ParseCertificateMessage(certMsg.body)
+		if peerCerts.Len() == 0 {
+			return .Err("tls: server sent empty certificate chain")
+		}
+		transcript.Update(certMsg.raw)
+
+		// 3. CertificateVerify
+		let cvMsg = try hsReader.NextMessage()
+		if cvMsg.msgType != HS_CERTIFICATE_VERIFY {
+			return .Err("tls: expected CertificateVerify message")
+		}
+		let cvHash = transcript.CurrentHash(alg)
+		try VerifyCertificateVerifyMessage(cvMsg.body, peerCerts[0], true, cvHash)
+		transcript.Update(cvMsg.raw)
+
+		// Verify X.509 certificate chain & hostname unless explicitly disabled
+		if !config.insecureSkipVerify {
+			let roots = if config.rootCas.Len() > 0 {
+				config.rootCas
+			} else {
+				LoadSystemRootCas()
+			}
+			let nowUnix = time.SystemTime.Now().UnixSeconds()
+			try VerifyCertificateChain(peerCerts, roots, serverName, nowUnix)
+		}
+
+		// 4. Server Finished
+		let sfMsg = try hsReader.NextMessage()
+		if sfMsg.msgType != HS_FINISHED {
+			return .Err("tls: expected server Finished message")
+		}
+		let sfHash = transcript.CurrentHash(alg)
+		let expectedSf = try ComputeFinishedVerifyData(alg, ks.serverHandshakeTrafficSecret, sfHash)
+		if !ConstantTimeEqual(sfMsg.body, expectedSf) {
+			return .Err("tls: decrypt_error: server Finished verify_data mismatch")
+		}
+		transcript.Update(sfMsg.raw)
+
+		// Derive application traffic secrets (always from transcript CH..ServerFinished per RFC 8446 §7.1)
+		let chToSfHash = transcript.CurrentHash(alg)
+		try ks.DeriveApplicationSecrets(chToSfHash)
+
+		// Batch middlebox ChangeCipherSpec + optional client Certificate/CertificateVerify + Client Finished via writev.
+		let clientFlight: List[List[U8]] = List[List[U8]].WithCapacity(4)
+		clientFlight.Push(EncodePlaintextRecord(CONTENT_CHANGE_CIPHER_SPEC, 0x0303, [1 as U8]))
+
+		// If server requested client authentication (RFC 8446 §4.4.2 / §4.4.3), send Certificate [+ CertificateVerify]
+		if let .Some(certReq) = certReqOpt {
+			if let .Some(clientPrivKeyBox) = clientPrivKeyBoxOpt {
+				let cCertMsg = BuildCertificateMessageWithContext(certReq.context, clientChainDer)
+				transcript.Update(cCertMsg)
+				clientFlight.Push(try clientHsCipher.EncryptRecord(CONTENT_HANDSHAKE, cCertMsg))
+
+				let cCvHash = transcript.CurrentHash(alg)
+				let cCvMsg = try BuildCertificateVerifyWithPrivateKey(
+					*clientPrivKeyBox,
+					false,
+					cCvHash,
+					certReq.signatureAlgorithms,
+				)
+				transcript.Update(cCvMsg)
+				clientFlight.Push(try clientHsCipher.EncryptRecord(CONTENT_HANDSHAKE, cCvMsg))
+			} else {
+				// RFC 8446 §4.4.2: send empty Certificate message when client has no suitable certificate
+				let emptyChain: List[List[U8]] = []
+				let emptyCertMsg = BuildCertificateMessageWithContext(certReq.context, emptyChain)
+				transcript.Update(emptyCertMsg)
+				clientFlight.Push(try clientHsCipher.EncryptRecord(CONTENT_HANDSHAKE, emptyCertMsg))
+			}
+		}
+
+		// Client Finished (RFC 8446 §4.4.4: covers CH..ServerFinished..[ClientCert..ClientCV])
+		let cfHash = transcript.CurrentHash(alg)
+		let cfVerify = try ComputeFinishedVerifyData(alg, ks.clientHandshakeTrafficSecret, cfHash)
+		let cfMsg = BuildFinishedMessage(cfVerify)
+		clientFlight.Push(try clientHsCipher.EncryptRecord(CONTENT_HANDSHAKE, cfMsg))
+		try SendAllTcpVectored(tcp, clientFlight)
+
+		// Switch to application traffic keys
+		let readAppSecret = CloneBytes(ks.serverAppTrafficSecret)
+		let writeAppSecret = CloneBytes(ks.clientAppTrafficSecret)
+		let readAppCipher = try RecordCipher.FromTrafficSecret(suite, readAppSecret)
+		let writeAppCipher = try RecordCipher.FromTrafficSecret(suite, writeAppSecret)
+		let emptyApp: List[U8] = []
+		let emptyHs: List[U8] = []
+		.Ok(TlsStream{
+			wire: hsReader.wire
+			suite: suite
+			group: negotiatedGroup
+			alpn: negotiatedAlpn
+			peerCerts: peerCerts
+			readCipher: readAppCipher
+			writeCipherBox: [writeAppCipher]
+			readSecret: readAppSecret
+			writeSecret: writeAppSecret
+			readHdrBuf: List[U8].WithCapacity(5)
+			readCtBuf: List[U8].WithCapacity(MAX_TLS_CIPHERTEXT_LEN)
+			writeRecBuf: List[U8].WithCapacity(5 + MAX_TLS_PLAINTEXT_LEN + 1 + 16)
+			appBuf: emptyApp
+			appOff: 0
+			hsBuf: emptyHs
+			hsOff: 0
+			eof: false
+			closedBox: [false]
+			handedOffBox: [false]
+			readTimeoutNsBox: [TimeoutMsToNanos(config.readTimeoutMs)]
+			writeTimeoutNsBox: [TimeoutMsToNanos(config.writeTimeoutMs)]
+		})
+	}
+
+	/// Structured-error variant of `Handshake` returning `! TlsError`.
+	pub fun HandshakeTyped(tcp: net.TcpStream, serverName: String, config: TlsClientConfig) -> TlsStream ! TlsError {
+		match TlsClient.Handshake(tcp, serverName, config) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(ClassifyTlsError(e))
+		}
+	}
+}
+
+fun ValidateServerHelloSuite(selected: CipherSuite, offered: List[CipherSuite]) -> Unit ! String {
+	for suite in offered {
+		if suite.Code() == selected.Code() {
+			return .Ok(.())
+		}
+	}
+	.Err("tls: ServerHello selected unoffered cipher suite " + selected.Name())
+}
+
+fun ListContainsI64(xs: List[I64], target: I64) -> Bool {
+	for x in xs {
+		if x == target {
+			return true
+		}
+	}
+	false
+}
+
+fun ListContainsString(xs: List[String], target: String) -> Bool {
+	for x in xs {
+		if x == target {
+			return true
+		}
+	}
+	false
+}
+
+fun FindKeyShare(entries: List[KeyShareEntry], groupCode: I64) -> ?List[U8] {
+	for e in entries {
+		if e.group == groupCode {
+			return .Some(e.keyExchange)
+		}
+	}
+	.None
+}

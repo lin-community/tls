@@ -194,17 +194,57 @@ pub fun HkdfExpandLabel(
 	context: List[U8],
 	length: I64,
 ) -> List[U8] ! String {
-	let fullLabel = "tls13 " + label
-	if fullLabel.Len() > 255 || context.Len() > 255 {
+	let labelBytes = label.Bytes()
+	let fullLabelLen = 6 + labelBytes.Len()
+	let ctxLen = context.Len()
+	if fullLabelLen > 255 || ctxLen > 255 {
 		return .Err("tls: HkdfLabel field too long")
 	}
-	let hkdfLabel: List[U8] = []
-	PushBeU16(hkdfLabel, length)
-	hkdfLabel.Push(fullLabel.Len() as U8)
-	hkdfLabel.AppendSlice(fullLabel.Bytes())
-	hkdfLabel.Push(context.Len() as U8)
-	hkdfLabel.AppendSlice(context.AsSlice())
-	HkdfExpand(alg, secret, hkdfLabel, length)
+	// Stack-allocated HkdfLabel (max 2 + 1 + 255 + 1 + 255 = 514 bytes) avoids heap allocs per key derivation.
+	var labelBuf: Array[U8, 516] = Array.Zero()
+	labelBuf[0] = ((length >> 8) & 0xFF) as U8
+	labelBuf[1] = (length & 0xFF) as U8
+	labelBuf[2] = fullLabelLen as U8
+	labelBuf[3] = b't'
+	labelBuf[4] = b'l'
+	labelBuf[5] = b's'
+	labelBuf[6] = b'1'
+	labelBuf[7] = b'3'
+	labelBuf[8] = b' '
+	var i: I64 = 0
+	for i < labelBytes.Len() {
+		labelBuf[9 + i] = labelBytes[i]
+		i += 1
+	}
+	let ctxOff = 9 + labelBytes.Len()
+	labelBuf[ctxOff] = ctxLen as U8
+	let ctxSl = context.AsSlice()
+	i = 0
+	for i < ctxLen {
+		labelBuf[ctxOff + 1 + i] = ctxSl[i]
+		i += 1
+	}
+	let infoSlice = labelBuf.AsSlice()[0..ctxOff + 1 + ctxLen]
+	match alg {
+		.Sha256 => {
+			if secret.Len() < 32 {
+				return .Err("hkdf-sha256: prk must be at least 32 bytes")
+			}
+			match stdcrypto.HkdfExpandSha256(secret.AsSlice(), infoSlice, length) {
+				.Ok(v) => .Ok(v)
+				.Err(e) => .Err(e.message)
+			}
+		}
+		.Sha384 => {
+			if secret.Len() < 48 {
+				return .Err("hkdf-sha384: prk must be at least 48 bytes")
+			}
+			match stdcrypto.HkdfExpandSha384(secret.AsSlice(), infoSlice, length) {
+				.Ok(v) => .Ok(v)
+				.Err(e) => .Err(e.message)
+			}
+		}
+	}
 }
 
 /// Computes RFC 8446 §7.1 `Derive-Secret(Secret, Label, TranscriptHash)` where `transcriptHash` is already `Hash(Messages)`.

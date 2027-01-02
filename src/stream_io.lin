@@ -1,0 +1,265 @@
+//! Target-gated (`BuildTarget.HAS_NET`) TLS 1.3 batched record writing helpers
+//! and `TlsIoStream` (`std.io.Reader` / `std.io.Writer`) adapter.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.io
+import std.net
+
+/// Encrypts and writes all slices in `bufs` in order, coalescing small adjacent slices
+/// into <= 16 KiB TLS 1.3 records and batching up to 4 encrypted records per TCP write.
+fun TlsStreamWriteVectoredImpl(
+	tcp: net.TcpStream,
+	wc: RecordCipher,
+	writeRecBuf: List[U8],
+	bufs: Slice[Slice[U8]],
+) -> I64 ! String {
+	var total: I64 = 0
+	var i: I64 = 0
+	for i < bufs.Len() {
+		total += bufs[i].Len()
+		i += 1
+	}
+	if total == 0 {
+		return .Ok(0)
+	}
+	let empty: List[U8] = []
+	let recPlain = List[U8].WithCapacity(if total < MAX_TLS_PLAINTEXT_LEN {
+		total
+	} else {
+		MAX_TLS_PLAINTEXT_LEN
+	})
+	writeRecBuf.Clear()
+	var idx: I64 = 0
+	var off: I64 = 0
+	var batchedRecs: I64 = 0
+	for idx < bufs.Len() {
+		let cur = bufs[idx]
+		let avail = cur.Len() - off
+		if avail <= 0 {
+			idx += 1
+			off = 0
+			continue
+		}
+		// Fast zero-copy path when a full 16 KiB record sits contiguously in `cur`.
+		if recPlain.Len() == 0 && avail >= MAX_TLS_PLAINTEXT_LEN {
+			try SealInnerPartsAppend(
+				wc.suite,
+				wc.aesCipher,
+				wc.chachaCipher,
+				wc.chachaKey,
+				wc.iv,
+				wc.seqBox,
+				wc.innerBuf,
+				CONTENT_APPLICATION_DATA,
+				cur[off..off + MAX_TLS_PLAINTEXT_LEN],
+				empty.AsSlice(),
+				writeRecBuf,
+			)
+			off += MAX_TLS_PLAINTEXT_LEN
+			if off >= cur.Len() {
+				idx += 1
+				off = 0
+			}
+			batchedRecs += 1
+			if batchedRecs >= 4 {
+				try SendAllTcp(tcp, writeRecBuf)
+				writeRecBuf.Clear()
+				batchedRecs = 0
+			}
+			continue
+		}
+		// Single trailing slice fits directly into one record without copying into recPlain.
+		if recPlain.Len() == 0 && idx + 1 == bufs.Len() {
+			try SealInnerPartsAppend(
+				wc.suite,
+				wc.aesCipher,
+				wc.chachaCipher,
+				wc.chachaKey,
+				wc.iv,
+				wc.seqBox,
+				wc.innerBuf,
+				CONTENT_APPLICATION_DATA,
+				cur[off..cur.Len()],
+				empty.AsSlice(),
+				writeRecBuf,
+			)
+			idx += 1
+			off = 0
+			batchedRecs += 1
+			break
+		}
+		let room = MAX_TLS_PLAINTEXT_LEN - recPlain.Len()
+		let take = if avail < room { avail } else { room }
+		recPlain.AppendSlice(cur[off..off + take])
+		off += take
+		if off >= cur.Len() {
+			idx += 1
+			off = 0
+		}
+		if recPlain.Len() == MAX_TLS_PLAINTEXT_LEN {
+			try SealInnerPartsAppend(
+				wc.suite,
+				wc.aesCipher,
+				wc.chachaCipher,
+				wc.chachaKey,
+				wc.iv,
+				wc.seqBox,
+				wc.innerBuf,
+				CONTENT_APPLICATION_DATA,
+				recPlain.AsSlice(),
+				empty.AsSlice(),
+				writeRecBuf,
+			)
+			recPlain.Clear()
+			batchedRecs += 1
+			if batchedRecs >= 4 {
+				try SendAllTcp(tcp, writeRecBuf)
+				writeRecBuf.Clear()
+				batchedRecs = 0
+			}
+		}
+	}
+	if recPlain.Len() > 0 {
+		try SealInnerPartsAppend(
+			wc.suite,
+			wc.aesCipher,
+			wc.chachaCipher,
+			wc.chachaKey,
+			wc.iv,
+			wc.seqBox,
+			wc.innerBuf,
+			CONTENT_APPLICATION_DATA,
+			recPlain.AsSlice(),
+			empty.AsSlice(),
+			writeRecBuf,
+		)
+		recPlain.Clear()
+	}
+	if writeRecBuf.Len() > 0 {
+		try SendAllTcp(tcp, writeRecBuf)
+		writeRecBuf.Clear()
+	}
+	.Ok(total)
+}
+
+/// Writes two adjacent byte sequences as one logical TLS 1.3 stream, coalescing up to
+/// 4 encrypted records per TCP write without intermediate plaintext copies.
+fun TlsStreamWriteAllPartsImpl(
+	tcp: net.TcpStream,
+	wc: RecordCipher,
+	writeRecBuf: List[U8],
+	first: Slice[U8],
+	second: Slice[U8],
+) -> Unit ! String {
+	var off1: I64 = 0
+	var off2: I64 = 0
+	let empty: List[U8] = []
+	writeRecBuf.Clear()
+	var batchedRecs: I64 = 0
+	for off1 < first.Len() || off2 < second.Len() {
+		let rem1 = first.Len() - off1
+		let rem2 = second.Len() - off2
+		let take1 = if rem1 <= 0 {
+			0
+		} else if rem1 < MAX_TLS_PLAINTEXT_LEN {
+			rem1
+		} else {
+			MAX_TLS_PLAINTEXT_LEN
+		}
+		let room2 = MAX_TLS_PLAINTEXT_LEN - take1
+		let take2 = if rem2 <= 0 || room2 <= 0 {
+			0
+		} else if rem2 < room2 {
+			rem2
+		} else {
+			room2
+		}
+		let s1 = if take1 > 0 {
+			first[off1..off1 + take1]
+		} else {
+			empty.AsSlice()
+		}
+		let s2 = if take2 > 0 {
+			second[off2..off2 + take2]
+		} else {
+			empty.AsSlice()
+		}
+		try SealInnerPartsAppend(
+			wc.suite,
+			wc.aesCipher,
+			wc.chachaCipher,
+			wc.chachaKey,
+			wc.iv,
+			wc.seqBox,
+			wc.innerBuf,
+			CONTENT_APPLICATION_DATA,
+			s1,
+			s2,
+			writeRecBuf,
+		)
+		off1 += take1
+		off2 += take2
+		batchedRecs += 1
+		if batchedRecs >= 4 {
+			try SendAllTcp(tcp, writeRecBuf)
+			writeRecBuf.Clear()
+			batchedRecs = 0
+		}
+	}
+	if writeRecBuf.Len() > 0 {
+		try SendAllTcp(tcp, writeRecBuf)
+		writeRecBuf.Clear()
+	}
+	.Ok(.())
+}
+
+@Cold
+fun TlsMsgToIoError(msg: String) -> io.IoError {
+	let kind: io.IoErrorKind = if msg.Contains("timed out") || msg.Contains("timeout") {
+		.TimedOut
+	} else if msg.Contains("unexpected EOF") {
+		.UnexpectedEof
+	} else if msg.Contains("closed") || msg.Contains("handed off") {
+		.BrokenPipe
+	} else if msg.Contains("connection reset") {
+		.ConnectionReset
+	} else {
+		.Other
+	}
+	io.IoError.New(kind, msg)
+}
+
+/// Adapter exposing a `TlsStream` as `std.io.Reader` and `std.io.Writer`.
+pub struct TlsIoStream {
+	inner: TlsStream
+}
+
+def TlsIoStream {
+	/// Closes the underlying TLS stream (idempotent).
+	pub fun Close(var self) {
+		self.inner.Close()
+	}
+
+	/// Returns the ALPN protocol negotiated during the handshake (or `""` if none).
+	pub fun NegotiatedAlpn(self) -> String {
+		self.inner.NegotiatedAlpn()
+	}
+
+	/// Returns a copy of the wrapped `TlsStream`.
+	pub fun Inner(self) -> TlsStream {
+		self.inner
+	}
+}
+
+def TlsIoStream: io.Reader {
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		self.inner.ReadIo(buf, max)
+	}
+}
+
+def TlsIoStream: io.Writer {
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		self.inner.WriteIo(data)
+	}
+}
