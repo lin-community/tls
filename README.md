@@ -8,10 +8,10 @@ Pure-Lin **RFC 8446 TLS 1.3** client, server, mutual TLS (**mTLS**) authenticati
 
 ```toml
 [dependencies]
-"lin-community/tls" = "0.5.1"
+"lin-community/tls" = "0.5.5"
 ```
 
-Requires Lin `>=0.22.0`.
+Requires Lin `>=0.22.0` (verified on Lin `0.22.0`).
 
 ## Features
 
@@ -133,39 +133,41 @@ stream.SetReadTimeout(time.Duration.Zero())
 Run the offline unit + loopback test suite:
 
 ```sh
-lin fmt --check
-lin check --deny-warnings
-lin test --no-cache
-lin test --no-cache --race
-lin bench . --samples 5 --time 200ms
+lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin test --no-cache .
+lin test --no-cache --opt speed .
+lin test --no-cache --race .
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 Optional live interop tests against external TLS 1.3 peers (OpenSSL 3, nginx, etc.) are guarded by environment variables (`LIN_TLS_TEST_HOST`, `LIN_TLS_TEST_PORT`, `LIN_TLS_TEST_SNI`, `LIN_TLS_TEST_CA`, `LIN_TLS_SERVER_PORT`).
 
 ## Performance Baselines
 
-Historical baseline measured on `aarch64-macos` (Lin 0.20.2) via `lin bench . --samples 5 --time 200ms`; current package requires Lin `>=0.22.0`:
+Measured on `aarch64-macos` (Lin `0.22.0`) via `lin bench --opt speed --time 100ms --samples 3 .`:
 
-| Benchmark | Median | allocs/op |
-| --- | ---: | ---: |
-| `BenchAes128GcmSeal_1KB` | 537.5 us | 47 |
-| `BenchAes256GcmSeal_1KB` | 698.3 us | 47 |
-| `BenchChaCha20Poly1305Seal_1KB` | 236.2 us | 47 |
-| `BenchSha256_64KB` | 8.6 ms | 0 |
-| `BenchSha384_64KB` | 7.3 ms | 0 |
-| `BenchX25519Base` | 1.2 ms | 17 |
-| `BenchEd25519Sign` | 4.4 ms | 46 |
-| `BenchEcdsaP256VerifySha256` | 33.1 ms | 1 |
-| `BenchRsaPssVerifySha256` | 22.7 ms | 1 |
-| `BenchRecordRoundTrip_1KB` | 1.2 ms | 98 |
-| `BenchRecordRoundTrip_16KB` | 17.4 ms | 114 |
-| `BenchRecordEncrypt_16KB` | 10.2 ms | 54 |
-| `BenchHmacSha256_1KB` | 202.3 us | 2 |
-| `BenchHkdfExpandSha256_32B` | 56.0 us | 2 |
-| `BenchLoopbackTls13Throughput1MB` | 1.06 s | 7622 |
-| `BenchBuildClientHelloPq` | 9.9 us | 6 |
-| `BenchTranscriptUpdate` | 1.7 ms | 2 |
-| `BenchRsaPkcs1v15VerifySha256` | 30.3 ms | 151 |
+| Benchmark | Median | Throughput | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchAes128GcmSeal_1KB` | 2.2 us | 440.5 MB/s | 1.3 KB | 2 |
+| `BenchAes256GcmSeal_1KB` | 2.5 us | 385.2 MB/s | 1.3 KB | 2 |
+| `BenchChaCha20Poly1305Seal_1KB` | 5.4 us | 180.1 MB/s | 1.3 KB | 2 |
+| `BenchSha256_64KB` | 20.0 us | 3.05 GB/s | 105 B | 3 |
+| `BenchSha384_64KB` | 573.9 us | 108.9 MB/s | 0 B | 0 |
+| `BenchX25519Base` | 275.9 us | - | 0 B | 0 |
+| `BenchEd25519Sign` | 240.5 us | - | 0 B | 0 |
+| `BenchEcdsaP256VerifySha256` | 1.8 ms | - | 0 B | 0 |
+| `BenchRsaPssVerifySha256` | 37.9 us | - | 192 B | 3 |
+| `BenchRecordRoundTrip_1KB` | 3.2 us | 304.5 MB/s | 4.0 KB | 9 |
+| `BenchRecordRoundTrip_16KB` | 11.7 us | 1.31 GB/s | 48.3 KB | 9 |
+| `BenchRecordEncrypt_16KB` | 6.4 us | 2.39 GB/s | 16.1 KB | 3 |
+| `BenchHmacSha256_1KB` | 1.3 us | 764.7 MB/s | 82 B | 2 |
+| `BenchHkdfExpandSha256_32B` | 1.5 us | - | 82 B | 2 |
+| `BenchLoopbackTls13Throughput1MB` | 1.3 ms | 767.0 MB/s | 1.0 MB | 199 |
+| `BenchBuildClientHelloPq` | 1.6 us | - | 1.5 KB | 2 |
+| `BenchTranscriptUpdate` | 43.2 us | 90.4 MB/s | 257 B | 2 |
+| `BenchRsaPkcs1v15VerifySha256` | 36.6 us | - | 173 B | 3 |
 
 > Shared-host loopback throughput varies with scheduler load; values are representative medians, not hard targets.
 

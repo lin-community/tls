@@ -1,0 +1,549 @@
+//! Permanent golden regression and TLS 1.3 security/negative test suite:
+//! - Untrusted, wrong-hostname, expired, not-yet-valid, and self-signed bad-cert rejection
+//! - Protocol downgrade attempts (TLS 1.2/1.1 ServerHello, RFC 8446 §4.1.3 downgrade sentinels, TLS 1.2 ClientHello)
+//! - Tampered ciphertext, flipped AEAD tag, wrong record content-type/version, and oversized record rejection
+//! - Truncated handshake, premature EOF, fatal peer alerts, and clean `close_notify` teardown
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.net
+import std.testing
+
+fun S2Must[T](t: ^testing.Test, label: String, r: T ! String) -> T {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(label + ": " + e)
+			panic (label + ": " + e)
+		}
+	}
+}
+
+fun S2MakeListener(t: ^testing.Test) -> net.TcpListener {
+	match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			panic "listen failed"
+		}
+	}
+}
+
+fun S2ServerConfigFromCert(certDer: List[U8], seed: List[U8]) -> TlsServerConfig ! String {
+	var cfg = try TlsServerConfig.FromCertificate(TlsServerCertificate{ certChainDer: [certDer]; ed25519Seed: seed })
+	cfg.readTimeoutMs = 5000
+	cfg.writeTimeoutMs = 5000
+	.Ok(cfg)
+}
+
+fun S2RunOneShotServer(listener: net.TcpListener, cfg: TlsServerConfig) -> Bool {
+	match listener.Accept() {
+		.Ok(tcp) => match TlsServer.Accept(tcp, cfg) {
+			.Ok(s) => {
+				var st = s
+				st.Close()
+				true
+			}
+			.Err(_) => {
+				var raw = tcp
+				raw.Close()
+				false
+			}
+		}
+		.Err(_) => false
+	}
+}
+
+fun S2ClientExpectConnectErr(
+	t: ^testing.Test,
+	srvCfg: TlsServerConfig,
+	sni: String,
+	roots: List[X509Cert],
+	label: String,
+) -> String {
+	var l = S2MakeListener(t)
+	defer {
+		l.Close()
+	}
+	let port = l.Port() as I64
+	let st = spawn { S2RunOneShotServer(l, srvCfg) }
+	var cli = TlsClientConfig.Default()
+	cli.serverName = sni
+	cli.rootCas = roots
+	cli.enablePostQuantum = false
+	cli.readTimeoutMs = 5000
+	cli.writeTimeoutMs = 5000
+	let errMsg = match TlsClient.Connect("127.0.0.1", port, cli) {
+		.Ok(s) => {
+			var stream = s
+			stream.Close()
+			t.Fail(label + ": expected handshake rejection")
+			""
+		}
+		.Err(e) => e
+	}
+	_ = st.Join()
+	errMsg
+}
+
+fun S2ReadClientHelloFromPeer(tcp: net.TcpStream) -> List[U8] {
+	var wr = WireReader.New(tcp)
+	match wr.ReadRawRecord() {
+		.Ok(rec) => rec.payload
+		.Err(_) => []
+	}
+}
+
+fun S2ExtractSessionId(ch: List[U8]) -> List[U8] {
+	if ch.Len() < 39 {
+		return []
+	}
+	let sidLen = ch[38] as I64
+	if sidLen < 0 || sidLen > 32 || 39 + sidLen > ch.Len() {
+		return []
+	}
+	SliceBytes(ch, 39, 39 + sidLen)
+}
+
+fun S2BuildRawServerHello(legacyVer: I64, rnd: List[U8], sid: List[U8], suiteCode: I64, exts: List[U8]) -> List[U8] {
+	let body = List[U8].WithCapacity(40 + sid.Len() + exts.Len())
+	PushBeU16(body, legacyVer)
+	body.AppendAll(rnd)
+	body.Push(sid.Len() as U8)
+	body.AppendAll(sid)
+	PushBeU16(body, suiteCode)
+	body.Push(0u8)
+	if exts.Len() > 0 {
+		PushBeU16(body, exts.Len())
+		body.AppendAll(exts)
+	}
+	EncodeHandshakeMessage(HS_SERVER_HELLO, body)
+}
+
+fun S2RunCleanEchoServer(listener: net.TcpListener, cfg: TlsServerConfig) -> Unit ! String {
+	let tcp = match listener.Accept() {
+		.Ok(s) => s
+		.Err(e) => return .Err(e.ToString())
+	}
+	var srv = try TlsServer.Accept(tcp, cfg)
+	let msg = try srv.Read(64)
+	try srv.WriteAll(msg)
+	srv.Close()
+	srv.Close()
+	.Ok(.())
+}
+
+@Test
+fun TestS2BadCertUntrustedWrongHostExpiredAndSelfSignedRejected(t: ^testing.Test) {
+	let caKp = S2Must(t, "ca keygen", Ed25519GenerateKey())
+	let caDer = S2Must(t, "ca cert", BuildSignedEd25519CertDer(
+		caKp,
+		"S2 Trusted Root CA",
+		caKp.publicKey,
+		"S2 Trusted Root CA",
+		"20200101000000Z",
+		"20491231235959Z",
+		true,
+		[],
+		[],
+		0x20,
+		false,
+		false,
+		1,
+	))
+	let trustedRoot = S2Must(t, "parse ca", ParseX509Der(caDer))
+
+	// 1. Untrusted self-signed cert rejected when client pins a different CA.
+	let untrustedCfg = S2Must(
+		t,
+		"untrusted cfg",
+		TlsServerConfig.SelfSignedEd25519("untrusted.test", ["untrusted.test"], ["127.0.0.1"]),
+	)
+	let eUntrusted = S2ClientExpectConnectErr(t, untrustedCfg, "untrusted.test", [trustedRoot], "untrusted")
+	t.Equal(eUntrusted.Contains("unknown authority") || eUntrusted.Contains("x509"), true)
+
+	// 2. Trusted leaf cert with wrong hostname rejected.
+	let leafKp = S2Must(t, "leaf keygen", Ed25519GenerateKey())
+	let goodDer = S2Must(t, "good leaf", BuildSignedEd25519CertDer(
+		caKp,
+		"S2 Trusted Root CA",
+		leafKp.publicKey,
+		"alpha.example.test",
+		"20200101000000Z",
+		"20491231235959Z",
+		false,
+		["alpha.example.test"],
+		[],
+		0x01,
+		true,
+		false,
+		-1,
+	))
+	let goodCfg = S2Must(t, "good cfg", S2ServerConfigFromCert(goodDer, leafKp.seed))
+	let eHost = S2ClientExpectConnectErr(t, goodCfg, "beta.example.test", [trustedRoot], "wrong-host")
+	t.Equal(eHost.Contains("hostname") || eHost.Contains("beta.example.test"), true)
+
+	// 3. Expired certificate rejected both in X.509 verifier and live TLS handshake.
+	let expDer = S2Must(t, "expired leaf", BuildSignedEd25519CertDer(
+		caKp,
+		"S2 Trusted Root CA",
+		leafKp.publicKey,
+		"expired.example.test",
+		"20190101000000Z",
+		"20210101000000Z",
+		false,
+		["expired.example.test"],
+		[],
+		0x01,
+		true,
+		false,
+		-1,
+	))
+	let expCert = S2Must(t, "parse expired", ParseX509Der(expDer))
+	match VerifyCertificateChain([expCert], [trustedRoot], "expired.example.test", 1735689600) {
+		.Ok(_) => t.Fail("expected expired cert to fail VerifyCertificateChain")
+		.Err(e) => t.Equal(e.Contains("expired"), true)
+	}
+	let expCfg = S2Must(t, "exp cfg", S2ServerConfigFromCert(expDer, leafKp.seed))
+	let eExp = S2ClientExpectConnectErr(t, expCfg, "expired.example.test", [trustedRoot], "expired-hs")
+	t.Equal(eExp.Contains("expired") || eExp.Contains("not yet valid"), true)
+
+	// 4. Not-yet-valid future certificate rejected in live TLS handshake.
+	let futDer = S2Must(t, "future leaf", BuildSignedEd25519CertDer(
+		caKp,
+		"S2 Trusted Root CA",
+		leafKp.publicKey,
+		"future.example.test",
+		"20400101000000Z",
+		"20450101000000Z",
+		false,
+		["future.example.test"],
+		[],
+		0x01,
+		true,
+		false,
+		-1,
+	))
+	let futCfg = S2Must(t, "fut cfg", S2ServerConfigFromCert(futDer, leafKp.seed))
+	let eFut = S2ClientExpectConnectErr(t, futCfg, "future.example.test", [trustedRoot], "future-hs")
+	t.Equal(eFut.Contains("expired") || eFut.Contains("not yet valid"), true)
+
+	// 5. Self-signed cert rejected when root list is empty.
+	let ssCert = S2Must(t, "parse self-signed", ParseX509Der(untrustedCfg.certChainDer[0]))
+	match VerifyCertificateChain([ssCert], [], "untrusted.test", 1735689600) {
+		.Ok(_) => t.Fail("expected empty roots to reject self-signed cert")
+		.Err(e) => t.Equal(e.Contains("no trusted root"), true)
+	}
+}
+
+@Test
+fun TestS2ProtocolDowngradeServerHelloAndSentinelRejected(t: ^testing.Test) {
+	// Modes: 0 = TLS 1.2 ServerHello (0x0303), 1 = TLS 1.1 legacy_version (0x0302),
+	// 2 = DOWNGRD\x01 sentinel, 3 = DOWNGRD\x00 sentinel.
+	let modes: List[I64] = [0, 1, 2, 3]
+	for mode in modes {
+		var l = S2MakeListener(t)
+		let port = l.Port() as I64
+		let peer = spawn {
+			if let .Ok(tcp) = l.Accept() {
+				var conn = tcp
+				defer {
+					conn.Close()
+				}
+				let sid = S2ExtractSessionId(S2ReadClientHelloFromPeer(conn))
+				let rnd = ZeroBytes(32)
+				rnd.Set(0, 0x42u8)
+				var sh = List[U8].New()
+				if mode == 0 {
+					let exts: List[U8] = []
+					PushBeU16(exts, EXT_SUPPORTED_VERSIONS)
+					PushBeU16(exts, 2)
+					PushBeU16(exts, 0x0303)
+					sh = S2BuildRawServerHello(0x0303, rnd, sid, 0x1301, exts)
+				} else if mode == 1 {
+					sh = S2BuildRawServerHello(0x0302, rnd, sid, 0x1301, [])
+				} else {
+					let tail: List[U8] = if mode == 2 {
+						[0x44u8, 0x4fu8, 0x57u8, 0x4eu8, 0x47u8, 0x52u8, 0x44u8, 0x01u8]
+					} else {
+						[0x44u8, 0x4fu8, 0x57u8, 0x4eu8, 0x47u8, 0x52u8, 0x44u8, 0x00u8]
+					}
+					var i: I64 = 0
+					for i < 8 {
+						rnd.Set(24 + i, tail[i])
+						i += 1
+					}
+					let xPub = ZeroBytes(32)
+					xPub.Set(0, 9u8)
+					sh = BuildServerHello(rnd, sid, .TlsAes128GcmSha256, .X25519, xPub)
+				}
+				_ = SendAllTcp(conn, EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0303, sh))
+			}
+		}
+		var cli = TlsClientConfig.Default()
+		cli.insecureSkipVerify = true
+		cli.enablePostQuantum = false
+		cli.readTimeoutMs = 5000
+		cli.writeTimeoutMs = 5000
+		match TlsClient.Connect("127.0.0.1", port, cli) {
+			.Ok(s) => {
+				var st = s
+				st.Close()
+				t.Fail("downgrade mode " + mode.ToString() + " unexpectedly succeeded")
+			}
+			.Err(e) => if mode == 0 {
+				t.Equal(e.Contains("0x0304") || e.Contains("TLS 1.3"), true)
+			} else if mode == 1 {
+				t.Equal(e.Contains("protocol_version") || e.Contains("0x0303"), true)
+			} else {
+				t.Equal(e.Contains("downgrade sentinel"), true)
+			}
+		}
+		_ = peer.Join()
+		l.Close()
+	}
+
+	// Server must reject TLS 1.2-only ClientHello without supported_versions 0x0304.
+	let srvCfg = S2Must(t, "srv cfg", TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]))
+	var sl = S2MakeListener(t)
+	defer {
+		sl.Close()
+	}
+	let sp = sl.Port() as I64
+	let srvTask = spawn {
+		match sl.Accept() {
+			.Ok(tcp) => {
+				var conn = tcp
+				let r = TlsServer.Accept(conn, srvCfg)
+				conn.Close()
+				r
+			}
+			.Err(e) => .Err(e.ToString())
+		}
+	}
+	var raw = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), sp as U16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("raw connect: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		raw.Close()
+	}
+	let ch12 = List[U8].WithCapacity(64)
+	PushBeU16(ch12, 0x0303)
+	ch12.AppendAll(ZeroBytes(32))
+	ch12.Push(0u8)
+	PushBeU16(ch12, 2)
+	PushBeU16(ch12, 0x1301)
+	ch12.Push(1u8)
+	ch12.Push(0u8)
+	PushBeU16(ch12, 0)
+	_ = SendAllTcp(raw, EncodePlaintextRecord(CONTENT_HANDSHAKE, 0x0301, EncodeHandshakeMessage(HS_CLIENT_HELLO, ch12)))
+	match srvTask.Join() {
+		.Ok(s) => {
+			var st = s
+			st.Close()
+			t.Fail("server accepted TLS 1.2-only ClientHello")
+		}
+		.Err(e) => t.Equal(e.Contains("protocol_version") || e.Contains("TLS 1.3"), true)
+	}
+}
+
+@Test
+fun TestS2TamperedCiphertextFlippedTagWrongContentTypeAndOversizedRejected(t: ^testing.Test) {
+	let suites: List[CipherSuite] = [
+		.TlsAes128GcmSha256, .TlsAes256GcmSha384, .TlsChacha20Poly1305Sha256,
+	]
+	let secret32 = ZeroBytes(32)
+	secret32.Set(0, 0x11u8)
+	secret32.Set(31, 0xeeu8)
+	let secret48 = ZeroBytes(48)
+	secret48.Set(0, 0x22u8)
+	secret48.Set(47, 0xddu8)
+
+	for suite in suites {
+		let secret = match suite {
+			.TlsAes256GcmSha384 => secret48
+			_ => secret32
+		}
+		var enc = S2Must(t, "enc", RecordCipher.FromTrafficSecret(suite, secret))
+		var dec = S2Must(t, "dec", RecordCipher.FromTrafficSecret(suite, secret))
+		defer {
+			enc.Zeroize()
+			dec.Zeroize()
+		}
+
+		let plain = StringToBytes("s2-golden-record-payload-0123456789abcdef")
+		let wire = S2Must(t, "encrypt", enc.EncryptRecord(CONTENT_APPLICATION_DATA, plain))
+		let hdr = SliceBytes(wire, 0, 5)
+		let ct = SliceBytes(wire, 5, wire.Len())
+
+		// 1. Tampered ciphertext payload byte must fail without advancing seq.
+		let badCt = CloneBytes(ct)
+		badCt.Set(0, badCt[0] ^ 0x01u8)
+		match dec.DecryptRecord(hdr, badCt) {
+			.Ok(_) => t.Fail("tampered ciphertext accepted")
+			.Err(_) => {}
+		}
+		t.Equal(dec.SequenceNumber(), 0u64)
+
+		// 2. Flipped AEAD tag byte must fail without advancing seq.
+		let badTag = CloneBytes(ct)
+		let last = badTag.Len() - 1
+		badTag.Set(last, badTag[last] ^ 0x80u8)
+		match dec.DecryptRecord(hdr, badTag) {
+			.Ok(_) => t.Fail("flipped tag accepted")
+			.Err(_) => {}
+		}
+		t.Equal(dec.SequenceNumber(), 0u64)
+
+		// 3. Wrong outer content type rejected.
+		let badTypes: List[U8] = [CONTENT_HANDSHAKE, CONTENT_ALERT, 0xFFu8]
+		for bt in badTypes {
+			let bh = CloneBytes(hdr)
+			bh.Set(0, bt)
+			match dec.DecryptRecord(bh, ct) {
+				.Ok(_) => t.Fail("wrong content type accepted")
+				.Err(e) => t.Equal(e.Contains("content type"), true)
+			}
+		}
+
+		// 4. Wrong legacy_record_version rejected.
+		let bv = CloneBytes(hdr)
+		bv.Set(2, 0x04u8)
+		match dec.DecryptRecord(bv, ct) {
+			.Ok(_) => t.Fail("wrong legacy_record_version accepted")
+			.Err(e) => t.Equal(e.Contains("legacy_record_version"), true)
+		}
+
+		// 5. Oversized record (> 16640B) rejected with record_overflow.
+		let overLen = MAX_TLS_CIPHERTEXT_LEN + 1
+		let overHdr: List[U8] = [
+			CONTENT_APPLICATION_DATA, 0x03u8, 0x03u8, ((overLen >> 8) & 0xFF) as U8,
+			(overLen & 0xFF) as U8,
+		]
+		match dec.DecryptRecord(overHdr, ZeroBytes(overLen)) {
+			.Ok(_) => t.Fail("oversized record accepted")
+			.Err(e) => t.Equal(e.Contains("record_overflow"), true)
+		}
+
+		// 6. Unmodified record still decrypts cleanly at seq=0.
+		let okRec = S2Must(t, "unmodified decrypt", dec.DecryptRecord(hdr, ct))
+		t.Equal(okRec.contentType, CONTENT_APPLICATION_DATA)
+		t.Equal(okRec.payload.AsSlice() == plain.AsSlice(), true)
+		t.Equal(dec.SequenceNumber(), 1u64)
+	}
+}
+
+@Test
+fun TestS2TruncatedHandshakePrematureEofAndCleanTeardown(t: ^testing.Test) {
+	// Modes: 0=immediate EOF, 1=3B header EOF, 2=truncated ServerHello body, 3=fatal plaintext alert.
+	let modes: List[I64] = [0, 1, 2, 3]
+	for mode in modes {
+		var l = S2MakeListener(t)
+		let port = l.Port() as I64
+		let peer = spawn {
+			if let .Ok(tcp) = l.Accept() {
+				var conn = tcp
+				defer {
+					conn.Close()
+				}
+				_ = S2ReadClientHelloFromPeer(conn)
+				if mode == 1 {
+					_ = SendAllTcp(conn, [CONTENT_HANDSHAKE, 0x03u8, 0x03u8])
+				} else if mode == 2 {
+					let partial: List[U8] = [CONTENT_HANDSHAKE, 0x03u8, 0x03u8, 0x00u8, 0x3cu8]
+					partial.AppendAll(ZeroBytes(16))
+					_ = SendAllTcp(conn, partial)
+				} else if mode == 3 {
+					_ = SendAllTcp(
+						conn,
+						EncodePlaintextRecord(CONTENT_ALERT, 0x0303, [ALERT_FATAL, ALERT_HANDSHAKE_FAILURE]),
+					)
+				}
+			}
+		}
+		var cli = TlsClientConfig.Default()
+		cli.insecureSkipVerify = true
+		cli.enablePostQuantum = false
+		cli.readTimeoutMs = 5000
+		cli.writeTimeoutMs = 5000
+		match TlsClient.Connect("127.0.0.1", port, cli) {
+			.Ok(s) => {
+				var st = s
+				st.Close()
+				t.Fail("truncated/alert mode " + mode.ToString() + " unexpectedly succeeded")
+			}
+			.Err(e) => if mode == 3 {
+				t.Equal(e.Contains("handshake_failure"), true)
+			} else {
+				t.Equal(e.Contains("EOF") || e.Contains("tcp read failed") || e.Contains("truncated"), true)
+			}
+		}
+		_ = peer.Join()
+		l.Close()
+	}
+
+	// Server rejects truncated ClientHello cleanly.
+	let srvCfg = S2Must(t, "srv cfg", TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]))
+	var sl = S2MakeListener(t)
+	defer {
+		sl.Close()
+	}
+	let sp = sl.Port() as I64
+	let srvTask = spawn {
+		match sl.Accept() {
+			.Ok(tcp) => {
+				var conn = tcp
+				let r = TlsServer.Accept(conn, srvCfg)
+				conn.Close()
+				r
+			}
+			.Err(e) => .Err(e.ToString())
+		}
+	}
+	var trunc = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), sp as U16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("trunc connect: " + e.ToString())
+			return
+		}
+	}
+	let truncRec: List[U8] = [CONTENT_HANDSHAKE, 0x03u8, 0x01u8, 0x00u8, 0x64u8]
+	truncRec.AppendAll(ZeroBytes(10))
+	_ = SendAllTcp(trunc, truncRec)
+	trunc.Close()
+	match srvTask.Join() {
+		.Ok(s) => {
+			var st = s
+			st.Close()
+			t.Fail("server accepted truncated ClientHello")
+		}
+		.Err(e) => t.Equal(e.Contains("EOF") || e.Contains("tcp read failed") || e.Contains("truncated"), true)
+	}
+
+	// Clean encrypted close_notify produces empty EOF and idempotent Close().
+	let rootCert = S2Must(t, "parse root", ParseX509Der(srvCfg.certChainDer[0]))
+	var cl = S2MakeListener(t)
+	defer {
+		cl.Close()
+	}
+	let cp = cl.Port() as I64
+	let cleanSrv = spawn { S2RunCleanEchoServer(cl, srvCfg) }
+	var cliClean = TlsClientConfig.Default()
+	cliClean.rootCas = [rootCert]
+	cliClean.enablePostQuantum = false
+	cliClean.readTimeoutMs = 5000
+	cliClean.writeTimeoutMs = 5000
+	var stream = S2Must(t, "clean connect", TlsClient.Connect("127.0.0.1", cp, cliClean))
+	_ = S2Must(t, "write", stream.WriteString("ping-s2"))
+	let echo = S2Must(t, "read echo", stream.Read(64))
+	t.Equal(BytesToString(echo), "ping-s2")
+	let eofBytes = S2Must(t, "read eof", stream.Read(64))
+	t.Equal(eofBytes.Len(), 0)
+	stream.Close()
+	stream.Close()
+	_ = S2Must(t, "clean server", cleanSrv.Join())
+}
