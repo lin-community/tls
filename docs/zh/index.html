@@ -1,0 +1,745 @@
+<!doctype html>
+<html lang="zh-CN" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>tls 0.5.5 · 面向 Lin 编程语言的纯 Lin RFC 8446 TLS 1.3 与抗量子混合协议栈 (Lin Programming Language)</title>
+  <meta name="description" content="面向 Lin 编程语言（Lin Programming Language / Lin Lang）的 100% 纯 Lin（[pure]，零 FFI）RFC 8446 TLS 1.3 客户端与服务端、双向 mTLS、X.509 v3 证书校验器、X25519MLKEM768 抗量子混合密钥交换及原生 HTTPS/1.1 客户端，16 KB 记录加密实测 2.39 GB/s。">
+  <link rel="canonical" href="https://lin-community.github.io/tls/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/tls/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/tls/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/tls/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="tls · Lin Programming Language">
+  <meta property="og:title" content="tls 0.5.5 · 纯 Lin RFC 8446 TLS 1.3 与 X25519MLKEM768 抗量子混合栈">
+  <meta property="og:description" content="100% 纯 Lin（[pure]，零 FFI）RFC 8446 TLS 1.3 客户端与服务端、mTLS、X.509 v3 校验、X25519MLKEM768 抗量子混合交换、16 KB 记录加密 2.39 GB/s，压测拦截 1015 万次故障注入 0 异常。">
+  <meta property="og:url" content="https://lin-community.github.io/tls/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/tls/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="tls 0.5.5 · Lin Programming Language 纯 Lin TLS 1.3 与抗量子混合协议栈">
+  <meta name="twitter:description" content="纯 Lin ([pure]) RFC 8446 TLS 1.3：X25519MLKEM768 混合抗量子、mTLS、X.509 v3 校验、2.39 GB/s 16 KB 记录加密、767.0 MB/s 1 MB 回环吞吐。">
+  <meta name="twitter:image" content="https://lin-community.github.io/tls/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "tls",
+    "alternateName": "lin-community/tls for Lin Programming Language",
+    "inLanguage": "zh-CN",
+    "programmingLanguage": "Lin",
+    "runtimePlatform": "Lin >= 0.22.0",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.5.5",
+    "codeRepository": "https://github.com/lin-community/tls",
+    "url": "https://lin-community.github.io/tls/zh/",
+    "description": "面向 Lin 编程语言的纯 Lin RFC 8446 TLS 1.3 客户端与服务端、X.509 v3 证书解析与校验、X25519MLKEM768 抗量子混合密钥交换及原生 HTTPS/1.1 客户端库。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/logo.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const params = new URLSearchParams(location.search);
+      const qTheme = params.get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-tick" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 3 14h7l-1 8 10-12h-7Z"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.5 3 14.5 0 18-3-3.5-3-14.5 0-18Z"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h4m4 0h8M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="10" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6C10 4.5 6 4 2 5v14c4-1 8-.5 10 1 2-1.5 6-2 10-1V5c-4-1-8-.5-10 1Zm0 0v14"/></symbol>
+  </svg>
+
+  <a class="skip" href="#inspector">跳转到交互检查器</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="../assets/logo.svg" width="30" height="30" alt="">
+        <span class="brand-word">tls</span>
+        <span class="brand-ver">v0.5.5</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#inspector">握手检查器</a>
+        <a href="#matrix">RFC 与抗量子矩阵</a>
+        <a href="#benchmarks">性能基线</a>
+        <a href="#stress">并发压测实证</a>
+        <a href="../vs/openssl-rustls-gotls/">对比 OpenSSL / rustls / Go</a>
+        <a href="../guides/tls13-hybrid-pq/">抗量子实战指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="../" aria-label="Switch to English">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>EN</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换浅色或深色主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/tls" target="_blank" rel="noopener noreferrer" aria-label="GitHub 仓库" title="GitHub">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开导航菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="hero-backdrop" aria-hidden="true">
+        <div class="hero-grid"></div>
+        <div class="hero-aura"></div>
+      </div>
+
+      <div class="container hero-inner">
+        <div class="hero-copy">
+          <div class="badge-row">
+            <span class="pill pill-pure">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span>v0.5.5 &middot; 100% [pure] &middot; 零 FFI</span>
+            </span>
+            <span class="pill">RFC 8446 TLS 1.3 &middot; Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+
+          <h1 id="heroTitle">纯 Lin RFC 8446 TLS 1.3 与抗量子混合安全协议栈。</h1>
+
+          <p class="hero-lead">
+            面向 Lin 编程语言的纯 Lin TLS 1.3 客户端与服务端、fail-closed 双向认证（mTLS）、ASN.1 DER X.509 v3 证书校验器、<code>X25519MLKEM768</code> 抗量子混合密钥交换，以及原生 HTTPS/1.1 客户端 —— 底层统一委托硬件加速的 <code>std.crypto</code> 与 <code>lin-community/pqc</code>，非测试源码零 <code>std.ffi</code> / <code>@Extern</code> / <code>@Link</code>。
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn primary" href="#inspector">
+              <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>
+              <span>握手与抗量子检查器</span>
+            </a>
+            <a class="btn secondary" href="../guides/tls13-hybrid-pq/">
+              <svg class="icon" aria-hidden="true"><use href="#i-book"></use></svg>
+              <span>抗量子与 mTLS 实战</span>
+            </a>
+            <button class="cmd-chip" type="button" data-copy="lin add lin-community/tls@0.5.5" aria-label="复制安装命令">
+              <span class="prompt">$</span>
+              <code>lin add lin-community/tls@0.5.5</code>
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+            </button>
+          </div>
+
+          <div class="kpi-strip" aria-label="核心实测指标">
+            <div class="kpi-pill">
+              <strong class="kpi-num">2.39 GB/s</strong>
+              <span class="kpi-label">16 KB 记录加密（6.4 us）</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num teal">767 MB/s</strong>
+              <span class="kpi-label">1 MB TLS 1.3 回环（1.3 ms）</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num ok">1015 万 / 0</strong>
+              <span class="kpi-label">故障注入全拦截 / 异常数</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num amber">0x11ec</strong>
+              <span class="kpi-label">X25519MLKEM768 混合抗量子</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hero-preview">
+          <div class="code-window">
+            <div class="window-head">
+              <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+              <div class="window-tabs" role="tablist" aria-label="真实 Lin 代码示例">
+                <button type="button" class="win-tab active" role="tab" aria-selected="true" data-hero-tab="https">HTTPS/1.1</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="server">TLS 1.3 服务端</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="transport">http.Transport</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="timeouts">实时流超时</button>
+              </div>
+              <button class="copy-btn" id="heroCopyBtn" type="button">
+                <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                <span data-copy-label>复制</span>
+              </button>
+            </div>
+            <pre class="code-body" id="heroCode" tabindex="0"><code></code></pre>
+            <div class="window-foot">
+              <span id="heroFootTag"></span>
+              <a class="foot-link" href="https://github.com/lin-community/tls" target="_blank" rel="noopener noreferrer">lin-community/tls</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- INTERACTIVE PROTOCOL PROOF BLOCK -->
+    <section id="inspector" class="section alternate" aria-labelledby="inspectorTitle">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">交互式协议证明块</span>
+          <h2 id="inspectorTitle">TLS 1.3 密码套件、抗量子混合密钥交换与降级哨兵检查器</h2>
+          <p>实时切换 <code>X25519</code> 与 <code>X25519MLKEM768</code> 混合抗量子、三大 RFC 8446 密码套件、双向 mTLS、ALPN 以及降级/篡改负向探针，查看精确线缆 Key Share 字节数、RFC 8446 握手流、实测吞吐与可复制的 Lin 配置代码。</p>
+        </div>
+
+        <div class="inspector-shell">
+          <div class="panel-card">
+            <div class="ctrl-group">
+              <div class="ctrl-label"><span>密钥交换群</span><span>RFC 7748 / FIPS 203</span></div>
+              <div class="seg-row">
+                <button type="button" class="seg-btn active" data-group="pq">
+                  <strong>X25519MLKEM768</strong>
+                  <span>0x11ec &middot; 抗量子混合</span>
+                </button>
+                <button type="button" class="seg-btn" data-group="x25519">
+                  <strong>X25519</strong>
+                  <span>0x001d &middot; 经典椭圆曲线</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <div class="ctrl-label"><span>AEAD 密码套件</span><span>RFC 8446 Appendix B.4</span></div>
+              <div class="seg-row three">
+                <button type="button" class="seg-btn active" data-suite="aes128">
+                  <strong>AES-128-GCM</strong>
+                  <span>0x1301 &middot; SHA-256</span>
+                </button>
+                <button type="button" class="seg-btn" data-suite="aes256">
+                  <strong>AES-256-GCM</strong>
+                  <span>0x1302 &middot; SHA-384</span>
+                </button>
+                <button type="button" class="seg-btn" data-suite="chacha">
+                  <strong>ChaCha20-P1305</strong>
+                  <span>0x1303 &middot; SHA-256</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <div class="ctrl-label"><span>双向认证与 ALPN</span><span>mTLS + RFC 7301</span></div>
+              <div class="toggle-row" style="margin-bottom:10px">
+                <label class="check-pill">
+                  <input type="checkbox" id="optMtls">
+                  <span>启用双向认证（mTLS &middot; CertificateRequest）</span>
+                </label>
+              </div>
+              <select class="select-input" id="optAlpn" aria-label="ALPN 协议">
+                <option value="http/1.1">ALPN: http/1.1（原生 HttpsGet / TlsHttpTransport）</option>
+                <option value="h2">ALPN: h2（供上层 HTTP/2 协议栈协商）</option>
+                <option value="">ALPN: 无（裸 TLS 1.3 加密流）</option>
+              </select>
+            </div>
+
+            <div class="ctrl-group">
+              <div class="ctrl-label"><span>负向攻击与降级哨兵探针</span><span>Fail-Closed 阻断验证</span></div>
+              <select class="select-input" id="optProbe" aria-label="降级与篡改探针">
+                <option value="none">正常 RFC 8446 TLS 1.3 1-RTT 握手</option>
+                <option value="downgrade12">注入 RFC 8446 &sect;4.1.3 TLS 1.2 降级哨兵（DOWNGRD\x01）</option>
+                <option value="downgrade11">注入 RFC 8446 &sect;4.1.3 TLS &le;1.1 降级哨兵（DOWNGRD\x00）</option>
+                <option value="unoffered">注入未声明密码套件或未声明 ALPN 选择</option>
+                <option value="tamper">篡改 AEAD 记录密文或认证标签（单比特翻转）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="wire-grid">
+              <div class="wire-stat">
+                <small>客户端 Key Share</small>
+                <strong id="wireClientShare">1,216 B</strong>
+                <em id="wireClientSub">ML-KEM-768 ek (1184 B) || X25519 pub (32 B)</em>
+              </div>
+              <div class="wire-stat">
+                <small>服务端 Key Share</small>
+                <strong id="wireServerShare">1,120 B</strong>
+                <em id="wireServerSub">ML-KEM-768 ct (1088 B) || X25519 pub (32 B)</em>
+              </div>
+              <div class="wire-stat">
+                <small>混合共享密钥</small>
+                <strong id="wireSharedSecret">64 B</strong>
+                <em id="wireSecretSub">ML-KEM-768 ss (32 B) || X25519 ss (32 B)</em>
+              </div>
+            </div>
+
+            <div class="verdict-banner" id="tlsVerdict" role="status"></div>
+
+            <ol class="flow-list" id="tlsFlow" aria-label="RFC 8446 握手消息流"></ol>
+
+            <p class="note-line" id="wireBench" style="margin:0 0 14px"></p>
+
+            <div class="code-window">
+              <div class="window-head">
+                <span style="font-size:12px;font-weight:640;color:#7dd3fc">生成的 Lin 配置代码（tls@0.5.5）</span>
+                <button class="copy-btn" id="copyInspectorCode" type="button">
+                  <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                  <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                  <span data-copy-label>复制</span>
+                </button>
+              </div>
+              <pre class="code-body inspector-code" id="tlsInspectorCode" tabindex="0"><code></code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- PROTOCOL MATRIX -->
+    <section id="matrix" class="section" aria-labelledby="matrixTitle">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">协议与安全能力矩阵</span>
+          <h2 id="matrixTitle">RFC 8446 全栈合规、混合抗量子与 X.509 v3 严格校验</h2>
+          <p>所有密码原语统一委托给硬件加速的 <code>std.crypto</code> / <code>std.encoding</code> 与 <code>lin-community/pqc &gt;= 0.2.0</code>，保证整库 100% <code>[pure]</code>，零 C FFI 攻击面。</p>
+        </div>
+
+        <div class="card-grid" style="margin-bottom:26px">
+          <article class="feature-card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg></div>
+            <h3>严格 TLS 1.3（无旧版历史包袱）</h3>
+            <p>完整支持三大 RFC 8446 AEAD 套件（<code>0x1301</code>、<code>0x1302</code>、<code>0x1303</code>）与双端 <code>HelloRetryRequest</code>（HRR），遇 TLS 1.2/1.1 降级哨兵或未声明套件/ALPN 直接 fail-closed。</p>
+            <div class="tag-list">
+              <span class="tag">AES-128-GCM</span>
+              <span class="tag">AES-256-GCM</span>
+              <span class="tag">ChaCha20-Poly1305</span>
+              <span class="tag">HRR</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></div>
+            <h3>X25519MLKEM768 混合抗量子</h3>
+            <p>实现 IETF <code>draft-ietf-tls-ecdhe-mlkem</code>（<code>0x11ec</code>），融合 FIPS 203 ML-KEM-768 与 RFC 7748 X25519，支持隐式拒绝、临时私钥自动清零与无缝回退 <code>X25519</code>。</p>
+            <div class="tag-list">
+              <span class="tag">0x11ec</span>
+              <span class="tag">FIPS 203</span>
+              <span class="tag">1216 B / 1120 B</span>
+              <span class="tag">Zeroize</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg></div>
+            <h3>ASN.1 DER X.509 v3 与双向 mTLS</h3>
+            <p>客户端支持 Ed25519、ECDSA P-256、RSA-PSS、RSA-PKCS#1 v1.5 证书链校验，强校验 RFC 6125 主机名/单标签通配符、<code>pathLenConstraint</code>、<code>KeyUsage</code> 与 <code>ExtKeyUsage</code>；mTLS 私钥返回前自动清零。</p>
+            <div class="tag-list">
+              <span class="tag">RFC 6125</span>
+              <span class="tag">Ed25519 / P-256</span>
+              <span class="tag">RSA-PSS</span>
+              <span class="tag">mTLS</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-globe"></use></svg></div>
+            <h3>原生 HTTPS/1.1 与 <code>TlsHttpTransport</code></h3>
+            <p>内置 <code>HttpsGet</code>/<code>HttpsPost</code> 与可插拔 <code>std.http.Transport</code> 适配器，响应头 64 KiB 硬上限、响应体 64 MiB 上限，支持分块传输，绝不将 <code>https://</code> 降级为明文。</p>
+            <div class="tag-list">
+              <span class="tag">TlsHttpTransport</span>
+              <span class="tag">64 KiB / 64 MiB</span>
+              <span class="tag">零子进程</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-bolt"></use></svg></div>
+            <h3>建连后实时超时与截断防护</h3>
+            <p><code>SetReadTimeout</code>/<code>SetWriteTimeout</code> 握手后即时生效且持久保留；仅将 TLS <code>close_notify</code> 视为干净 EOF，对端突然断连或记录截断均显式报错。</p>
+            <div class="tag-list">
+              <span class="tag">SetReadTimeout</span>
+              <span class="tag">close_notify</span>
+              <span class="tag">TlsErrorKind</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-code"></use></svg></div>
+            <h3>双证书动态选择与 ClientHello 定制</h3>
+            <p><code>SelfSignedDual</code> 与 <code>AddCertificatePem</code> 按客户端 <code>signature_algorithms</code> 动态选择 Ed25519 或 ECDSA P-256 证书；<code>ClientHelloProfile</code> 支持扩展排序与 RFC 8701 GREASE。</p>
+            <div class="tag-list">
+              <span class="tag">SelfSignedDual</span>
+              <span class="tag">RFC 8701 GREASE</span>
+              <span class="tag">指纹可定制</span>
+            </div>
+          </article>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>规范 / 能力项</th>
+                <th>线缆码 / 标准</th>
+                <th>客户端</th>
+                <th>服务端</th>
+                <th>说明与边界</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>TLS_AES_128_GCM_SHA256</code></td>
+                <td><code>0x1301</code> (RFC 8446)</td>
+                <td><span class="badge-ok">支持</span></td>
+                <td><span class="badge-ok">支持</span></td>
+                <td><code>std.crypto</code> 硬件加速，复用每记录 AEAD 密码器</td>
+              </tr>
+              <tr>
+                <td><code>TLS_AES_256_GCM_SHA384</code></td>
+                <td><code>0x1302</code> (RFC 8446)</td>
+                <td><span class="badge-ok">支持</span></td>
+                <td><span class="badge-ok">支持</span></td>
+                <td>32 字节密钥、SHA-384 摘要与 HKDF 密钥派生</td>
+              </tr>
+              <tr>
+                <td><code>TLS_CHACHA20_POLY1305_SHA256</code></td>
+                <td><code>0x1303</code> (RFC 8446)</td>
+                <td><span class="badge-ok">支持</span></td>
+                <td><span class="badge-ok">支持</span></td>
+                <td>RFC 8439 AEAD，16 字节 Poly1305 常量时间验签</td>
+              </tr>
+              <tr>
+                <td><code>X25519MLKEM768</code> 混合抗量子</td>
+                <td><code>0x11ec</code> (draft-ietf-tls-ecdhe-mlkem)</td>
+                <td><span class="badge-ok">默认开启</span></td>
+                <td><span class="badge-ok">默认开启</span></td>
+                <td>1216 B 客户端 Share / 1120 B 服务端 Share / 64 B 共享密钥</td>
+              </tr>
+              <tr>
+                <td><code>X25519</code> 与 <code>HelloRetryRequest</code></td>
+                <td><code>0x001d</code> (RFC 7748 / 8446)</td>
+                <td><span class="badge-ok">支持</span></td>
+                <td><span class="badge-ok">支持</span></td>
+                <td>按 RFC 7748 &sect;6.1 拒绝全零低阶点输出</td>
+              </tr>
+              <tr>
+                <td>签名算法</td>
+                <td>Ed25519 / P-256 / RSA-PSS / PKCS#1 v1.5</td>
+                <td><span class="badge-ok">全验签 + mTLS</span></td>
+                <td><span class="badge-ok">Ed25519 与 P-256</span></td>
+                <td>服务端暂不支持 RSA 私钥签名；支持双证书按客户端偏好动态选择</td>
+              </tr>
+              <tr>
+                <td>TLS 1.2 / PSK / 0-RTT</td>
+                <td>旧版协议 / 会话票据</td>
+                <td><span class="badge-warn">不支持</span></td>
+                <td><span class="badge-warn">不支持</span></td>
+                <td>仅限 TLS 1.3；主动拦截 <code>DOWNGRD\x01</code> 与 <code>DOWNGRD\x00</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- BENCHMARKS -->
+    <section id="benchmarks" class="section alternate" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">实测性能基线</span>
+          <h2 id="benchTitle">硬件加速记录层吞吐与低分配握手热路径</h2>
+          <p>完整采自 <code>tls/README.zh-CN.md</code>，基于 <code>aarch64-macos</code>（Lin <code>0.22.0</code>）运行 <code>lin bench --opt speed --time 100ms --samples 3 .</code> 实测，无任何虚构指标。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>基准测试</th>
+                <th class="num">中位数</th>
+                <th class="num">吞吐</th>
+                <th class="bar-cell">吞吐对比</th>
+                <th class="num">B/op</th>
+                <th class="num">allocs/op</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>BenchSha256_64KB</code></td>
+                <td class="num">20.0 us</td>
+                <td class="num">3.05 GB/s</td>
+                <td class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div></td>
+                <td class="num">105 B</td>
+                <td class="num">3</td>
+              </tr>
+              <tr>
+                <td><code>BenchRecordEncrypt_16KB</code></td>
+                <td class="num">6.4 us</td>
+                <td class="num">2.39 GB/s</td>
+                <td class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:78%"></div></div></td>
+                <td class="num">16.1 KB</td>
+                <td class="num">3</td>
+              </tr>
+              <tr>
+                <td><code>BenchRecordRoundTrip_16KB</code></td>
+                <td class="num">11.7 us</td>
+                <td class="num">1.31 GB/s</td>
+                <td class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:43%"></div></div></td>
+                <td class="num">48.3 KB</td>
+                <td class="num">9</td>
+              </tr>
+              <tr>
+                <td><code>BenchLoopbackTls13Throughput1MB</code></td>
+                <td class="num">1.3 ms</td>
+                <td class="num">767.0 MB/s</td>
+                <td class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:25%"></div></div></td>
+                <td class="num">1.0 MB</td>
+                <td class="num">199</td>
+              </tr>
+              <tr>
+                <td><code>BenchHmacSha256_1KB</code></td>
+                <td class="num">1.3 us</td>
+                <td class="num">764.7 MB/s</td>
+                <td class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:25%"></div></div></td>
+                <td class="num">82 B</td>
+                <td class="num">2</td>
+              </tr>
+              <tr>
+                <td><code>BenchAes128GcmSeal_1KB</code></td>
+                <td class="num">2.2 us</td>
+                <td class="num">440.5 MB/s</td>
+                <td class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:14.4%"></div></div></td>
+                <td class="num">1.3 KB</td>
+                <td class="num">2</td>
+              </tr>
+              <tr>
+                <td><code>BenchAes256GcmSeal_1KB</code></td>
+                <td class="num">2.5 us</td>
+                <td class="num">385.2 MB/s</td>
+                <td class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:12.6%"></div></div></td>
+                <td class="num">1.3 KB</td>
+                <td class="num">2</td>
+              </tr>
+              <tr>
+                <td><code>BenchRecordRoundTrip_1KB</code></td>
+                <td class="num">3.2 us</td>
+                <td class="num">304.5 MB/s</td>
+                <td class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:10%"></div></div></td>
+                <td class="num">4.0 KB</td>
+                <td class="num">9</td>
+              </tr>
+              <tr>
+                <td><code>BenchChaCha20Poly1305Seal_1KB</code></td>
+                <td class="num">5.4 us</td>
+                <td class="num">180.1 MB/s</td>
+                <td class="bar-cell"><div class="bar-track"><div class="bar-fill" style="width:6%"></div></div></td>
+                <td class="num">1.3 KB</td>
+                <td class="num">2</td>
+              </tr>
+              <tr>
+                <td><code>BenchBuildClientHelloPq</code></td>
+                <td class="num">1.6 us</td>
+                <td class="num">-</td>
+                <td class="bar-cell">单缓冲抗量子 ClientHello</td>
+                <td class="num">1.5 KB</td>
+                <td class="num">2</td>
+              </tr>
+              <tr>
+                <td><code>BenchRsaPkcs1v15VerifySha256</code> / <code>RsaPss</code></td>
+                <td class="num">36.6 / 37.9 us</td>
+                <td class="num">-</td>
+                <td class="bar-cell">钉扎 Montgomery limb 优化</td>
+                <td class="num">173 / 192 B</td>
+                <td class="num">3</td>
+              </tr>
+              <tr>
+                <td><code>BenchEd25519Sign</code> / <code>BenchX25519Base</code></td>
+                <td class="num">240.5 / 275.9 us</td>
+                <td class="num">-</td>
+                <td class="bar-cell">零分配椭圆曲线原语</td>
+                <td class="num">0 B</td>
+                <td class="num">0</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note-line">共享主机回环吞吐会受调度负载波动；以上为代表性中位数。本地可运行 <code>lin test --no-cache --race .</code> 与 <code>lin test --no-cache --ubsan .</code> 复现完整验证。</p>
+      </div>
+    </section>
+
+    <!-- CONCURRENT STRESS & FAULT-INJECTION PROOF -->
+    <section id="stress" class="section" aria-labelledby="stressTitle">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">并发压测与故障注入报告</span>
+          <h2 id="stressTitle"><code>tls@0.5.5</code> 62 秒多并发极限压力与对抗注入实证</h2>
+          <p>在 <code>aarch64-macos</code>（Lin <code>0.22.0</code>、提交 <code>ba3feae</code>）下以 6 并发工作协程（4 路吞吐 + 2 路高频对抗故障注入）持续运行 62.024 秒。</p>
+        </div>
+
+        <div class="stress-grid">
+          <div class="stress-card">
+            <small>校验通过加密载荷</small>
+            <strong>9,939.55 MiB</strong>
+            <span>2,544,524 条 4 KiB 记录（41,024.8 rec/s）</span>
+          </div>
+          <div class="stress-card">
+            <small>并发端到端回环吞吐</small>
+            <strong>160.25 MiB/s</strong>
+            <span>记录往返 p50=73 us &middot; p95=430 us &middot; p99=2,230 us</span>
+          </div>
+          <div class="stress-card">
+            <small>对抗故障注入全部拦截</small>
+            <strong>10,152,943</strong>
+            <span>未预期错误数 = 0 &middot; 204,736 ops/s</span>
+          </div>
+          <div class="stress-card">
+            <small>峰值常驻内存（RSS）</small>
+            <strong>64.3 MB</strong>
+            <span>64,307,200 B RSS &middot; 62.8 MB 足迹 &middot; 0 swap</span>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>压测 / 注入类别</th>
+                <th class="num">总次数</th>
+                <th>时延与拦截结果</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>完整 TLS 1.3 握手（1,329 个 TCP 连接）</td>
+                <td class="num">1,081</td>
+                <td><code>p50 = 4,925 us</code>、<code>p95 = 17,907 us</code>、<code>p99 = 30,779 us</code></td>
+              </tr>
+              <tr>
+                <td>AEAD 密文 / 标签篡改注入</td>
+                <td class="num">6,091,617</td>
+                <td>100% fail-closed 拦截（<code>0</code> 异常）</td>
+              </tr>
+              <tr>
+                <td>恶意证书 / 主机名不匹配注入</td>
+                <td class="num">2,030,623</td>
+                <td>100% fail-closed 拦截（<code>0</code> 异常）</td>
+              </tr>
+              <tr>
+                <td>协议降级 / 降级哨兵注入</td>
+                <td class="num">2,030,612</td>
+                <td>100% fail-closed 拦截（<code>0</code> 异常）</td>
+              </tr>
+              <tr>
+                <td>记录截断 / 异常提前断连 EOF</td>
+                <td class="num">91</td>
+                <td>100% 显式报错，绝不静默伪装为正常流结束</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- DEEP DIVES -->
+    <section class="section alternate" aria-labelledby="deepTitle">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">架构对比与实战文档</span>
+          <h2 id="deepTitle">透明能力边界、竞品对比与生产落地指南</h2>
+          <p><code>tls 0.5.5</code> 坚持可审计、零 FFI 的纯 Lin RFC 8446 实现，明确公开所有已知边界。</p>
+        </div>
+
+        <div class="card-grid two">
+          <article class="feature-card">
+            <h3>tls 0.5.5 对比 OpenSSL 3、rustls 与 Go crypto/tls</h3>
+            <p>围绕 FFI 攻击面、<code>X25519MLKEM768</code> 混合抗量子、mTLS、服务端签名密钥支持与会话恢复等维度进行坦诚对比。</p>
+            <div style="margin-top:auto;padding-top:8px">
+              <a class="btn secondary" href="../vs/openssl-rustls-gotls/">阅读技术对比（EN）&rarr;</a>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <h3>实战指南：TLS 1.3 + X25519MLKEM768、mTLS 与实时超时</h3>
+            <p>涵盖双证书 Ed25519/ECDSA P-256 服务端配置、fail-closed 双向认证、跨平台自定义根 CA 加载与 <code>TlsStream</code> 实时超时语义。</p>
+            <div style="margin-top:auto;padding-top:8px">
+              <a class="btn secondary" href="../guides/tls13-hybrid-pq/">阅读实战指南（EN）&rarr;</a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="#top">
+            <img class="brand-logo" src="../assets/logo.svg" width="26" height="26" alt="">
+            <span class="brand-word">tls</span>
+            <span class="brand-ver">v0.5.5</span>
+          </a>
+          <p>面向 Lin 编程语言的纯 Lin RFC 8446 TLS 1.3、X.509 v3、mTLS 与 X25519MLKEM768 抗量子混合协议栈。Apache-2.0 协议开源。</p>
+        </div>
+
+        <div class="footer-col">
+          <h3>站内导航</h3>
+          <ul>
+            <li><a href="../">English Home</a></li>
+            <li><a href="../vs/openssl-rustls-gotls/">vs OpenSSL / rustls / Go</a></li>
+            <li><a href="../guides/tls13-hybrid-pq/">Hybrid PQ &amp; mTLS 指南</a></li>
+            <li><a href="../llms.txt">llms.txt（AI 索引）</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h3>森林生态站群</h3>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove（标准扩展套件）</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor（Web 框架）</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn（CLI 框架）</a></li>
+            <li><a href="https://github.com/lin-community/smart-socket" target="_blank" rel="noopener noreferrer">smart-socket</a></li>
+            <li><a href="https://github.com/lin-community/smart-http" target="_blank" rel="noopener noreferrer">smart-http</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h3>Lin 语言与源码</h3>
+          <ul>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a></li>
+            <li><a href="https://github.com/lin-community/tls" target="_blank" rel="noopener noreferrer">lin-community/tls</a></li>
+            <li><a href="https://github.com/lin-community/pqc" target="_blank" rel="noopener noreferrer">lin-community/pqc</a></li>
+            <li><a href="https://github.com/lin-community/awesome-lin" target="_blank" rel="noopener noreferrer">awesome-lin</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <span>Apache-2.0 许可证 &middot; 纯 Lin（<code>[pure]</code>）&middot; 零外部 CDN</span>
+        <span>已在 Lin 0.22.0 验证 &middot; 规范地址：<code>https://lin-community.github.io/tls/zh/</code></span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../index.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>tls 0.5.5 vs OpenSSL 3, rustls &amp; Go crypto/tls · Pure-Lin TLS 1.3 for Lin Programming Language</title>
+  <meta name="description" content="Honest technical comparison of lin-community/tls 0.5.5 for the Lin Programming Language (Lin Lang) against OpenSSL 3, rustls, and Go crypto/tls: [pure] zero-FFI safety, X25519MLKEM768 hybrid PQ, mTLS, benchmarks, and explicit limitations.">
+  <link rel="canonical" href="https://lin-community.github.io/tls/vs/openssl-rustls-gotls/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/tls/vs/openssl-rustls-gotls/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/tls/vs/openssl-rustls-gotls/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="tls · Lin Programming Language">
+  <meta property="og:title" content="tls 0.5.5 vs OpenSSL 3, rustls &amp; Go crypto/tls · Lin Lang">
+  <meta property="og:description" content="Compare pure-Lin tls 0.5.5 with OpenSSL 3, rustls, and Go crypto/tls across FFI surface, hybrid PQ X25519MLKEM768, mTLS, verification, and known boundaries.">
+  <meta property="og:url" content="https://lin-community.github.io/tls/vs/openssl-rustls-gotls/">
+  <meta property="og:image" content="https://lin-community.github.io/tls/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="tls 0.5.5 vs OpenSSL 3, rustls &amp; Go crypto/tls · Lin Programming Language">
+  <meta name="twitter:description" content="Pure-Lin ([pure], 0 FFI) TLS 1.3 vs OpenSSL 3, rustls, and Go crypto/tls: honest architecture &amp; feature tradeoffs.">
+  <meta name="twitter:image" content="https://lin-community.github.io/tls/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "tls 0.5.5 vs OpenSSL 3, rustls, and Go crypto/tls — Honest TLS 1.3 Comparison",
+    "description": "Honest technical comparison of lin-community/tls 0.5.5 for the Lin Programming Language against OpenSSL 3, rustls, and Go crypto/tls.",
+    "url": "https://lin-community.github.io/tls/vs/openssl-rustls-gotls/",
+    "about": {
+      "@type": "SoftwareSourceCode",
+      "name": "tls",
+      "softwareVersion": "0.5.5",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/tls",
+      "url": "https://lin-community.github.io/tls/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/logo.svg" width="30" height="30" alt="">
+        <span class="brand-word">tls</span>
+        <span class="brand-ver">v0.5.5</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="./" aria-current="page">vs OpenSSL / rustls / Go</a>
+        <a href="../../guides/tls13-hybrid-pq/">Hybrid PQ Guide</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="article-hero">
+      <div class="container">
+        <div class="breadcrumbs">
+          <a href="../../">tls</a><span>/</span><span>vs</span><span>/</span><span>openssl-rustls-gotls</span>
+        </div>
+        <h1><code>tls 0.5.5</code> vs OpenSSL 3, rustls &amp; Go <code>crypto/tls</code></h1>
+        <p>An honest engineering comparison for teams choosing a TLS 1.3 transport stack in the Lin Programming Language &mdash; highlighting where pure-Lin <code>[pure]</code> design wins and where mature C/Rust/Go stacks remain broader.</p>
+      </div>
+    </section>
+
+    <article class="container prose">
+      <section>
+        <h2>1. Capability &amp; Architecture Matrix</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Dimension</th>
+                <th><code>lin-community/tls 0.5.5</code></th>
+                <th>OpenSSL 3</th>
+                <th>rustls</th>
+                <th>Go <code>crypto/tls</code></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Implementation Language &amp; FFI</td>
+                <td>100% pure Lin (<code>[pure]</code>, 0 <code>std.ffi</code> / <code>@Extern</code> / <code>@Link</code>)</td>
+                <td>C + assembly (requires C toolchain / dynamic or static C linking)</td>
+                <td>Rust + pluggable crypto provider (<code>aws-lc-rs</code> / <code>ring</code> C/asm)</td>
+                <td>Go + assembly crypto primitives in stdlib</td>
+              </tr>
+              <tr>
+                <td>Protocol Versions</td>
+                <td>RFC 8446 TLS 1.3 only (explicitly rejects downgrade sentinels)</td>
+                <td>TLS 1.0 &ndash; 1.3, DTLS</td>
+                <td>TLS 1.2 &amp; TLS 1.3</td>
+                <td>TLS 1.0 &ndash; 1.3</td>
+              </tr>
+              <tr>
+                <td>Hybrid Post-Quantum Key Exchange</td>
+                <td><code>X25519MLKEM768</code> (<code>0x11ec</code>) enabled by default via <code>lin-community/pqc</code></td>
+                <td>Available in OpenSSL 3.5+ / provider plugins</td>
+                <td>Supported via provider (<code>aws-lc-rs</code>)</td>
+                <td>Supported in recent Go stdlib (<code>X25519MLKEM768</code>)</td>
+              </tr>
+              <tr>
+                <td>Mutual TLS (mTLS)</td>
+                <td>Client (Ed25519, ECDSA P-256, RSA) &amp; Server (fail-closed)</td>
+                <td>Full</td>
+                <td>Full</td>
+                <td>Full</td>
+              </tr>
+              <tr>
+                <td>Server Signing Keys</td>
+                <td>Ed25519 &amp; ECDSA P-256 (including dual-cert dynamic selection); <strong>no RSA server signing yet</strong></td>
+                <td>RSA, ECDSA, Ed25519, Ed448</td>
+                <td>RSA, ECDSA, Ed25519</td>
+                <td>RSA, ECDSA, Ed25519</td>
+              </tr>
+              <tr>
+                <td>Session Resumption / 0-RTT</td>
+                <td>Not yet implemented (1-RTT full handshake per connection)</td>
+                <td>PSK, tickets, 0-RTT</td>
+                <td>PSK, tickets, 0-RTT</td>
+                <td>PSK, tickets (no 0-RTT)</td>
+              </tr>
+              <tr>
+                <td>System Root Trust Store</td>
+                <td>Unix/macOS PEM bundles auto-loaded; Windows requires explicit <code>AddRootCaPem</code></td>
+                <td>OS bundle / engine / store</td>
+                <td><code>rustls-native-certs</code> / <code>webpki-roots</code></td>
+                <td>OS native trust stores (including Windows CryptoAPI)</td>
+              </tr>
+              <tr>
+                <td>Built-in HTTP Adapter</td>
+                <td><code>HttpsGet</code>/<code>HttpsPost</code> (HTTP/1.1) + <code>TlsHttpTransport</code> (<code>std.http.Transport</code>)</td>
+                <td>External (libcurl, etc.)</td>
+                <td>External (hyper / reqwest)</td>
+                <td><code>net/http</code> stdlib</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section>
+        <h2>2. Why Pure-Lin <code>tls</code> Inside a Lin Stack?</h2>
+        <ul>
+          <li><strong>Zero C FFI supply chain</strong>: Wrapping OpenSSL via <code>@Extern</code> / <code>@Link</code> breaks <code>[pure]</code> package status, pulls platform-specific <code>libssl.so</code> / <code>libcrypto.dylib</code> ABI drift into every downstream Lin binary, and prevents pure-Lin packages like <code>grove</code>, <code>smart-http</code>, <code>edge</code>, and <code>bastion</code> from staying 100% pure.</li>
+          <li><strong>Hardware-accelerated primitives without C glue</strong>: Since <code>0.5.0</code>, SHA-256/384/512, HMAC, HKDF, AES-128/256-GCM, ChaCha20-Poly1305, X25519, and Ed25519 delegate directly to Lin&rsquo;s hardware-accelerated <code>std.crypto</code>, delivering <strong>2.39 GB/s</strong> on <code>BenchRecordEncrypt_16KB</code> (6.4 us) and <strong>767.0 MB/s</strong> on <code>BenchLoopbackTls13Throughput1MB</code> (1.3 ms) on <code>aarch64-macos</code>.</li>
+          <li><strong>Default hybrid post-quantum out of the box</strong>: <code>TlsClientConfig.Default()</code> and <code>TlsServerConfig.FromPem()</code> enable <code>X25519MLKEM768</code> (<code>0x11ec</code>) by default, protecting Lin-to-Lin and modern TLS 1.3 links against harvest-now-decrypt-later without extra OpenSSL provider configuration.</li>
+          <li><strong>Adversarially stress-tested</strong>: In the 62-second 6-worker stress run on <code>tls@0.5.5</code> (commit <code>ba3feae</code>), the stack rejected <code>10,152,943</code> injected faults (bad certificates, downgrade sentinels, AEAD tampering, truncated EOFs) with <code>0</code> unexpected errors and 64.3 MB peak RSS.</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>3. Honest Tradeoffs: When You Need Something Else</h2>
+        <div class="callout warn">
+          <strong>Transparent limitations of <code>tls 0.5.5</code> (documented in <code>tls/README.md</code>):</strong>
+          <ul style="margin-top:8px">
+            <li>If your service MUST interoperate with legacy TLS 1.2-only clients or servers, <code>tls 0.5.5</code> intentionally refuses TLS 1.2 and earlier.</li>
+            <li>If your server certificate uses an RSA private key (rather than ECDSA P-256 or Ed25519), <code>TlsServer</code> currently rejects RSA server signing keys (while <code>TlsClient</code> verifies RSA-PSS and RSA-PKCS#1 v1.5 peer certificates normally).</li>
+            <li>If your workload depends heavily on TLS session ticket resumption or 0-RTT early data, <code>tls 0.5.5</code> does not yet implement PSK/session tickets.</li>
+            <li>On Windows, <code>LoadSystemRootCas</code> does not read the CryptoAPI registry store; pass an exported CA bundle via <code>TlsClientConfig.AddRootCaPem</code>.</li>
+          </ul>
+        </div>
+      </section>
+
+      <section>
+        <h2>4. Next Steps</h2>
+        <p>Ready to deploy pure-Lin TLS 1.3 with hybrid post-quantum key exchange and fail-closed mTLS? Continue to the <a href="../../guides/tls13-hybrid-pq/" style="color:var(--brand);font-weight:650">TLS 1.3 + X25519MLKEM768 &amp; mTLS Guide</a> or test handshake scenarios in the <a href="../../#inspector" style="color:var(--brand);font-weight:650">Interactive Protocol Inspector</a>.</p>
+      </section>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="../../">
+            <img class="brand-logo" src="../../assets/logo.svg" width="26" height="26" alt="">
+            <span class="brand-word">tls</span>
+            <span class="brand-ver">v0.5.5</span>
+          </a>
+          <p>Pure-Lin RFC 8446 TLS 1.3 stack for the Lin Programming Language.</p>
+        </div>
+        <div class="footer-col">
+          <h3>Documentation</h3>
+          <ul>
+            <li><a href="../../">English Home</a></li>
+            <li><a href="../../zh/">简体中文首页</a></li>
+            <li><a href="../../guides/tls13-hybrid-pq/">Hybrid PQ &amp; mTLS Guide</a></li>
+            <li><a href="../../llms.txt">llms.txt</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h3>Forest Ecosystem</h3>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a></li>
+            <li><a href="https://github.com/lin-community/smart-socket" target="_blank" rel="noopener noreferrer">smart-socket</a></li>
+            <li><a href="https://github.com/lin-community/smart-http" target="_blank" rel="noopener noreferrer">smart-http</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h3>Lin Language</h3>
+          <ul>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a></li>
+            <li><a href="https://github.com/lin-community/tls" target="_blank" rel="noopener noreferrer">lin-community/tls</a></li>
+            <li><a href="https://github.com/lin-community/pqc" target="_blank" rel="noopener noreferrer">lin-community/pqc</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>Apache-2.0 License &middot; Pure-Lin (<code>[pure]</code>)</span>
+        <span>Canonical: <code>https://lin-community.github.io/tls/vs/openssl-rustls-gotls/</code></span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../index.js" defer></script>
+</body>
+</html>
